@@ -1,0 +1,8 @@
+[package]
+name = "symfony-routing-macros"
+version = "0.0.0"
+edition.workspace = true
+publish.workspace = true
+
+[lib]
+proc-macro = true
