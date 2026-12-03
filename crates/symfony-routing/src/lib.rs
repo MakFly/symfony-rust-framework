@@ -53,7 +53,10 @@
 //! to their default are left out of the path, as in Symfony. Each value is
 //! percent-encoded as one path segment. Parameters that are not
 //! placeholders do not compile: there is no query string generation, append
-//! it to the generated path. Generation works inside the crate that declares
+//! it to the generated path. A placeholder named like a keyword takes a raw
+//! identifier: `path!(kind, r#type = "news")`. The handler path resolves as
+//! written; a handler named like a prelude macro (`file`, `line`) is
+//! ambiguous alone and needs a qualified path such as `self::file`. Generation works inside the crate that declares
 //! the routes (the route's macro is `pub(crate)` at most).
 
 use std::convert::Infallible;
@@ -126,11 +129,6 @@ macro_rules! routes {
 /// returns `"/blog/posts/42"`. See the [crate docs](crate#url-generation).
 #[macro_export]
 macro_rules! path {
-    // `self::` keeps a handler named like a prelude macro (`file`, `line`)
-    // from being ambiguous with it.
-    ($route:ident $(, $($args:tt)*)?) => {
-        self::$route!([$route] $($($args)*)?)
-    };
     ($($route:ident)::+ $(, $($args:tt)*)?) => {
         $($route)::+!([$($route)::+] $($($args)*)?)
     };
@@ -171,8 +169,8 @@ impl UrlContext {
     /// Parses `scheme://host[:port]` (an `http` or `https` scheme, no path,
     /// query or user info). The default port of the scheme is dropped.
     pub fn parse(base: &str) -> Result<Self, InvalidUrlContext> {
-        let invalid =
-            |reason: &str| InvalidUrlContext(format!("invalid base URI `{base}`: {reason}"));
+        // The URI itself is left out of the error: it may hold a password.
+        let invalid = |reason: &str| InvalidUrlContext(format!("invalid base URI: {reason}"));
         let uri: Uri = base.parse().map_err(|_| invalid("not a URI"))?;
         let scheme = match uri.scheme_str() {
             Some("http") => "http",
@@ -191,7 +189,10 @@ impl UrlContext {
         }
         let default_port = if scheme == "https" { 443 } else { 80 };
         let host = authority.host();
+        // `Authority::port` reads an unparsable port as no port at all.
+        let port_given = authority.as_str().len() > host.len();
         let base = match authority.port_u16() {
+            None if port_given => return Err(invalid("the port must be a number up to 65535")),
             Some(port) if port != default_port => format!("{scheme}://{host}:{port}"),
             _ => format!("{scheme}://{host}"),
         };
@@ -245,7 +246,8 @@ pub mod __private {
                     let value = value
                         .or(*default)
                         .expect("required placeholders have a value");
-                    // A segment of dots would be resolved away by clients.
+                    // A segment of dots would be resolved away by clients:
+                    // encoded like Symfony's UrlGenerator does.
                     match percent_encode(value).as_str() {
                         "." => "%2E".to_string(),
                         ".." => "%2E%2E".to_string(),

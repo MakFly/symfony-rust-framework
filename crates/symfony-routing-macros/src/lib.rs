@@ -16,6 +16,7 @@
 use proc_macro::TokenStream;
 use proc_macro2::{Span, TokenStream as TokenStream2};
 use quote::{quote, quote_spanned};
+use syn::ext::IdentExt;
 use syn::parse::{Parse, ParseStream};
 use syn::punctuated::Punctuated;
 use syn::spanned::Spanned;
@@ -511,18 +512,21 @@ fn argument_type(ty: Option<&syn::Type>) -> TokenStream2 {
                     s.ident == "String" && matches!(s.arguments, syn::PathArguments::None)
                 }) =>
         {
-            quote!(&str)
+            quote!(&'a str)
         }
-        Some(ty) => quote!(&#ty),
-        None => quote!(&dyn ::core::fmt::Display),
+        Some(ty) => quote!(&'a #ty),
+        None => quote!(&'a dyn ::core::fmt::Display),
     }
 }
 
 /// Generates what `path!` and `url!` expand to for this route: a hidden
-/// method `__symfony_path` on the companion struct, taking one argument per
-/// placeholder (an `Option` for those with a default), and a macro of the
+/// method `__symfony_params` on the companion struct, taking one argument
+/// per placeholder (an `Option` for those with a default) and returning them
+/// as is, so a value of the wrong type does not compile; and a macro of the
 /// handler's name in the macro namespace that checks the named arguments
-/// and calls it. `path!(blog::show, id = 1)` becomes `blog::show!(..)`.
+/// and calls it. `path!(blog::show, id = 1)` becomes `blog::show!(..)`. The
+/// values are rendered at the call site, so `T: Display` is only required
+/// where a path is generated, never by the handler itself.
 fn url_generator(func: &ItemFn, name: &LitStr, segments: &[Segment]) -> TokenStream2 {
     let params: Vec<(&str, bool)> = segments
         .iter()
@@ -543,13 +547,8 @@ fn url_generator(func: &ItemFn, name: &LitStr, segments: &[Segment]) -> TokenStr
             ty
         }
     });
-    let values = args.iter().zip(&params).map(|(arg, (_, optional))| {
-        if *optional {
-            quote!(#arg.map(::std::string::ToString::to_string))
-        } else {
-            quote!(::core::option::Option::Some(::std::string::ToString::to_string(#arg)))
-        }
-    });
+    let arg_types: Vec<TokenStream2> = arg_types.collect();
+    let arg_types2 = &arg_types;
     let spec = params.iter().map(|(name, optional)| {
         let name = Ident::new(name, Span::call_site());
         if *optional {
@@ -567,18 +566,15 @@ fn url_generator(func: &ItemFn, name: &LitStr, segments: &[Segment]) -> TokenStr
         other => quote!(#other),
     };
     let macro_name = Ident::new(
-        &format!("__symfony_route_{}", syn::ext::IdentExt::unraw(ident)),
+        &format!("__symfony_route_{}", ident.unraw()),
         Span::call_site(),
     );
     quote! {
         impl #ident {
             #[doc(hidden)]
-            #[allow(clippy::too_many_arguments)]
-            #vis fn __symfony_path(#(#args: #arg_types),*) -> ::std::string::String {
-                ::symfony_routing::__private::generate_path(
-                    <Self as ::symfony_routing::Route>::INFO.segments,
-                    &[#(#values),*],
-                )
+            #[allow(clippy::too_many_arguments, clippy::unused_unit)]
+            #vis fn __symfony_params<'a>(#(#args: #arg_types),*) -> (#(#arg_types2,)*) {
+                (#(#args,)*)
             }
         }
 
@@ -597,16 +593,17 @@ fn url_generator(func: &ItemFn, name: &LitStr, segments: &[Segment]) -> TokenStr
 
 /// `name = value` in a `path!` or `url!` call.
 struct PathArg {
+    /// Without `r#`: `r#type = ..` names the placeholder `{type}`.
     name: Ident,
     value: syn::Expr,
 }
 
 impl Parse for PathArg {
     fn parse(input: ParseStream) -> syn::Result<Self> {
-        let name = input.parse()?;
+        let name: Ident = input.parse()?;
         input.parse::<Token![=]>()?;
         Ok(PathArg {
-            name,
+            name: name.unraw(),
             value: input.parse()?,
         })
     }
@@ -630,7 +627,7 @@ impl Parse for GenerateInput {
         let mut params = Vec::new();
         while !spec.is_empty() {
             let optional = spec.parse::<Option<Token![?]>>()?.is_some();
-            params.push((spec.parse()?, optional));
+            params.push((Ident::parse_any(&spec)?, optional));
         }
         let route;
         bracketed!(route in input);
@@ -718,5 +715,24 @@ fn expand_generate_path(input: GenerateInput) -> syn::Result<TokenStream2> {
             (None, _) => quote!(::core::option::Option::None),
         });
     let route = &input.route;
-    Ok(quote!(<#route>::__symfony_path(#(#args),*)))
+    let names: Vec<Ident> = (0..input.params.len())
+        .map(|i| Ident::new(&format!("p{i}"), Span::call_site()))
+        .collect();
+    let rendered = names
+        .iter()
+        .zip(&input.params)
+        .map(|(name, (_, optional))| {
+            if *optional {
+                quote!(#name.map(::std::string::ToString::to_string))
+            } else {
+                quote!(::core::option::Option::Some(::std::string::ToString::to_string(#name)))
+            }
+        });
+    Ok(quote!({
+        let (#(#names,)*) = <#route>::__symfony_params(#(#args),*);
+        ::symfony_routing::__private::generate_path(
+            <#route as ::symfony_routing::Route>::INFO.segments,
+            &[#(#rendered),*],
+        )
+    }))
 }

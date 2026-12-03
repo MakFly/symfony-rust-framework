@@ -1,6 +1,7 @@
 //! US-2.2 acceptance tests: generating URLs from the handler with `path!` and `url!`.
 
 use axum::body::{Body, to_bytes};
+use axum::extract::Path;
 use axum::http::{Request, StatusCode};
 use symfony_routing::{UrlContext, path, route, route_prefix, routes, url};
 use tower::ServiceExt;
@@ -71,6 +72,7 @@ fn url_context_refuses_a_base_without_http_scheme_or_with_a_path() {
         "ftp://example.com",
         "https://example.com/app",
         "https://user@example.com",
+        "https://example.com:99999",
     ] {
         assert!(UrlContext::parse(base).is_err(), "{base}");
     }
@@ -107,8 +109,8 @@ async fn file() -> &'static str {
 
 #[tokio::test]
 async fn placeholder_the_handler_does_not_extract_takes_any_display_value() {
-    // `file` is also a prelude macro: a bare handler name still resolves.
-    assert_eq!(path!(file, name = 'x'), "/files/x");
+    // `file` is also a prelude macro: name the handler with its path.
+    assert_eq!(path!(self::file, name = 'x'), "/files/x");
     let generated = path!(self::file, name = 3.5);
     assert_eq!(generated, "/files/3.5");
     assert_eq!(get(routes![file].into_router(), &generated).await.1, "file");
@@ -149,4 +151,39 @@ async fn changing_the_route_path_updates_every_generated_url() {
 #[test]
 fn missing_unknown_or_mistyped_parameter_does_not_compile() {
     trybuild::TestCases::new().compile_fail("tests/ui/url/*.rs");
+}
+
+#[test]
+fn url_context_error_never_shows_user_info() {
+    let error = UrlContext::parse("https://user:password@example.com").unwrap_err();
+    let shown = format!("{error} {error:?}");
+    assert!(!shown.contains("password"), "{shown}");
+}
+
+#[route(GET, "/maps/{key}", name = "map")]
+async fn map(Path(params): Path<std::collections::HashMap<String, String>>) -> String {
+    params["key"].clone()
+}
+
+#[tokio::test]
+async fn handler_extracting_a_type_without_display_compiles_as_before() {
+    assert_eq!(get(routes![map].into_router(), "/maps/k").await.1, "k");
+}
+
+#[route(GET, "/kinds/{type}", name = "kind")]
+async fn kind() -> &'static str {
+    "kind"
+}
+
+#[tokio::test]
+async fn placeholder_named_like_a_keyword_takes_a_raw_identifier() {
+    let generated = path!(kind, r#type = "news");
+    assert_eq!(generated, "/kinds/news");
+    assert_eq!(get(routes![kind].into_router(), &generated).await.1, "kind");
+}
+
+#[test]
+fn handler_imported_inside_a_function_resolves_as_written() {
+    use crate::blog::show;
+    assert_eq!(path!(show, id = 42), "/blog/posts/42");
 }
