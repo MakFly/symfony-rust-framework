@@ -1,0 +1,15 @@
+error[E0080]: evaluation panicked: route name `post_show` is declared more than once
+  --> tests/ui/duplicate_route_name.rs:14:21
+   |
+14 |     let _: Routes = routes![blog::show, show];
+   |                     ^^^^^^^^^^^^^^^^^^^^^^^^^ evaluation of `main::_` failed inside this call
+   |
+note: inside `symfony_routing::__private::assert_unique_names`
+  --> $RUST/core/src/panic.rs
+   |
+   = note: the failure occurred here
+   |
+  ::: src/lib.rs
+   |
+   |                     panic!("{}", routes[j].duplicate_error);
+   |                     --------------------------------------- in this macro invocation
