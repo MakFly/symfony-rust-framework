@@ -1,25 +1,39 @@
 [workspace]
 resolver = "3"
 members = [
-    "spikes/linkme/framework",
-    "spikes/linkme/macros",
-    "spikes/linkme/bundle",
-    "spikes/linkme/app",
-    "spikes/buildrs/framework",
-    "spikes/buildrs/macros",
-    "spikes/buildrs/codegen",
-    "spikes/buildrs/bundle",
-    "spikes/buildrs/app",
+    "crates/symfony-config",
+    "crates/symfony-console",
+    "crates/symfony-container",
+    "crates/symfony-container-codegen",
+    "crates/symfony-container-macros",
+    "crates/symfony-error",
+    "crates/symfony-http-kernel",
+    "crates/symfony-http-kernel-macros",
+    "crates/symfony-log",
+    "crates/symfony-routing",
+    "crates/symfony-routing-macros",
+    "crates/symfony-server",
+    "crates/symfony-telemetry",
+    "crates/symfony-test",
+    "crates/symfony-test-macros",
 ]
+exclude = ["spikes"]
 
 [workspace.package]
 edition = "2024"
 publish = false
 
 [workspace.dependencies]
-linkme = "0.3.38"
 proc-macro2 = "1.0.107"
 quote = "1.0.47"
 syn = { version = "3.0.10", features = ["full"] }
 thiserror = "2.0.21"
 trybuild = "1.0.126"
+
+# Smaller dev artifacts: line tables only for workspace crates, no debug info
+# for dependencies. Backtraces keep file and line numbers.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
