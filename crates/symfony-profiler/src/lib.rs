@@ -66,8 +66,9 @@ mod profiler;
 mod storage;
 
 pub use collectors::{
-    ExceptionData, ExceptionDataCollector, FlattenException, RequestData, RequestDataCollector,
-    RouterData, RouterDataCollector, TimeData, TimeDataCollector, TimedEvent, TimedPeriod,
+    ExceptionData, ExceptionDataCollector, FlattenException, PANIC_CLASS, RequestData,
+    RequestDataCollector, RouterData, RouterDataCollector, TimeData, TimeDataCollector, TimedEvent,
+    TimedPeriod,
 };
 pub use command::DebugProfilerCommand;
 pub use logs::{DebugLogLayer, LogRecord, LoggerDataCollector, LogsData};

@@ -10,11 +10,14 @@ use axum::body::{Body, to_bytes};
 use axum::extract::Request;
 use axum::routing::get;
 use symfony_clock::{Clock, MockClock};
+use symfony_error::{Problem, ProblemLayer};
 use symfony_http_kernel::{EventDispatcher, Kernel};
 use symfony_profiler::{
-    DataCollector, FileProfilerStorage, ProfileHandle, Profiler, ProfilerStorage,
-    RequestDataCollector,
+    DataCollector, ExceptionData, ExceptionDataCollector, FileProfilerStorage, PANIC_CLASS,
+    Profile, ProfileHandle, Profiler, ProfilerStorage, RequestData, RequestDataCollector,
+    RouterData, RouterDataCollector,
 };
+use symfony_routing::{route, routes};
 use symfony_stopwatch::Stopwatch;
 use tower::ServiceExt as _;
 
@@ -27,9 +30,19 @@ fn temp_dir(test: &str) -> PathBuf {
 }
 
 fn kernel(storage: Arc<dyn ProfilerStorage>) -> Kernel<Router> {
+    let router = Router::new().route("/", get(|| async { "ok" }));
+    kernel_with(storage, router)
+}
+
+/// `router` behind a profiler with every base collector but time.
+fn kernel_with(storage: Arc<dyn ProfilerStorage>, router: Router) -> Kernel<Router> {
     let clock: Arc<dyn Clock> = Arc::new(MockClock::new(UNIX_EPOCH + Duration::from_secs(1)));
     let stopwatch = Arc::new(Stopwatch::new(Arc::clone(&clock)));
-    let collectors: Vec<Arc<dyn DataCollector>> = vec![Arc::new(RequestDataCollector)];
+    let collectors: Vec<Arc<dyn DataCollector>> = vec![
+        Arc::new(RequestDataCollector),
+        Arc::new(RouterDataCollector),
+        Arc::new(ExceptionDataCollector),
+    ];
     let profiler = Arc::new(Profiler::new(
         storage,
         collectors,
@@ -37,7 +50,6 @@ fn kernel(storage: Arc<dyn ProfilerStorage>) -> Kernel<Router> {
         clock,
         true,
     ));
-    let router = Router::new().route("/", get(|| async { "ok" }));
     Kernel::new(router, profiler.subscribe(EventDispatcher::new())).with_stopwatch(stopwatch)
 }
 
@@ -132,4 +144,131 @@ async fn file_storage_lists_newest_first_and_reads_only_tokens() {
     for token in ["../secret", "secret", "zzzzzz", ""] {
         assert!(storage.read(token).unwrap().is_none(), "{token:?}");
     }
+}
+
+/// Sends `uri` through `kernel` and returns its profile.
+async fn profile_of(kernel: Kernel<Router>, uri: &str) -> Profile {
+    let request = Request::builder().uri(uri).body(Body::empty()).unwrap();
+    let response = kernel.oneshot(request).await.unwrap();
+    let handle = response
+        .extensions()
+        .get::<ProfileHandle>()
+        .unwrap()
+        .clone();
+    drop(response);
+    handle.profile().await.expect("collected")
+}
+
+#[route(GET, "/away", name = "away")]
+async fn away() -> axum::response::Response {
+    let mut location = axum::http::HeaderValue::from_static("/login?token=s3cr3t");
+    location.set_sensitive(true);
+    let mut response = axum::response::Response::new(Body::empty());
+    *response.status_mut() = axum::http::StatusCode::FOUND;
+    response
+        .headers_mut()
+        .insert(axum::http::header::LOCATION, location);
+    response
+}
+
+#[tokio::test]
+async fn a_sensitive_header_is_redacted_in_every_copy() {
+    let storage = Arc::new(FileProfilerStorage::new(temp_dir("sensitive")));
+    let profile = profile_of(kernel_with(storage, routes![away].into_router()), "/away").await;
+    let router = profile.collector::<RouterData>().unwrap();
+    assert!(router.redirect);
+    assert_eq!(router.url.as_deref(), Some("[redacted]"));
+    let request = profile.collector::<RequestData>().unwrap();
+    assert_eq!(request.response_headers["location"], ["[redacted]"]);
+    let stored = serde_json::to_string(&profile).unwrap();
+    assert!(!stored.contains("s3cr3t"), "{stored}");
+    assert!(!format!("{profile:?}").contains("s3cr3t"));
+}
+
+#[route(GET, "/crash/{id}", name = "crash")]
+async fn crash() -> &'static str {
+    panic!("the handler crashed")
+}
+
+#[route(GET, "/refused", name = "refused")]
+async fn refused() -> Problem {
+    Problem::new(axum::http::StatusCode::INTERNAL_SERVER_ERROR).with_detail("quota exceeded")
+}
+
+#[tokio::test]
+async fn a_panic_keeps_its_route_and_a_returned_problem_is_not_a_panic() {
+    let app = || {
+        routes![crash, refused]
+            .into_router()
+            .layer(ProblemLayer::new(true))
+    };
+    let storage: Arc<dyn ProfilerStorage> = Arc::new(FileProfilerStorage::new(temp_dir("panic")));
+
+    let profile = profile_of(kernel_with(storage.clone(), app()), "/crash/9").await;
+    let exception = profile
+        .collector::<ExceptionData>()
+        .unwrap()
+        .exception
+        .unwrap();
+    assert_eq!(exception.class, PANIC_CLASS);
+    assert_eq!(exception.message, "the handler crashed");
+    let router = profile.collector::<RouterData>().unwrap();
+    assert_eq!(router.route.as_deref(), Some("crash"));
+    assert_eq!(router.params, [("id".to_owned(), "9".to_owned())]);
+
+    let profile = profile_of(kernel_with(storage, app()), "/refused").await;
+    let exception = profile
+        .collector::<ExceptionData>()
+        .unwrap()
+        .exception
+        .unwrap();
+    assert_eq!(exception.class, "symfony_error::Problem");
+    assert_eq!(exception.message, "quota exceeded");
+    let router = profile.collector::<RouterData>().unwrap();
+    assert_eq!(router.route.as_deref(), Some("refused"));
+}
+
+/// A profile of `token`, as the storage would receive it.
+fn stored_profile(token: &str, url: &str) -> Profile {
+    serde_json::from_value(serde_json::json!({
+        "token": token, "parent": null, "ip": null, "method": "GET", "url": url,
+        "time": 1, "status_code": 200, "collectors": {},
+    }))
+    .unwrap()
+}
+
+#[test]
+fn a_token_collision_never_overwrites_the_stored_profile() {
+    let storage = FileProfilerStorage::new(temp_dir("collision"));
+    storage.write(&stored_profile("abc123", "/first")).unwrap();
+    let error = storage
+        .write(&stored_profile("abc123", "/second"))
+        .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+    assert_eq!(storage.read("abc123").unwrap().unwrap().url(), "/first");
+    let listed: Vec<String> = storage
+        .find(10)
+        .unwrap()
+        .into_iter()
+        .map(|p| p.url)
+        .collect();
+    assert_eq!(listed, ["/first"]);
+}
+
+#[test]
+fn a_torn_index_line_does_not_swallow_the_next_entry() {
+    let dir = temp_dir("torn-index");
+    std::fs::create_dir_all(&dir).unwrap();
+    // The end of a line a full disk cut short.
+    std::fs::write(dir.join("index.jsonl"), r#"{"token":"0000"#).unwrap();
+    let storage = FileProfilerStorage::new(&dir);
+    storage.write(&stored_profile("abc123", "/after")).unwrap();
+    storage.write(&stored_profile("def456", "/last")).unwrap();
+    let listed: Vec<String> = storage
+        .find(10)
+        .unwrap()
+        .into_iter()
+        .map(|p| p.url)
+        .collect();
+    assert_eq!(listed, ["/last", "/after"]);
 }

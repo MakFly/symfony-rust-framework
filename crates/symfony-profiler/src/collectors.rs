@@ -1,14 +1,15 @@
 //! The base data collectors and the data they store.
 
+use std::any::type_name;
 use std::collections::BTreeMap;
 use std::time::{Duration, SystemTime};
 
-use axum::http::{HeaderMap, HeaderName, header};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, header};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use symfony_container::service;
 use symfony_error::Problem;
-use symfony_routing::MatchedRoute;
+use symfony_routing::{MatchedRoute, RouteRecorder};
 use symfony_stopwatch::SECTION_EVENT;
 
 use crate::{Collect, CollectorData, DataCollector};
@@ -45,20 +46,31 @@ const REDACTED: [HeaderName; 4] = [
     header::SET_COOKIE,
 ];
 
+/// A header value as the profile stores it: every copy of a header goes
+/// through here, so a credential or a value marked sensitive is never
+/// stored.
+fn header_text(name: &HeaderName, value: &HeaderValue) -> String {
+    if value.is_sensitive() || REDACTED.contains(name) {
+        "[redacted]".to_owned()
+    } else {
+        value
+            .to_str()
+            .map_or_else(|_| "[non-UTF-8]".to_owned(), str::to_owned)
+    }
+}
+
+/// The first value of header `name`, through [`header_text`].
+fn first_header(map: &HeaderMap, name: HeaderName) -> Option<String> {
+    map.get(&name).map(|value| header_text(&name, value))
+}
+
 fn headers(map: &HeaderMap) -> BTreeMap<String, Vec<String>> {
     let mut headers: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for (name, value) in map {
-        let value = if value.is_sensitive() || REDACTED.contains(name) {
-            "[redacted]".to_owned()
-        } else {
-            value
-                .to_str()
-                .map_or_else(|_| "[non-UTF-8]".to_owned(), str::to_owned)
-        };
         headers
             .entry(name.as_str().to_owned())
             .or_default()
-            .push(value);
+            .push(header_text(name, value));
     }
     headers
 }
@@ -82,11 +94,7 @@ impl DataCollector for RequestDataCollector {
                 .unwrap_or_default()
                 .to_owned(),
             response_headers: headers(&response.headers),
-            content_type: response
-                .headers
-                .get(header::CONTENT_TYPE)
-                .and_then(|value| value.to_str().ok())
-                .map(str::to_owned),
+            content_type: first_header(&response.headers, header::CONTENT_TYPE),
         })
     }
 }
@@ -127,19 +135,23 @@ impl DataCollector for RouterDataCollector {
         let url = response
             .status
             .is_redirection()
-            .then(|| response.headers.get(header::LOCATION))
-            .flatten()
-            .and_then(|value| value.to_str().ok())
-            .map(str::to_owned);
-        let matched = response.extensions.get::<MatchedRoute>();
+            .then(|| first_header(&response.headers, header::LOCATION))
+            .flatten();
+        // Recorded before the handler ran, so known even if it panicked.
+        let matched = collect
+            .request()
+            .extensions
+            .get::<RouteRecorder>()
+            .and_then(RouteRecorder::get)
+            .or_else(|| response.extensions.get::<MatchedRoute>());
         serde_json::to_value(RouterData {
             route: matched.map(|route| route.name().to_owned()),
-            path: matched.map(|route| route.info.path.to_owned()),
-            handler: matched.map(|route| route.info.handler.to_owned()),
+            path: matched.map(|route| route.info().path.to_owned()),
+            handler: matched.map(|route| route.info().handler.to_owned()),
             params: matched
                 .map(|route| {
                     route
-                        .params
+                        .params()
                         .iter()
                         .map(|(name, value)| ((*name).to_owned(), value.clone()))
                         .collect()
@@ -233,6 +245,9 @@ impl DataCollector for TimeDataCollector {
     }
 }
 
+/// The class [`FlattenException`] gives a panic.
+pub const PANIC_CLASS: &str = "panic";
+
 /// The controller's error: Symfony's `ExceptionDataCollector`.
 #[service]
 pub struct ExceptionDataCollector;
@@ -247,7 +262,8 @@ pub struct ExceptionData {
 /// An error as collected: Symfony's `FlattenException`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FlattenException {
-    /// The error's Rust type; `panic` for a panic.
+    /// The error's Rust type; `panic` for a panic, `symfony_error::Problem`
+    /// for a 500 problem the handler returned.
     pub class: String,
     pub message: String,
     /// The messages of its sources, outermost first; a panic's location.
@@ -267,16 +283,23 @@ impl DataCollector for ExceptionDataCollector {
 
     fn collect(&self, collect: &Collect<'_>) -> serde_json::Result<Value> {
         let status_code = collect.response().status.as_u16();
-        // An error the error layer rendered (a handler's `symfony_error::Error`
-        // or a panic), readable in debug mode only, which is when the
-        // profiler runs; else one the kernel dispatched to `kernel.exception`.
-        let rendered =
-            Problem::unhandled(&collect.response().extensions).map(|problem| FlattenException {
-                class: problem.class().unwrap_or("panic").to_owned(),
+        // An error the error layer rendered (a handler's `symfony_error::Error`,
+        // a 500 problem it returned, or a panic), readable in debug mode only,
+        // which is when the profiler runs; else one the kernel dispatched to
+        // `kernel.exception`.
+        let rendered = Problem::unhandled(&collect.response().extensions).map(|problem| {
+            let class = match problem.class() {
+                Some(class) => class,
+                None if problem.is_panic() => PANIC_CLASS,
+                None => type_name::<Problem>(),
+            };
+            FlattenException {
+                class: class.to_owned(),
                 message: problem.detail().unwrap_or_default().to_owned(),
                 trace: problem.trace().unwrap_or_default().to_vec(),
                 status_code,
-            });
+            }
+        });
         let exception = rendered.or_else(|| {
             collect.exception().map(|error| {
                 let mut trace = Vec::new();

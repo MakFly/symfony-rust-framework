@@ -28,7 +28,7 @@ uuid = { version = "1.26.1", features = ["v4"] }
 symfony-container-codegen = { path = "../symfony-container-codegen" }
 
 [dev-dependencies]
-axum = { version = "0.8.9", default-features = false }
+axum = { version = "0.8.9", default-features = false, features = ["tokio"] }
 tracing-subscriber = { version = "0.3.23", default-features = false, features = ["fmt", "std"] }
 tokio = { version = "1.54.1", features = ["macros", "rt"] }
 tower = { version = "0.5.3", default-features = false, features = ["util"] }

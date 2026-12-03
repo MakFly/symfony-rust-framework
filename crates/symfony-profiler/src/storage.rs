@@ -2,7 +2,7 @@
 //! `FileProfilerStorage`.
 
 use std::fs::{self, OpenOptions};
-use std::io::{self, ErrorKind, Write};
+use std::io::{self, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -76,18 +76,38 @@ impl ProfilerStorage for FileProfilerStorage {
         if let Some(parent) = file.parent() {
             fs::create_dir_all(parent)?;
         }
-        // Written aside then renamed, so a reader never sees half a profile.
-        let partial = file.with_extension("partial");
-        fs::write(&partial, serde_json::to_vec(profile)?)?;
-        fs::rename(&partial, &file)?;
+        // Written aside, then linked under its name: a reader never sees
+        // half a profile, and a token already taken (two random tokens
+        // collided) is an error that leaves the stored profile as it was.
+        let partial = file.with_extension(format!("{}.partial", uuid::Uuid::new_v4().simple()));
+        let linked = fs::write(&partial, serde_json::to_vec(profile)?)
+            .and_then(|()| fs::hard_link(&partial, &file));
+        let _ = fs::remove_file(&partial);
+        linked.map_err(|error| match error.kind() {
+            ErrorKind::AlreadyExists => io::Error::new(
+                ErrorKind::AlreadyExists,
+                format!("a profile with token {} is already stored", profile.token()),
+            ),
+            _ => error,
+        })?;
         let mut line = serde_json::to_vec(&profile.summary())?;
         line.push(b'\n');
         let _lock = self.index.lock().unwrap_or_else(|e| e.into_inner());
-        OpenOptions::new()
+        let mut index = OpenOptions::new()
             .create(true)
+            .read(true)
             .append(true)
-            .open(self.index_file())?
-            .write_all(&line)
+            .open(self.index_file())?;
+        // A line cut short (a full disk) would swallow this one: end it first.
+        if index.metadata()?.len() > 0 {
+            let mut last = [0];
+            index.seek(SeekFrom::End(-1))?;
+            index.read_exact(&mut last)?;
+            if last != *b"\n" {
+                line.insert(0, b'\n');
+            }
+        }
+        index.write_all(&line)
     }
 
     fn read(&self, token: &str) -> io::Result<Option<Profile>> {
@@ -107,7 +127,7 @@ impl ProfilerStorage for FileProfilerStorage {
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
             Err(error) => return Err(error),
         };
-        // A line cut by a crash is skipped.
+        // A line cut short (a crash, a full disk) is skipped.
         Ok(index
             .lines()
             .rev()

@@ -14,6 +14,7 @@ use symfony_http_kernel::{
     BoxFuture, EventDispatcher, KernelError, KernelException, KernelRequest, KernelResponse,
     KernelTerminate, Listener, StopwatchToken,
 };
+use symfony_routing::RouteRecorder;
 use symfony_stopwatch::{Stopwatch, StopwatchEvent};
 use tokio::sync::watch;
 
@@ -239,6 +240,8 @@ impl Listener for ProfilerListener<KernelRequest> {
             if !self.profiler.collect && extensions.get::<EnableProfiler>().is_none() {
                 return;
             }
+            // Filled by the router before the handler runs.
+            extensions.insert(RouteRecorder::default());
             // Inside the request span: the records the debug logger keeps.
             if let Some(logs) = RequestLogs::current() {
                 extensions.insert(logs);
