@@ -1,0 +1,5 @@
+error: unknown parameter `sort` for route `post_show`, expected `id`
+  --> tests/ui/url/unknown_parameter.rs:10:33
+   |
+10 |     let _ = path!(show, id = 1, sort = "asc");
+   |                                 ^^^^

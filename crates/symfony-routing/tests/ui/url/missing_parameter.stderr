@@ -1,0 +1,5 @@
+error: missing parameter `book` for route `book_page`
+  --> tests/ui/url/missing_parameter.rs:10:19
+   |
+10 |     let _ = path!(book_page, page = 2);
+   |                   ^^^^^^^^^
