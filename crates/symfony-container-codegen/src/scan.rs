@@ -2,6 +2,7 @@
 //! the crate root, the way rustc resolves `mod` declarations.
 
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -233,14 +234,28 @@ impl Walker<'_> {
                     walk(&path.tree, local && path.ident == "self", presence, renames)
                 }
                 UseTree::Rename(rename) => {
-                    renames.insert(
-                        rename.rename.unraw().to_string(),
-                        Rename {
-                            original: rename.ident.unraw().to_string(),
-                            local,
-                            presence,
-                        },
-                    );
+                    let new = Rename {
+                        original: rename.ident.unraw().to_string(),
+                        local,
+                        presence,
+                    };
+                    match renames.entry(rename.rename.unraw().to_string()) {
+                        // The same alias of the same name under other cfgs
+                        // (`cfg(test)` and `cfg(not(test))`): present in
+                        // every build either is.
+                        Entry::Occupied(mut entry)
+                            if entry.get().original == new.original
+                                && entry.get().local == new.local =>
+                        {
+                            entry.get_mut().presence = entry.get().presence.or(presence);
+                        }
+                        Entry::Occupied(mut entry) => {
+                            entry.insert(new);
+                        }
+                        Entry::Vacant(entry) => {
+                            entry.insert(new);
+                        }
+                    }
                 }
                 UseTree::Group(group) => {
                     for tree in &group.items {
@@ -542,6 +557,22 @@ mod tests {
             )],
         );
         assert_eq!(scan(&dir).unwrap(), []);
+    }
+
+    #[test]
+    fn same_alias_under_complementary_cfgs_is_present_in_both_builds() {
+        let dir = write_crate(
+            "cfg-alias-both",
+            &[(
+                "src/lib.rs",
+                "#[cfg(test)]\nuse symfony_container::service as wired;\n\
+                 #[cfg(not(test))]\nuse symfony_container::service as wired;\n#[wired]\npub struct S;\n",
+            )],
+        );
+        assert_eq!(
+            scan(&dir).unwrap(),
+            [found("crate::S", "app/src/lib.rs:6", Scope::Shared, &[])]
+        );
     }
 
     #[test]

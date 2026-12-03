@@ -35,6 +35,14 @@ impl Presence {
         }
     }
 
+    /// Present where `self` or `other` is.
+    pub(crate) fn or(self, other: Self) -> Self {
+        Self {
+            library: self.library || other.library,
+            tests: self.tests || other.tests,
+        }
+    }
+
     pub(crate) fn never(self) -> bool {
         !self.library && !self.tests
     }
