@@ -212,7 +212,7 @@ struct PendingState {
 
 /// Symfony's `ProfilerListener`, one per kernel event:
 /// - `kernel.request` (first): picks the requests to profile;
-/// - `kernel.exception`: keeps the controller's error;
+/// - `kernel.exception` (first): keeps the controller's error;
 /// - `kernel.response` (priority -100): sets `X-Debug-Token`;
 /// - `kernel.terminate` (priority -1024): collects and saves the profile.
 pub struct ProfilerListener<E> {
@@ -258,6 +258,9 @@ impl Listener for ProfilerListener<KernelRequest> {
 
 impl Listener for ProfilerListener<KernelException> {
     type Event = KernelException;
+    /// First: a listener that sets a response stops the propagation, and
+    /// the error must be recorded before.
+    const PRIORITY: i32 = i32::MAX;
 
     fn handle<'a>(&'a self, event: &'a mut KernelException) -> BoxFuture<'a> {
         Box::pin(async move {

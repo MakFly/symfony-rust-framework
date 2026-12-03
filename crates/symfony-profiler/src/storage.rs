@@ -62,6 +62,28 @@ impl FileProfilerStorage {
     fn index_file(&self) -> PathBuf {
         self.dir.join("index.jsonl")
     }
+
+    /// Appends the profile's line to the index.
+    fn append_to_index(&self, profile: &Profile) -> io::Result<()> {
+        let mut line = serde_json::to_vec(&profile.summary())?;
+        line.push(b'\n');
+        let _lock = self.index.lock().unwrap_or_else(|e| e.into_inner());
+        let mut index = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .append(true)
+            .open(self.index_file())?;
+        // A line cut short (a full disk) would swallow this one: end it first.
+        if index.metadata()?.len() > 0 {
+            let mut last = [0];
+            index.seek(SeekFrom::End(-1))?;
+            index.read_exact(&mut last)?;
+            if last != *b"\n" {
+                line.insert(0, b'\n');
+            }
+        }
+        index.write_all(&line)
+    }
 }
 
 impl ProfilerStorage for FileProfilerStorage {
@@ -90,24 +112,11 @@ impl ProfilerStorage for FileProfilerStorage {
             ),
             _ => error,
         })?;
-        let mut line = serde_json::to_vec(&profile.summary())?;
-        line.push(b'\n');
-        let _lock = self.index.lock().unwrap_or_else(|e| e.into_inner());
-        let mut index = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .append(true)
-            .open(self.index_file())?;
-        // A line cut short (a full disk) would swallow this one: end it first.
-        if index.metadata()?.len() > 0 {
-            let mut last = [0];
-            index.seek(SeekFrom::End(-1))?;
-            index.read_exact(&mut last)?;
-            if last != *b"\n" {
-                line.insert(0, b'\n');
-            }
-        }
-        index.write_all(&line)
+        // A profile missing from the index would never be listed, and a
+        // retry would find its token taken: undo the link on failure.
+        self.append_to_index(profile).inspect_err(|_| {
+            let _ = fs::remove_file(&file);
+        })
     }
 
     fn read(&self, token: &str) -> io::Result<Option<Profile>> {

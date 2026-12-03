@@ -272,3 +272,80 @@ fn a_torn_index_line_does_not_swallow_the_next_entry() {
         .collect();
     assert_eq!(listed, ["/last", "/after"]);
 }
+
+#[test]
+fn a_failed_index_append_leaves_nothing_and_a_retry_completes() {
+    let dir = temp_dir("index-failure");
+    // A directory where the index file goes: the first append fails.
+    std::fs::create_dir_all(dir.join("index.jsonl")).unwrap();
+    let storage = FileProfilerStorage::new(&dir);
+    let profile = stored_profile("abc123", "/retried");
+    assert!(storage.write(&profile).is_err());
+    assert!(storage.read("abc123").unwrap().is_none());
+    let left: Vec<_> = std::fs::read_dir(dir.join("23/c1")).unwrap().collect();
+    assert!(left.is_empty(), "{left:?}");
+
+    std::fs::remove_dir(dir.join("index.jsonl")).unwrap();
+    storage.write(&profile).unwrap();
+    assert_eq!(storage.read("abc123").unwrap().unwrap().url(), "/retried");
+    let listed: Vec<String> = storage
+        .find(10)
+        .unwrap()
+        .into_iter()
+        .map(|p| p.token)
+        .collect();
+    assert_eq!(listed, ["abc123"]);
+}
+
+/// Answers every controller error itself, before the default priority.
+struct Answer;
+
+impl symfony_http_kernel::Listener for Answer {
+    type Event = symfony_http_kernel::KernelException;
+    const PRIORITY: i32 = 10;
+
+    fn handle<'a>(
+        &'a self,
+        event: &'a mut symfony_http_kernel::KernelException,
+    ) -> symfony_http_kernel::BoxFuture<'a> {
+        Box::pin(async move {
+            let response = axum::response::IntoResponse::into_response((
+                axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                "try later",
+            ));
+            event.set_response(response);
+        })
+    }
+}
+
+#[tokio::test]
+async fn the_error_is_recorded_even_when_a_listener_answers_it_first() {
+    let clock: Arc<dyn Clock> = Arc::new(MockClock::new(UNIX_EPOCH + Duration::from_secs(1)));
+    let stopwatch = Arc::new(Stopwatch::new(Arc::clone(&clock)));
+    let collectors: Vec<Arc<dyn DataCollector>> = vec![Arc::new(ExceptionDataCollector)];
+    let storage = Arc::new(FileProfilerStorage::new(temp_dir("answered")));
+    let profiler = Arc::new(Profiler::new(
+        storage,
+        collectors,
+        Arc::clone(&stopwatch),
+        clock,
+        true,
+    ));
+    let router = Router::new().route(
+        "/",
+        get(|| async {
+            Err::<&str, symfony_http_kernel::KernelError>(io::Error::other("disk full").into())
+        }),
+    );
+    let dispatcher = profiler.subscribe(EventDispatcher::new().listen(Answer));
+    let kernel = Kernel::new(router, dispatcher).with_stopwatch(stopwatch);
+    let profile = profile_of(kernel, "/").await;
+    assert_eq!(profile.status_code(), 503);
+    let exception = profile
+        .collector::<ExceptionData>()
+        .unwrap()
+        .exception
+        .unwrap();
+    assert_eq!(exception.message, "disk full");
+    assert_eq!(exception.status_code, 503);
+}
