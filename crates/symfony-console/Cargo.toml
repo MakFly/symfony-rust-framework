@@ -3,3 +3,13 @@ name = "symfony-console"
 version = "0.0.0"
 edition.workspace = true
 publish.workspace = true
+
+[dependencies]
+axum = "0.8.9"
+clap = "4.6.10"
+symfony-server = { path = "../symfony-server" }
+thiserror.workspace = true
+tokio = { version = "1.54.1", features = ["net"] }
+
+[dev-dependencies]
+tokio = { version = "1.54.1", features = ["io-util", "macros", "rt-multi-thread", "time"] }
