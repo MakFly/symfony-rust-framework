@@ -1,4 +1,4 @@
-//! Build-script side of the container: service discovery and graph checks, trait aliases, tags, decorators, autowired values, bundles, service metadata (US-3.1 to US-3.7, DEV-SFR-13 to DEV-SFR-19).
+//! Build-script side of the container: service discovery and graph checks, trait aliases, tags, decorators, autowired values, bundles, service metadata (US-3.1 to US-3.7, DEV-SFR-13 to DEV-SFR-19); facade re-exports and test overrides (US-1.0, DEV-SFR-78).
 //!
 //! Discovery uses Cargo `links` metadata (decision of the US-3.0 spike,
 //! DEV-SFR-12):
@@ -16,7 +16,15 @@
 //!   The application calls [`generate_container`] from its build script: it
 //!   scans its own sources, reads every manifest and writes
 //!   `OUT_DIR/container.rs`, which the application includes at its crate
-//!   root with `include!(concat!(env!("OUT_DIR"), "/container.rs"));`.
+//!   root with `include!(concat!(env!("OUT_DIR"), "/container.rs"));`;
+//! - a facade crate (`symfony`, DEV-SFR-78) calls
+//!   [`export_services_reexporting`] instead: its manifest also holds those
+//!   of its provider dependencies, their paths rewritten to the modules that
+//!   re-export them, so an application depending on the facade alone sees
+//!   their services. Generated code and the attribute macros then name the
+//!   components through the facade ([`component_path`]), and the generated
+//!   `Container::build_with` takes `symfony_container::Overrides` of trait
+//!   objects for tests.
 //!
 //! An invalid declaration or build environment stops the build script with
 //! `cargo::error=`; an invalid graph (a dependency nobody provides, a cycle,
