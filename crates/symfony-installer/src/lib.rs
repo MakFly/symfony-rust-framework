@@ -8,9 +8,9 @@
 //! ```
 //!
 //! [`new_project`] copies `skeleton/`, without its local files, into the
-//! target directory, names the package after the directory, and points the
-//! `symfony` dependency at this checkout's `crates/symfony` with an absolute
-//! path. Nothing is published
+//! target directory, writes its `.env` ([`DOT_ENV`]), names the package
+//! after the directory, and points the `symfony` dependency at this
+//! checkout's `crates/symfony` with an absolute path. Nothing is published
 //! to crates.io, so a path dependency is the simplest way for the project to
 //! build: no registry, no `[patch]`, and moving the project elsewhere on the
 //! machine keeps it building. Both paths are fixed when this crate is
@@ -24,6 +24,9 @@ use std::path::{Path, PathBuf};
 pub const SKELETON_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../skeleton");
 /// The framework crate the generated project depends on.
 const FRAMEWORK_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../symfony");
+/// The generated `.env`: `APP_DEBUG` follows `APP_ENV`, so it is not set
+/// and `APP_ENV=prod` alone turns debug off.
+pub const DOT_ENV: &str = "APP_ENV=dev\n";
 /// The skeleton's package name, replaced by the project's.
 const SKELETON_NAME: &str = "name = \"skeleton\"";
 /// The skeleton's dependency on the framework, relative to `skeleton/`.
@@ -61,7 +64,9 @@ pub fn new_project(target: &Path) -> Result<(), InstallError> {
 ///
 /// Local files are not copied: `.env.local` and `.env.*.local` at any depth
 /// (they may hold secrets), the root `target/` and `var/` (build output,
-/// cache and profiles), the paths the skeleton's `.gitignore` lists.
+/// cache and profiles), the paths the skeleton's `.gitignore` lists. The
+/// `.env` is not copied either: it is written with [`DOT_ENV`], so no
+/// `.env` left in the skeleton reaches a project.
 pub fn new_project_from(skeleton: &Path, target: &Path) -> Result<(), InstallError> {
     let name = target
         .file_name()
@@ -75,8 +80,10 @@ pub fn new_project_from(skeleton: &Path, target: &Path) -> Result<(), InstallErr
         io::ErrorKind::AlreadyExists => InstallError::Exists(target.to_owned()),
         _ => io_error(target)(source),
     })?;
-    let result =
-        copy_dir(skeleton, target, true).and_then(|()| rename_package(target, &name, &framework));
+    let dot_env = target.join(".env");
+    let result = copy_dir(skeleton, target, true)
+        .and_then(|()| fs::write(&dot_env, DOT_ENV).map_err(io_error(&dot_env)))
+        .and_then(|()| rename_package(target, &name, &framework));
     if result.is_err() {
         // Created by this call above, so ours alone.
         let _ = fs::remove_dir_all(target);
@@ -94,11 +101,11 @@ fn is_package_name(name: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
-/// A file or directory the skeleton's `.gitignore` ignores: `/target`,
-/// `/var/`, `.env.local` and `.env.*.local` (the second pattern covers the
-/// first).
+/// A file or directory not copied: the root `.env`, written instead, and
+/// what the skeleton's `.gitignore` ignores: `/target`, `/var/`,
+/// `.env.local` and `.env.*.local` (the second pattern covers the first).
 fn is_local(name: &str, root: bool) -> bool {
-    (root && (name == "target" || name == "var"))
+    (root && (name == "target" || name == "var" || name == ".env"))
         || (name.starts_with(".env.") && name.ends_with(".local"))
 }
 

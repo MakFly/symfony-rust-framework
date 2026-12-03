@@ -106,7 +106,6 @@ fn skeleton_follows_the_symfony_layout() {
         "src/event_subscriber",
         "src/security",
         "tests",
-        ".env",
         "AGENTS.md",
     ] {
         assert!(project.join(path).exists(), "no {path} in the project");
@@ -125,8 +124,12 @@ fn skeleton_follows_the_symfony_layout() {
         "{manifest}"
     );
     assert!(!project.join("src/main.rs").exists() && !project.join("src/bin").exists());
-    // `APP_DEBUG` follows `APP_ENV`, so `prod` alone turns debug off.
-    assert_eq!(read(&project.join(".env")), "APP_ENV=dev\n");
+    // The generator writes the `.env`; the skeleton ships none.
+    assert!(
+        !Path::new(symfony_installer::SKELETON_DIR)
+            .join(".env")
+            .exists()
+    );
     let gitignore = read(&project.join(".gitignore"));
     assert!(
         gitignore.lines().any(|line| line == ".env.local"),
@@ -164,6 +167,8 @@ fn skeleton_depends_on_symfony_alone_and_copies_profile_dev() {
 fn generated_project_is_named_and_builds_with_clippy_clean() {
     let manifest = read(&project().join("Cargo.toml"));
     assert!(manifest.contains("name = \"mon-api\""), "{manifest}");
+    // `APP_DEBUG` follows `APP_ENV`, so `prod` alone turns debug off.
+    assert_eq!(read(&project().join(".env")), "APP_ENV=dev\n");
     assert!(!manifest.contains("name = \"skeleton\""), "{manifest}");
     assert_success(&cargo(&["build"], &[]), "cargo build");
     assert_success(
@@ -196,7 +201,7 @@ fn skeleton_with_local_files(dir: &Path) -> PathBuf {
     }
     fs::create_dir_all(dir).expect("create the temp dir");
     symfony_installer::new_project(&skeleton).expect("copy the skeleton");
-    for local in [".env.local", ".env.dev.local", "config/.env.local"] {
+    for local in [".env", ".env.local", ".env.dev.local", "config/.env.local"] {
         fs::write(skeleton.join(local), "DATABASE_PASSWORD=hunter2\n").expect("write a local file");
     }
     for local in ["target", "var"] {
@@ -217,10 +222,12 @@ fn new_does_not_copy_local_files() {
         ".env.dev.local",
         "config/.env.local",
         "target",
+        "var",
     ] {
         assert!(!project.join(local).exists(), "{local} was copied");
     }
-    assert!(project.join(".env").exists());
+    // Written, not copied.
+    assert_eq!(read(&project.join(".env")), "APP_ENV=dev\n");
 }
 
 /// Sixteen runs race on one path, fifty times: the check and the creation
