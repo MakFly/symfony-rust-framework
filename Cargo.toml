@@ -1,0 +1,25 @@
+[workspace]
+resolver = "3"
+members = [
+    "spikes/linkme/framework",
+    "spikes/linkme/macros",
+    "spikes/linkme/bundle",
+    "spikes/linkme/app",
+    "spikes/buildrs/framework",
+    "spikes/buildrs/macros",
+    "spikes/buildrs/codegen",
+    "spikes/buildrs/bundle",
+    "spikes/buildrs/app",
+]
+
+[workspace.package]
+edition = "2024"
+publish = false
+
+[workspace.dependencies]
+linkme = "0.3.38"
+proc-macro2 = "1.0.107"
+quote = "1.0.47"
+syn = { version = "3.0.10", features = ["full"] }
+thiserror = "2.0.21"
+trybuild = "1.0.126"
