@@ -31,6 +31,12 @@
 //! - [`DebugProfilerCommand`] (`debug:profiler`) prints a profile by its
 //!   token, or lists the latest ones, as text.
 //!
+//! Never enable the profiler in production: as Symfony's
+//! `RequestDataCollector`, a profile stores the full URL and query string
+//! (a `?token=` included), the headers other than credentials
+//! (`Authorization`, `Cookie`, `Set-Cookie`, values marked sensitive), and
+//! in the exception and logger collectors error messages and log fields.
+//!
 //! As in Symfony's `test` environment (`framework.profiler.collect: false`),
 //! a profiler built with `collect` off profiles only the requests that carry
 //! [`EnableProfiler`] in their extensions: the test client's

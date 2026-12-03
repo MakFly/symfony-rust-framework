@@ -68,7 +68,9 @@
 //!   `MicroKernelTrait`). In the `test` environment only the requests the
 //!   test client enabled are profiled. `debug:profiler` shows a profile by
 //!   its token or lists the latest. Outside debug mode nothing is
-//!   collected.
+//!   collected. Profiles store full URLs, query strings, non-credential
+//!   headers, error messages and log fields: never enable the profiler in
+//!   production.
 
 #[cfg(feature = "runtime")]
 pub use symfony_clock as clock;
