@@ -5,7 +5,8 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::Path;
 
-use crate::{ConfigError, EnvValue, FromEnvironment, dotenv};
+use crate::dotenv::{self, Part, Raw, Resolver};
+use crate::{ConfigError, EnvValue, FromEnvironment};
 
 /// The application environment chosen with `APP_ENV`. Defaults to `dev`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -59,8 +60,8 @@ impl Environment {
     /// of `dir`, with the precedence of Symfony's `Dotenv::loadEnv`, highest
     /// first: real variable, `.env.{APP_ENV}.local`, `.env.{APP_ENV}`,
     /// `.env.local` (skipped when `APP_ENV` is `test`), `.env`. A missing file
-    /// is skipped. `$NAME` in a file resolves against the real variables,
-    /// then the files and lines read before it.
+    /// is skipped. As in Symfony 7.4, `$NAME` in a file resolves after every
+    /// file is merged: to the real variable, else to the final file value.
     ///
     /// `APP_ENV` is read from the real variables or `.env`, then `.env.local`
     /// may change it. When `.env.local` chooses `test`, its other variables
@@ -77,38 +78,43 @@ impl Environment {
         dir: impl AsRef<Path>,
     ) -> Result<Self, ConfigError> {
         let dir = dir.as_ref();
+        let app_env_in = |files: &HashMap<String, Raw>| Resolver::new(&real, files).get("APP_ENV");
         let mut files = HashMap::new();
-        read_dotenv(&dir.join(".env"), &real, &mut files)?;
+        read_dotenv(&dir.join(".env"), &mut files)?;
 
-        let lookup = |files: &HashMap<String, String>, name: &str| {
-            real.get(name).or_else(|| files.get(name)).cloned()
+        // As in Symfony, the default is stored like a file value, so files
+        // can refer to `$APP_ENV`.
+        let mut env_name = match app_env_in(&files)? {
+            Some(name) => name,
+            None => {
+                files.insert("APP_ENV".to_owned(), literal("dev"));
+                "dev".to_owned()
+            }
         };
-        let mut env_name = lookup(&files, "APP_ENV").unwrap_or_else(|| "dev".to_owned());
         if env_name != "test" {
             let mut with_local = files.clone();
-            read_dotenv(&dir.join(".env.local"), &real, &mut with_local)?;
-            env_name = lookup(&with_local, "APP_ENV").unwrap_or(env_name);
+            read_dotenv(&dir.join(".env.local"), &mut with_local)?;
+            env_name = app_env_in(&with_local)?.unwrap_or(env_name);
             if env_name == "test" {
-                files.insert("APP_ENV".to_owned(), env_name.clone());
+                files.insert("APP_ENV".to_owned(), literal("test"));
             } else {
                 files = with_local;
             }
         }
         // Validated before it becomes part of a file name.
         parse_var::<AppEnv>("APP_ENV", &env_name)?;
-        read_dotenv(&dir.join(format!(".env.{env_name}")), &real, &mut files)?;
-        read_dotenv(
-            &dir.join(format!(".env.{env_name}.local")),
-            &real,
-            &mut files,
-        )?;
+        read_dotenv(&dir.join(format!(".env.{env_name}")), &mut files)?;
+        read_dotenv(&dir.join(format!(".env.{env_name}.local")), &mut files)?;
 
-        let mut vars = files;
-        vars.extend(real);
-        let app_env = parse_var::<AppEnv>(
-            "APP_ENV",
-            vars.entry("APP_ENV".to_owned()).or_insert(env_name),
-        )?;
+        // References resolve only now, against the final merge.
+        let mut resolver = Resolver::new(&real, &files);
+        let mut vars = HashMap::new();
+        for name in files.keys().chain(real.keys()) {
+            if let Some(value) = resolver.get(name)? {
+                vars.insert(name.clone(), value);
+            }
+        }
+        let app_env = parse_var::<AppEnv>("APP_ENV", &vars["APP_ENV"])?;
         let debug = match vars.get("APP_DEBUG") {
             Some(raw) => parse_var::<bool>("APP_DEBUG", raw)?,
             None => app_env != AppEnv::Prod,
@@ -207,13 +213,14 @@ fn real_from_os(
     Ok(real)
 }
 
-/// Merges the entries of one dotenv file into `into`, later files winning.
-/// Error reasons never quote the file's content, which may hold secrets.
-fn read_dotenv(
-    path: &Path,
-    real: &HashMap<String, String>,
-    into: &mut HashMap<String, String>,
-) -> Result<(), ConfigError> {
+fn literal(value: &str) -> Raw {
+    vec![Part::Literal(value.to_owned())]
+}
+
+/// Merges the raw entries of one dotenv file into `into`, later files
+/// winning. Error reasons never quote the file's content, which may hold
+/// secrets.
+fn read_dotenv(path: &Path, into: &mut HashMap<String, Raw>) -> Result<(), ConfigError> {
     let file_error = |reason: String| ConfigError::File {
         path: path.to_owned(),
         reason,
@@ -223,8 +230,10 @@ fn read_dotenv(
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
         Err(err) => return Err(file_error(err.to_string())),
     };
-    dotenv::parse(&content, real, into)
-        .map_err(|line| file_error(format!("syntax error on line {line}")))
+    let entries = dotenv::parse(&content)
+        .map_err(|err| file_error(format!("{} on line {}", err.message, err.line)))?;
+    into.extend(entries);
+    Ok(())
 }
 
 #[cfg(all(test, unix))]

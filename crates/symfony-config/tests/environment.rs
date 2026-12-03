@@ -89,25 +89,53 @@ fn missing_required_variable_stops_startup_and_names_it() {
     );
 }
 
-/// `$NAME` resolves against the real variables first, then earlier files
-/// and lines, as in Symfony; single quotes stay literal.
+/// `$NAME` resolves to the real variable before a file value of the same
+/// name; single quotes stay literal.
 #[test]
-fn expansion_uses_real_variables_and_earlier_files() {
+fn expansion_prefers_the_real_variable_over_the_file() {
     let dir = dir(
         "expansion",
         &[
-            (".env", "DB_HOST=db\nDB_USER=app\n"),
+            (".env", "DB_HOST=file-db\nDB_USER=app\n"),
             (
                 ".env.prod",
-                "DATABASE_URL=\"postgres://${DB_USER}@${DB_HOST}/$DB_NAME\"\nRAW='$DB_HOST'\n",
+                "DATABASE_URL=\"postgres://${DB_USER}@${DB_HOST}/app\"\nRAW='$DB_HOST'\n",
             ),
         ],
     );
     let env =
-        Environment::load_from(real(&[("APP_ENV", "prod"), ("DB_NAME", "shop")]), &dir).unwrap();
+        Environment::load_from(real(&[("APP_ENV", "prod"), ("DB_HOST", "real-db")]), &dir).unwrap();
 
-    assert_eq!(env.get("DATABASE_URL"), Some("postgres://app@db/shop"));
+    assert_eq!(env.get("DATABASE_URL"), Some("postgres://app@real-db/app"));
     assert_eq!(env.get("RAW"), Some("$DB_HOST"));
+}
+
+/// As in Symfony 7.4, references resolve after every file is merged: a
+/// value of `.env` sees the redefinition in `.env.test`.
+#[test]
+fn expansion_sees_values_from_higher_priority_files() {
+    let dir = dir(
+        "expansion_late",
+        &[
+            (
+                ".env",
+                "DB_HOST=base\nDATABASE_URL=postgres://$DB_HOST/app\n",
+            ),
+            (".env.test", "DB_HOST=test-db\n"),
+        ],
+    );
+    let env = Environment::load_from(real(&[("APP_ENV", "test")]), &dir).unwrap();
+
+    assert_eq!(env.get("DATABASE_URL"), Some("postgres://test-db/app"));
+}
+
+/// The default `dev` is visible to references, as in Symfony.
+#[test]
+fn default_app_env_is_visible_to_references() {
+    let dir = dir("default_env_ref", &[(".env.dev", "QUEUE=jobs-$APP_ENV\n")]);
+    let env = Environment::load_from(HashMap::new(), &dir).unwrap();
+
+    assert_eq!(env.get("QUEUE"), Some("jobs-dev"));
 }
 
 /// When `.env.local` chooses `test`, its other variables never reach the
