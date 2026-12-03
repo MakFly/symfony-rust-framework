@@ -473,3 +473,31 @@ async fn dev_handler_built_500_has_its_detail_and_no_trace() {
         })
     );
 }
+
+// DEV-SFR-81: the profiler reads the full problem in debug mode only.
+#[tokio::test]
+async fn unhandled_problem_is_readable_in_debug_mode_only() {
+    let response = send(app(true), "GET", "/error").await;
+    let problem = Problem::unhandled(response.extensions()).expect("debug mode keeps it");
+    assert_eq!(problem.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(problem.detail(), Some("could not load user 42"));
+    assert!(problem.class().unwrap().ends_with("LoadFailed"));
+    assert_eq!(
+        problem.trace(),
+        Some(&["connection refused on 10.0.0.5:5432".to_owned()][..])
+    );
+    let panicked = send(app(true), "GET", "/panic").await;
+    let problem = Problem::unhandled(panicked.extensions()).expect("a panic too");
+    assert_eq!(problem.detail(), Some("index out of bounds in invoice 7"));
+    assert!(problem.is_panic());
+    assert!(
+        !Problem::unhandled(response.extensions())
+            .unwrap()
+            .is_panic()
+    );
+
+    for uri in ["/error", "/panic"] {
+        let response = send(app(false), "GET", uri).await;
+        assert!(Problem::unhandled(response.extensions()).is_none(), "{uri}");
+    }
+}

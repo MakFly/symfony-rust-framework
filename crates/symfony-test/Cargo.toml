@@ -4,10 +4,15 @@ version = "0.0.0"
 edition.workspace = true
 publish.workspace = true
 
+[features]
+# `Client::enable_profiler` and `Client::get_profile` (DEV-SFR-81).
+profiler = ["dep:symfony-profiler"]
+
 [dependencies]
 axum = { version = "0.8", default-features = false }
 serde = "1"
 serde_json = "1"
+symfony-profiler = { path = "../symfony-profiler", optional = true }
 symfony-test-macros = { path = "../symfony-test-macros" }
 thiserror.workspace = true
 tokio = { version = "1", features = ["rt"] }

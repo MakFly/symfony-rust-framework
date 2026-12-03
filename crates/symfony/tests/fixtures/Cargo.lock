@@ -218,6 +218,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "facade-no-profiler"
+version = "0.0.0"
+dependencies = [
+ "symfony",
+]
+
+[[package]]
+name = "facade-profiler-app"
+version = "0.0.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "symfony",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "form_urlencoded"
 version = "1.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -647,6 +665,7 @@ dependencies = [
  "symfony-error",
  "symfony-http-kernel",
  "symfony-log",
+ "symfony-profiler",
  "symfony-routing",
  "symfony-server",
  "symfony-stopwatch",
@@ -782,6 +801,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "symfony-profiler"
+version = "0.0.0"
+dependencies = [
+ "axum",
+ "clap",
+ "serde",
+ "serde_json",
+ "symfony-clock",
+ "symfony-console",
+ "symfony-container",
+ "symfony-container-codegen",
+ "symfony-error",
+ "symfony-http-kernel",
+ "symfony-log",
+ "symfony-routing",
+ "symfony-stopwatch",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+]
+
+[[package]]
 name = "symfony-routing"
 version = "0.0.0"
 dependencies = [
@@ -832,6 +875,7 @@ dependencies = [
  "axum",
  "serde",
  "serde_json",
+ "symfony-profiler",
  "symfony-test-macros",
  "thiserror",
  "tokio",

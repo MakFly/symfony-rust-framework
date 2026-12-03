@@ -34,6 +34,11 @@ monolog = ["runtime", "dep:symfony-log", "dep:tracing-subscriber"]
 # `symfony::stopwatch`, the `Arc<Stopwatch>` service, and the kernel timing
 # each request with it in debug mode.
 stopwatch = ["runtime", "dep:symfony-stopwatch"]
+# `symfony::profiler`: in debug mode, each request is profiled, its profile
+# stored under `var/cache/<env>/profiler`; `debug:profiler` reads them.
+# Off by default. Profiles store full URLs, query strings, non-credential
+# headers, error messages and log fields: never enable it in production.
+profiler = ["stopwatch", "dep:symfony-profiler", "symfony-test/profiler"]
 # `symfony::build()`, for the application's build script.
 build = ["dep:symfony-container-codegen"]
 
@@ -48,6 +53,7 @@ symfony-container-console = { path = "../symfony-container-console", optional = 
 symfony-error = { path = "../symfony-error", optional = true }
 symfony-http-kernel = { path = "../symfony-http-kernel", optional = true }
 symfony-log = { path = "../symfony-log", optional = true }
+symfony-profiler = { path = "../symfony-profiler", optional = true }
 symfony-routing = { path = "../symfony-routing", optional = true }
 symfony-server = { path = "../symfony-server", optional = true }
 symfony-stopwatch = { path = "../symfony-stopwatch", optional = true }

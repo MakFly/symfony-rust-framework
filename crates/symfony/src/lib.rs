@@ -6,8 +6,8 @@
 //! tests). An optional brick is a Cargo feature whose module does not exist
 //! without it: `monolog` (on by default) gives [`log`], Monolog-style
 //! channels, handlers and processors (DEV-SFR-80); `stopwatch` (on by
-//! default, DEV-SFR-79) adds [`stopwatch`]; `profiler` comes with
-//! DEV-SFR-81.
+//! default, DEV-SFR-79) adds [`stopwatch`]; `profiler` (off by default,
+//! DEV-SFR-81) adds `profiler`.
 //!
 //! ```toml
 //! [dependencies]
@@ -61,6 +61,16 @@
 //!   ([`http_kernel::Kernel::with_stopwatch`]) times each request in a
 //!   section of it: the event dispatches, the listeners and the handler.
 //!   Outside debug mode nothing is timed.
+//! - with the `profiler` feature, in debug mode, the kernel profiles each
+//!   request (`symfony::profiler`): every response carries `X-Debug-Token`
+//!   and its profile is written under `$APP_CACHE_DIR/<env>/profiler`
+//!   (`var/cache/<env>/profiler` without `APP_CACHE_DIR`, as Symfony's
+//!   `MicroKernelTrait`). In the `test` environment only the requests the
+//!   test client enabled are profiled. `debug:profiler` shows a profile by
+//!   its token or lists the latest. Outside debug mode nothing is
+//!   collected. Profiles store full URLs, query strings, non-credential
+//!   headers, error messages and log fields: never enable the profiler in
+//!   production.
 
 #[cfg(feature = "runtime")]
 pub use symfony_clock as clock;
@@ -76,6 +86,8 @@ pub use symfony_error as error;
 pub use symfony_http_kernel as http_kernel;
 #[cfg(feature = "monolog")]
 pub use symfony_log as log;
+#[cfg(feature = "profiler")]
+pub use symfony_profiler as profiler;
 #[cfg(feature = "runtime")]
 pub use symfony_routing as routing;
 #[cfg(feature = "runtime")]
