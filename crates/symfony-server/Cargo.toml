@@ -3,3 +3,14 @@ name = "symfony-server"
 version = "0.0.0"
 edition.workspace = true
 publish.workspace = true
+
+[dependencies]
+axum = "0.8.9"
+serde_json = "1.0.154"
+tokio = { version = "1.54.1", features = ["macros", "net", "rt", "signal", "time"] }
+tower = { version = "0.5.3", features = ["util"] }
+tracing = "0.1.44"
+
+[dev-dependencies]
+tokio = { version = "1.54.1", features = ["io-std", "io-util", "macros", "process", "rt-multi-thread", "sync", "time"] }
+tracing-subscriber = { version = "0.3.23", default-features = false, features = ["fmt", "std"] }
