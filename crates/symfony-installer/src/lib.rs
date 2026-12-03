@@ -55,7 +55,7 @@ const SKELETON_NAME: &str = "name = \"skeleton\"";
 /// The skeleton's dependency on the framework, relative to the root.
 const SKELETON_FRAMEWORK_PATH: &str = "path = \"framework/symfony\"";
 /// The manifest's last table: the framework's workspace tables follow it.
-const WORKSPACE: &str = "\n[workspace]\n";
+const WORKSPACE: &str = "[workspace]";
 
 #[derive(Debug, thiserror::Error)]
 pub enum InstallError {
@@ -175,10 +175,18 @@ fn rename_package(target: &Path, name: &str, framework: &Path) -> Result<(), Ins
     );
     let manifest = target.join("Cargo.toml");
     let text = fs::read_to_string(&manifest).map_err(io_error(&manifest))?;
-    let text = match text.find(WORKSPACE) {
-        Some(start) => &text[..start + WORKSPACE.len()],
-        None => &text,
-    };
+    // Up to the `[workspace]` line and its line ending, LF or CRLF (a
+    // Windows checkout).
+    let mut end = text.len();
+    let mut start = 0;
+    for line in text.split_inclusive('\n') {
+        start += line.len();
+        if line.trim_end() == WORKSPACE {
+            end = start;
+            break;
+        }
+    }
+    let text = &text[..end];
     let text = text
         .replacen(SKELETON_NAME, &package, 1)
         .replace(SKELETON_FRAMEWORK_PATH, &framework);
