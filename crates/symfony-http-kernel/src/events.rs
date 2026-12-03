@@ -120,7 +120,9 @@ impl KernelTerminate {
         &self.request
     }
 
-    /// The status and headers that were sent.
+    /// The status and headers as the kernel returned them. Layers outside
+    /// the kernel (compression, for example) may have changed what the
+    /// client received.
     pub fn response(&self) -> &response::Parts {
         &self.response
     }

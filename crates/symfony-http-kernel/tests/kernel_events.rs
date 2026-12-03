@@ -1,30 +1,31 @@
 //! One test per acceptance criterion of US-2.4 (DEV-SFR-9).
 
 use std::convert::Infallible;
-use std::future::Future;
+use std::fmt;
+use std::future::{Ready, poll_fn};
 use std::io;
-use std::pin::Pin;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
-use std::task::{Context, Poll, ready};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use axum::Router;
-use axum::ServiceExt as _;
-use axum::body::{Body, Bytes, HttpBody, to_bytes};
+use axum::body::{Body, to_bytes};
 use axum::extract::Request;
-use axum::http::StatusCode;
+use axum::http::header::SET_COOKIE;
+use axum::http::{HeaderValue, StatusCode};
+use axum::middleware::map_response;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
-use hyper::body::Frame;
+use axum::serve::Listener;
 use symfony_http_kernel::{
-    EventDispatcher, Kernel, KernelError, KernelException, KernelRequest, KernelTerminate, listener,
+    EventDispatcher, Kernel, KernelController, KernelError, KernelException, KernelListener,
+    KernelRequest, KernelTerminate, listener,
 };
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Notify, oneshot};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
+use tokio::sync::Notify;
 use tokio::time::timeout;
-use tower::ServiceExt as _;
+use tower::{BoxError, Service, ServiceExt as _, service_fn};
 
 async fn send(router: Router, dispatcher: EventDispatcher) -> (StatusCode, String) {
     let request = Request::builder().uri("/").body(Body::empty()).unwrap();
@@ -153,86 +154,74 @@ async fn on_terminate(event: &mut KernelTerminate) {
     TERMINATE_DONE.notify_one();
 }
 
-/// Sends "first", then "last" once `release` fires.
-struct GatedBody {
-    first: Option<Bytes>,
-    release: Option<oneshot::Receiver<()>>,
-}
+/// Hands the server one in-memory connection, then no more.
+struct OneConnection(Option<DuplexStream>);
 
-impl HttpBody for GatedBody {
-    type Data = Bytes;
-    type Error = Infallible;
+impl Listener for OneConnection {
+    type Io = DuplexStream;
+    type Addr = ();
 
-    fn poll_frame(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-    ) -> Poll<Option<Result<Frame<Bytes>, Infallible>>> {
-        if let Some(first) = self.first.take() {
-            return Poll::Ready(Some(Ok(Frame::data(first))));
+    async fn accept(&mut self) -> (DuplexStream, ()) {
+        match self.0.take() {
+            Some(io) => (io, ()),
+            None => std::future::pending().await,
         }
-        let Some(release) = self.release.as_mut() else {
-            return Poll::Ready(None);
-        };
-        ready!(Pin::new(release).poll(cx)).unwrap();
-        self.release = None;
-        Poll::Ready(Some(Ok(Frame::data(Bytes::from_static(b"last")))))
+    }
+
+    fn local_addr(&self) -> io::Result<()> {
+        Ok(())
     }
 }
 
-async fn read_until(stream: &mut TcpStream, received: &mut Vec<u8>, needle: &[u8]) {
-    while !received
-        .windows(needle.len())
-        .any(|window| window == needle)
-    {
-        let mut chunk = [0; 1024];
-        let read = stream.read(&mut chunk).await.unwrap();
-        assert_ne!(read, 0, "connection closed before {needle:?}");
+const BODY_LENGTH: usize = 64;
+
+async fn read_body_up_to(client: &mut DuplexStream, received: &mut Vec<u8>, length: usize) {
+    loop {
+        let head = received.windows(4).position(|window| window == b"\r\n\r\n");
+        if head.is_some_and(|head| received.len() - (head + 4) >= length) {
+            return;
+        }
+        let mut chunk = [0; 64];
+        let read = client.read(&mut chunk).await.unwrap();
+        assert_ne!(read, 0, "connection closed early");
         received.extend_from_slice(&chunk[..read]);
     }
 }
 
 #[tokio::test]
 async fn terminate_runs_after_the_response_is_sent() {
-    let (release_tx, release_rx) = oneshot::channel();
-    let release_rx = Arc::new(Mutex::new(Some(release_rx)));
-    let router = Router::new().route(
-        "/",
-        get(move || async move {
-            Response::new(Body::new(GatedBody {
-                first: Some(Bytes::from_static(b"first")),
-                release: release_rx.lock().unwrap().take(),
-            }))
-        }),
-    );
+    // A 4-byte pipe: the server cannot finish writing the response before
+    // the client has read nearly all of it.
+    let (mut client, server_io) = tokio::io::duplex(4);
+    let router = Router::new().route("/", get(|| async { "x".repeat(BODY_LENGTH) }));
     let kernel = Kernel::new(router, EventDispatcher::new().listen(on_terminate));
-    let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = tcp.local_addr().unwrap();
-    let server = tokio::spawn(axum::serve(tcp, kernel.into_make_service()).into_future());
+    let listener = KernelListener::new(OneConnection(Some(server_io)));
+    let server = tokio::spawn(axum::serve(listener, kernel).into_future());
 
-    let mut stream = TcpStream::connect(address).await.unwrap();
-    stream
-        .write_all(b"GET / HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n")
+    client
+        .write_all(b"GET / HTTP/1.1\r\nHost: test\r\n\r\n")
         .await
         .unwrap();
     let mut received = Vec::new();
     let step = Duration::from_secs(5);
-    timeout(step, read_until(&mut stream, &mut received, b"first"))
-        .await
-        .expect("the first chunk arrives");
+    timeout(
+        step,
+        read_body_up_to(&mut client, &mut received, BODY_LENGTH - 8),
+    )
+    .await
+    .expect("most of the body arrives");
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(
         !TERMINATE_STARTED.load(Ordering::SeqCst),
-        "terminate started while the body was still being sent",
+        "terminate started before the server wrote the whole response",
     );
 
-    release_tx.send(()).unwrap();
-    timeout(step, stream.read_to_end(&mut received))
-        .await
-        .expect("the whole body arrives while terminate is pending")
-        .unwrap();
-    let received = String::from_utf8(received).unwrap();
-    assert!(received.ends_with("last\r\n0\r\n\r\n"), "{received}");
-
+    timeout(
+        step,
+        read_body_up_to(&mut client, &mut received, BODY_LENGTH),
+    )
+    .await
+    .expect("the whole body arrives while terminate is pending");
     CLIENT_DONE.notify_one();
     timeout(step, TERMINATE_DONE.notified())
         .await
@@ -240,7 +229,169 @@ async fn terminate_runs_after_the_response_is_sent() {
     server.abort();
 }
 
+static SLOW_TERMINATE_GATE: Notify = Notify::const_new();
+
+#[listener]
+async fn slow_terminate(_event: &mut KernelTerminate) {
+    SLOW_TERMINATE_GATE.notified().await;
+}
+
+#[tokio::test]
+async fn terminations_wait_for_running_terminate_listeners() {
+    let router = Router::new().route("/", get(|| async { "ok" }));
+    let kernel = Kernel::new(router, EventDispatcher::new().listen(slow_terminate));
+    let terminations = kernel.terminations();
+    let request = Request::builder().uri("/").body(Body::empty()).unwrap();
+
+    drop(kernel.oneshot(request).await.unwrap());
+
+    assert!(
+        timeout(Duration::from_millis(100), terminations.wait())
+            .await
+            .is_err(),
+        "a graceful shutdown must be able to wait for the running listener",
+    );
+    SLOW_TERMINATE_GATE.notify_one();
+    timeout(Duration::from_secs(5), terminations.wait())
+        .await
+        .expect("terminations settle once the listener returns");
+}
+
+async fn clear_session(mut response: Response) -> Response {
+    response
+        .headers_mut()
+        .insert(SET_COOKIE, HeaderValue::from_static("session=; Max-Age=0"));
+    response
+}
+
+#[tokio::test]
+async fn unhandled_error_keeps_headers_set_inside_the_kernel() {
+    let router = Router::new()
+        .route("/", get(failing_handler))
+        .layer(map_response(clear_session));
+    let request = Request::builder().uri("/").body(Body::empty()).unwrap();
+
+    let response = Kernel::new(router, EventDispatcher::new())
+        .oneshot(request)
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(response.headers()[SET_COOKIE], "session=; Max-Age=0");
+}
+
+#[derive(Clone)]
+struct NeverReady;
+
+impl Service<Request> for NeverReady {
+    type Response = Response;
+    type Error = Infallible;
+    type Future = Ready<Result<Response, Infallible>>;
+
+    fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<Result<(), Infallible>> {
+        Poll::Pending
+    }
+
+    fn call(&mut self, _: Request) -> Self::Future {
+        unreachable!("never ready")
+    }
+}
+
+#[tokio::test]
+async fn kernel_is_not_ready_while_its_controller_is_not() {
+    let mut kernel = Kernel::new(NeverReady, EventDispatcher::new());
+
+    let readiness =
+        poll_fn(|cx| Poll::Ready(Service::<Request>::poll_ready(&mut kernel, cx))).await;
+
+    assert!(readiness.is_pending());
+}
+
+#[tokio::test]
+async fn box_error_service_reaches_kernel_exception() {
+    let service =
+        service_fn(|_: Request| async { Err::<Response, BoxError>("upstream timed out".into()) });
+    let request = Request::builder().uri("/").body(Body::empty()).unwrap();
+
+    let response = Kernel::new(service, EventDispatcher::new().listen(replace_error))
+        .oneshot(request)
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    assert_eq!(&body[..], b"handled: upstream timed out");
+}
+
+#[derive(Debug)]
+struct ConnectionFailed {
+    #[allow(dead_code)]
+    url: &'static str,
+}
+
+impl fmt::Display for ConnectionFailed {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("database unreachable")
+    }
+}
+
+impl std::error::Error for ConnectionFailed {}
+
 #[test]
-fn listener_on_a_non_event_type_does_not_compile() {
+fn kernel_error_debug_shows_only_the_message() {
+    let error = KernelError::from(ConnectionFailed {
+        url: "postgres://app:not-a-real-password@db/app",
+    });
+
+    assert_eq!(format!("{error:?}"), "KernelError(database unreachable)");
+}
+
+static EVENT_NAMED_LISTENER_RAN: AtomicBool = AtomicBool::new(false);
+
+/// Its own module: like any unit struct, `event` would turn every other
+/// `event` binding of the module into a pattern.
+mod named_event {
+    use std::sync::atomic::Ordering;
+
+    use symfony_http_kernel::{KernelResponse, listener};
+
+    #[listener]
+    pub async fn event(_: &mut KernelResponse) {
+        super::EVENT_NAMED_LISTENER_RAN.store(true, Ordering::SeqCst);
+    }
+}
+
+#[tokio::test]
+async fn listener_named_event_compiles_and_runs() {
+    send(
+        Router::new().route("/", get(|| async { "ok" })),
+        EventDispatcher::new().listen(named_event::event),
+    )
+    .await;
+
+    assert!(EVENT_NAMED_LISTENER_RAN.load(Ordering::SeqCst));
+}
+
+static UNIT_RETURN_LISTENER_RAN: AtomicBool = AtomicBool::new(false);
+
+#[listener]
+#[allow(clippy::unused_unit)]
+async fn explicit_unit_return(_event: &mut KernelController) -> () {
+    UNIT_RETURN_LISTENER_RAN.store(true, Ordering::SeqCst);
+}
+
+#[tokio::test]
+async fn listener_with_explicit_unit_return_compiles_and_runs() {
+    send(
+        Router::new().route("/", get(|| async { "ok" })),
+        EventDispatcher::new().listen(explicit_unit_return),
+    )
+    .await;
+
+    assert!(UNIT_RETURN_LISTENER_RAN.load(Ordering::SeqCst));
+}
+
+#[test]
+fn rejected_listeners_do_not_compile() {
     trybuild::TestCases::new().compile_fail("tests/ui/*.rs");
 }

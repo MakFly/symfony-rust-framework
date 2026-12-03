@@ -5,10 +5,10 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
-axum = { version = "0.8.9", default-features = false }
+axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio"] }
 hyper = { version = "1.13.0", default-features = false }
 symfony-http-kernel-macros = { path = "../symfony-http-kernel-macros" }
-tokio = { version = "1.54.1", default-features = false, features = ["rt"] }
+tokio = { version = "1.54.1", default-features = false, features = ["rt", "sync"] }
 tower = { version = "0.5.3", default-features = false }
 
 [dev-dependencies]

@@ -2,8 +2,9 @@
 
 use proc_macro::TokenStream;
 use quote::{quote, quote_spanned};
+use syn::parse::Parser;
 use syn::spanned::Spanned;
-use syn::{Error, FnArg, ItemFn, LitInt, ReturnType, Type, parse_macro_input};
+use syn::{Error, FnArg, ItemFn, LitInt, ReturnType, Type};
 
 /// Turns `async fn name(event: &mut E)` into a unit struct `name` that
 /// implements `symfony_http_kernel::Listener` for the event `E`.
@@ -21,11 +22,20 @@ pub fn listener(attr: TokenStream, item: TokenStream) -> TokenStream {
             Err(meta.error("unsupported listener argument, expected `priority = <i32>`"))
         }
     });
-    parse_macro_input!(attr with parser);
-    let function = parse_macro_input!(item as ItemFn);
-    expand(priority, function)
-        .unwrap_or_else(Error::into_compile_error)
-        .into()
+    let original = proc_macro2::TokenStream::from(item.clone());
+    let expanded = parser
+        .parse(attr)
+        .and_then(|()| expand(priority, syn::parse(item)?));
+    match expanded {
+        Ok(expanded) => expanded.into(),
+        // Keeps the function as written so that the error stands alone
+        // (no unused import, no unknown name where it is called).
+        Err(error) => {
+            let mut output = error.into_compile_error();
+            output.extend(original);
+            output.into()
+        }
+    }
 }
 
 fn expand(priority: Option<LitInt>, function: ItemFn) -> syn::Result<proc_macro2::TokenStream> {
@@ -42,13 +52,17 @@ fn expand(priority: Option<LitInt>, function: ItemFn) -> syn::Result<proc_macro2
             "a listener cannot be generic",
         ));
     }
-    if let ReturnType::Type(_, ty) = &signature.output {
+    if let ReturnType::Type(_, ty) = &signature.output
+        && !matches!(&**ty, Type::Tuple(unit) if unit.elems.is_empty())
+    {
         return Err(Error::new(ty.span(), "a listener returns nothing"));
     }
     let event = event_type(&function)?;
     let priority = match priority {
         Some(literal) => {
-            literal.base10_parse::<i32>()?;
+            literal.base10_parse::<i32>().map_err(|_| {
+                Error::new(literal.span(), "a listener priority must fit in an `i32`")
+            })?;
             quote!(#literal)
         }
         None => quote!(0),
@@ -62,6 +76,9 @@ fn expand(priority: Option<LitInt>, function: ItemFn) -> syn::Result<proc_macro2
         .filter(|attribute| attribute.path().is_ident("doc"));
     let event_binding = quote_spanned!(event.span()=> type Event = #event;);
 
+    // The `handle` parameter has a name no listener takes: a unit struct
+    // named like it (`#[listener] async fn event(..)`) would turn it into a
+    // pattern.
     Ok(quote! {
         #(#docs)*
         #[allow(non_camel_case_types)]
@@ -74,10 +91,10 @@ fn expand(priority: Option<LitInt>, function: ItemFn) -> syn::Result<proc_macro2
 
             fn handle<'a>(
                 &'a self,
-                event: &'a mut Self::Event,
+                __symfony_listener_event: &'a mut Self::Event,
             ) -> ::symfony_http_kernel::BoxFuture<'a> {
                 #function
-                ::std::boxed::Box::pin(#name(event))
+                ::std::boxed::Box::pin(#name(__symfony_listener_event))
             }
         }
     })

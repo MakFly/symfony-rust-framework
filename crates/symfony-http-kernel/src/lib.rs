@@ -10,6 +10,7 @@ mod dispatcher;
 mod error;
 mod events;
 mod kernel;
+mod terminate;
 
 pub use dispatcher::{BoxFuture, Event, EventDispatcher, Listener};
 pub use error::KernelError;
@@ -18,3 +19,4 @@ pub use events::{
 };
 pub use kernel::{Kernel, KernelLayer};
 pub use symfony_http_kernel_macros::listener;
+pub use terminate::{KernelIo, KernelListener, Terminations};
