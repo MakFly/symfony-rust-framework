@@ -1,3 +1,4 @@
+use std::any::type_name;
 use std::error::Error;
 use std::fmt;
 use std::sync::Arc;
@@ -13,41 +14,62 @@ use tower::BoxError;
 /// As a response it is a bare 500 that carries the error to the
 /// [`Kernel`](crate::Kernel), which turns it into a `KernelException` event.
 #[derive(Clone)]
-pub struct KernelError(Arc<dyn Error + Send + Sync + 'static>);
+pub struct KernelError {
+    error: Arc<dyn Error + Send + Sync + 'static>,
+    type_name: &'static str,
+}
 
 impl KernelError {
-    /// Wraps the boxed error of a tower service, which `From` cannot take:
-    /// `Box<dyn Error>` may implement `Error` one day.
-    pub(crate) fn from_boxed(error: BoxError) -> Self {
-        Self(Arc::from(error))
-    }
-
     pub fn error(&self) -> &(dyn Error + Send + Sync + 'static) {
-        &*self.0
+        &*self.error
     }
 }
 
 impl<E: Error + Send + Sync + 'static> From<E> for KernelError {
     fn from(error: E) -> Self {
-        Self(Arc::new(error))
+        Self {
+            error: Arc::new(error),
+            type_name: type_name::<E>(),
+        }
     }
 }
 
-/// Shows the error's message only: the `Debug` of the original error can
-/// hold what its message leaves out (a connection URL with credentials, for
-/// example). Use [`KernelError::error`] to inspect it on purpose.
+/// Shows the error's type only: its `Debug` or its message may hold a
+/// secret (a connection URL with credentials, a signed URL). Format the
+/// error itself with `{}` or [`KernelError::error`] to log it on purpose.
 impl fmt::Debug for KernelError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
-            .debug_tuple("KernelError")
-            .field(&format_args!("{}", self.0))
-            .finish()
+            .debug_struct("KernelError")
+            .field("type", &self.type_name)
+            .finish_non_exhaustive()
     }
 }
 
 impl fmt::Display for KernelError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Display::fmt(&self.0, formatter)
+        fmt::Display::fmt(&self.error, formatter)
+    }
+}
+
+/// The error of a controller service: anything that converts into
+/// `tower::BoxError`, or a [`KernelError`].
+pub trait IntoKernelError {
+    fn into_kernel_error(self) -> KernelError;
+}
+
+impl<E: Into<BoxError>> IntoKernelError for E {
+    fn into_kernel_error(self) -> KernelError {
+        KernelError {
+            error: Arc::from(self.into()),
+            type_name: type_name::<E>(),
+        }
+    }
+}
+
+impl IntoKernelError for KernelError {
+    fn into_kernel_error(self) -> KernelError {
+        self
     }
 }
 

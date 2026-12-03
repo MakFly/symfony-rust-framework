@@ -1,39 +1,42 @@
 use std::convert::Infallible;
-use std::future::Future;
+use std::future::{Future, poll_fn};
 use std::pin::Pin;
 use std::sync::Arc;
-use std::task::{Context, Poll, ready};
+use std::task::{Context, Poll};
 
 use axum::body::Body;
 use axum::extract::Request;
-use axum::http::header::{CONTENT_LENGTH, CONTENT_TYPE};
+use axum::http::header::{
+    CONTENT_DISPOSITION, CONTENT_ENCODING, CONTENT_LANGUAGE, CONTENT_LENGTH, CONTENT_LOCATION,
+    CONTENT_RANGE, CONTENT_TYPE, ETAG, LAST_MODIFIED, TRANSFER_ENCODING,
+};
 use axum::http::{HeaderValue, StatusCode, request};
 use axum::response::{IntoResponse, Response};
-use tower::{BoxError, Layer, Service};
+use tower::{Layer, Service};
 
-use crate::terminate::{Connection, TerminateOnDrop, Termination, Terminations};
+use crate::terminate::{TerminateOnDrop, Termination, Terminations};
 use crate::{
-    EventDispatcher, KernelController, KernelError, KernelException, KernelRequest, KernelResponse,
-    KernelTerminate,
+    EventDispatcher, IntoKernelError, KernelController, KernelError, KernelException,
+    KernelRequest, KernelResponse, KernelTerminate,
 };
 
 /// Wraps a controller service and dispatches the kernel events around each
-/// request. Controller errors (the service's own error, anything that
-/// converts into `tower::BoxError`, or a [`KernelError`] returned by an axum
-/// handler) go to `KernelException`; without a listener
+/// request. Controller errors (the service's error, or a [`KernelError`]
+/// returned by an axum handler) go to `KernelException`; without a listener
 /// that sets a response, the client gets a plain 500.
 ///
-/// Serve it with `axum::serve(KernelListener::new(listener), kernel)` so that
-/// `KernelTerminate` runs once the response is on the socket; as a plain
-/// service, it runs once the response body is released.
+/// The kernel is always ready: the controller's readiness is awaited after
+/// `KernelRequest`, so a listener can answer while the controller is busy,
+/// and a readiness error reaches `KernelException`. Put load shedding or
+/// concurrency limits inside the kernel, around the controller.
+///
+/// `KernelTerminate` runs once the server has released the response body
+/// (after its last frame, or when the client went away), so the kernel must
+/// be the outermost service.
 pub struct Kernel<S> {
     inner: S,
     dispatcher: Arc<EventDispatcher>,
     terminations: Terminations,
-    pub(crate) connection: Option<Connection>,
-    /// Error the controller returned from `poll_ready`, answered by the next
-    /// `call` through `KernelException`.
-    not_ready: Option<KernelError>,
 }
 
 impl<S> Kernel<S> {
@@ -42,8 +45,6 @@ impl<S> Kernel<S> {
             inner,
             dispatcher: Arc::new(dispatcher),
             terminations: Terminations::default(),
-            connection: None,
-            not_ready: None,
         }
     }
 
@@ -60,8 +61,6 @@ impl<S: Clone> Clone for Kernel<S> {
             inner: self.inner.clone(),
             dispatcher: Arc::clone(&self.dispatcher),
             terminations: self.terminations.clone(),
-            connection: self.connection.clone(),
-            not_ready: None,
         }
     }
 }
@@ -70,55 +69,34 @@ impl<S> Service<Request> for Kernel<S>
 where
     S: Service<Request, Response = Response> + Clone + Send + 'static,
     S::Future: Send,
-    S::Error: Into<BoxError>,
+    S::Error: IntoKernelError,
 {
     type Response = Response;
     type Error = Infallible;
     type Future = Pin<Box<dyn Future<Output = Result<Response, Infallible>> + Send>>;
 
-    /// Ready when the controller is. A readiness error is not a kernel
-    /// error: the next `call` answers it through `KernelException`.
-    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Infallible>> {
-        if self.not_ready.is_none()
-            && let Err(error) = ready!(self.inner.poll_ready(cx))
-        {
-            self.not_ready = Some(KernelError::from_boxed(error.into()));
-        }
+    fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<Result<(), Infallible>> {
         Poll::Ready(Ok(()))
     }
 
     fn call(&mut self, request: Request) -> Self::Future {
-        // The readied controller serves this call; the clone waits for the
-        // next `poll_ready`.
-        let fresh = self.inner.clone();
-        let inner = std::mem::replace(&mut self.inner, fresh);
-        let ready = self.not_ready.take().map_or(Ok(()), Err);
-        let context = CallContext {
-            dispatcher: Arc::clone(&self.dispatcher),
-            terminations: self.terminations.clone(),
-            connection: self.connection.clone(),
-        };
-        Box::pin(async move { Ok(handle(context, inner, ready, request).await) })
+        let inner = self.inner.clone();
+        let dispatcher = Arc::clone(&self.dispatcher);
+        let terminations = self.terminations.clone();
+        Box::pin(async move { Ok(handle(dispatcher, terminations, inner, request).await) })
     }
 }
 
-struct CallContext {
+async fn handle<S>(
     dispatcher: Arc<EventDispatcher>,
     terminations: Terminations,
-    connection: Option<Connection>,
-}
-
-async fn handle<S>(
-    context: CallContext,
     mut inner: S,
-    ready: Result<(), KernelError>,
     request: Request,
 ) -> Response
 where
     S: Service<Request, Response = Response>,
-    S::Error: Into<BoxError>,
+    S::Error: IntoKernelError,
 {
-    let dispatcher = context.dispatcher;
     let mut event = KernelRequest {
         request,
         response: None,
@@ -133,11 +111,14 @@ where
             dispatcher.dispatch(&mut event).await;
             let (parts, body) = event.request.into_parts();
             let request = Request::from_parts(parts.clone(), body);
+            let ready = poll_fn(|cx| inner.poll_ready(cx))
+                .await
+                .map_err(IntoKernelError::into_kernel_error);
             let outcome = match ready {
                 Ok(()) => inner
                     .call(request)
                     .await
-                    .map_err(|error| KernelError::from_boxed(error.into())),
+                    .map_err(IntoKernelError::into_kernel_error),
                 Err(error) => Err(error),
             };
             let response = match outcome {
@@ -171,12 +152,7 @@ where
     };
     let body = TerminateOnDrop {
         inner: body,
-        termination: Some(Termination::new(
-            dispatcher,
-            terminate,
-            &context.terminations,
-        )),
-        connection: context.connection,
+        termination: Some(Termination::new(dispatcher, terminate, &terminations)),
     };
     Response::from_parts(response_parts, Body::new(body))
 }
@@ -203,7 +179,20 @@ async fn on_exception(
     // response, such as a Set-Cookie that clears a session.
     let (mut parts, _) = failed.into_parts();
     parts.status = StatusCode::INTERNAL_SERVER_ERROR;
-    parts.headers.remove(CONTENT_LENGTH);
+    // Headers that described the failed body would misdescribe this one.
+    for header in [
+        CONTENT_DISPOSITION,
+        CONTENT_ENCODING,
+        CONTENT_LANGUAGE,
+        CONTENT_LENGTH,
+        CONTENT_LOCATION,
+        CONTENT_RANGE,
+        ETAG,
+        LAST_MODIFIED,
+        TRANSFER_ENCODING,
+    ] {
+        parts.headers.remove(header);
+    }
     parts.headers.insert(
         CONTENT_TYPE,
         HeaderValue::from_static("text/plain; charset=utf-8"),
@@ -241,8 +230,6 @@ impl<S> Layer<S> for KernelLayer {
             inner,
             dispatcher: Arc::clone(&self.dispatcher),
             terminations: self.terminations.clone(),
-            connection: None,
-            not_ready: None,
         }
     }
 }

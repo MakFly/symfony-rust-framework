@@ -4,7 +4,7 @@
 //! controller and dispatches the kernel events around each request, in
 //! Symfony's order: `KernelRequest`, `KernelController`, the controller,
 //! `KernelException` on error, `KernelResponse`, and `KernelTerminate` once
-//! the response body has been sent.
+//! the server has released the response body.
 
 mod dispatcher;
 mod error;
@@ -13,10 +13,10 @@ mod kernel;
 mod terminate;
 
 pub use dispatcher::{BoxFuture, Event, EventDispatcher, Listener};
-pub use error::KernelError;
+pub use error::{IntoKernelError, KernelError};
 pub use events::{
     KernelController, KernelException, KernelRequest, KernelResponse, KernelTerminate,
 };
 pub use kernel::{Kernel, KernelLayer};
 pub use symfony_http_kernel_macros::listener;
-pub use terminate::{KernelIo, KernelListener, Terminations};
+pub use terminate::Terminations;
