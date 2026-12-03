@@ -8,7 +8,7 @@ publish.workspace = true
 links = "symfony"
 
 [features]
-default = ["runtime"]
+default = ["runtime", "stopwatch"]
 # The framework components. The application's build script depends on the
 # facade with `default-features = false, features = ["build"]`: build
 # dependencies do not share features with normal ones, so the build script
@@ -30,6 +30,9 @@ runtime = [
     "dep:tracing",
     "dep:tracing-subscriber",
 ]
+# `symfony::stopwatch`, the `Arc<Stopwatch>` service, and the kernel timing
+# each request with it in debug mode.
+stopwatch = ["runtime", "dep:symfony-stopwatch"]
 # `symfony::build()`, for the application's build script.
 build = ["dep:symfony-container-codegen"]
 
@@ -46,6 +49,7 @@ symfony-http-kernel = { path = "../symfony-http-kernel", optional = true }
 symfony-log = { path = "../symfony-log", optional = true }
 symfony-routing = { path = "../symfony-routing", optional = true }
 symfony-server = { path = "../symfony-server", optional = true }
+symfony-stopwatch = { path = "../symfony-stopwatch", optional = true }
 symfony-test = { path = "../symfony-test", optional = true }
 tokio = { version = "1.54.1", features = ["io-std", "io-util", "rt-multi-thread"], optional = true }
 tracing = { version = "0.1.44", optional = true }
