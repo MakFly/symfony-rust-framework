@@ -19,10 +19,12 @@
 //!
 //! Routes are listed explicitly in a `routes!` call. Two routes of the same
 //! name in one crate do not compile, whether or not they share a table.
-//! Matching follows Symfony: routes are tried in the listed order, a path that
-//! matches no route (requirements included) is a 404, a path that matches
-//! only with other methods is a 405 with an `Allow` header. Requirements are
-//! checked against the percent-decoded segment, as the handler receives it.
+//! Each declared path is an axum route, so axum picks the path (a static
+//! segment wins over a placeholder) and the application keeps its own
+//! fallback, routes and middleware. Routes declared on the same path are tried
+//! in the listed order, as in Symfony: when the requirements reject the
+//! request it is a 404, when only the method differs it is a 405 with an
+//! `Allow` header. Requirements see the decoded value the handler receives.
 
 use std::convert::Infallible;
 use std::future::Future;
@@ -30,11 +32,11 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
-use axum::extract::{OriginalUri, Request};
+use axum::extract::{FromRequestParts, MatchedPath, RawPathParams, Request};
 use axum::handler::Handler;
 use axum::http::{HeaderValue, Method, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{MethodFilter, on};
+use axum::routing::{MethodFilter, MethodRouter, on};
 use regex::Regex;
 
 pub use symfony_routing_macros::{route, route_prefix};
@@ -65,6 +67,8 @@ pub struct RouteInfo {
     pub segments: &'static [Segment],
     #[doc(hidden)]
     pub duplicate_error: &'static str,
+    #[doc(hidden)]
+    pub placeholder_conflict_error: &'static str,
 }
 
 /// Implemented by `#[route]` on the companion struct of each handler.
@@ -87,7 +91,7 @@ macro_rules! routes {
 
 #[doc(hidden)]
 pub mod __private {
-    use super::RouteInfo;
+    use super::{RouteInfo, Segment};
 
     const fn same(a: &str, b: &str) -> bool {
         let (a, b) = (a.as_bytes(), b.as_bytes());
@@ -104,6 +108,25 @@ pub mod __private {
         true
     }
 
+    /// axum refuses two paths that reach the same position with placeholders
+    /// of different names (`/p/{id}` and `/p/{slug}`).
+    const fn placeholder_names_clash(a: &[Segment], b: &[Segment]) -> bool {
+        let mut i = 0;
+        while i < a.len() && i < b.len() {
+            match (&a[i], &b[i]) {
+                (Segment::Static(x), Segment::Static(y)) if same(x, y) => {}
+                (Segment::Param { name: x, .. }, Segment::Param { name: y, .. }) => {
+                    if !same(x, y) {
+                        return true;
+                    }
+                }
+                _ => return false,
+            }
+            i += 1;
+        }
+        false
+    }
+
     pub const fn assert_unique_names(routes: &[&RouteInfo]) {
         let mut i = 0;
         while i < routes.len() {
@@ -112,6 +135,9 @@ pub mod __private {
                 if same(routes[i].name, routes[j].name) {
                     panic!("{}", routes[j].duplicate_error);
                 }
+                if placeholder_names_clash(routes[i].segments, routes[j].segments) {
+                    panic!("{}", routes[j].placeholder_conflict_error);
+                }
                 j += 1;
             }
             i += 1;
@@ -119,9 +145,9 @@ pub mod __private {
     }
 }
 
-/// The application's routes, in matching order. Built by [`routes!`].
+/// The application's routes, in declaration order. Built by [`routes!`].
 pub struct Routes<S = ()> {
-    entries: Vec<(&'static RouteInfo, axum::Router<S>)>,
+    entries: Vec<(&'static RouteInfo, MethodRouter<S>)>,
 }
 
 impl<S: Clone + Send + Sync + 'static> Routes<S> {
@@ -147,12 +173,11 @@ impl<S: Clone + Send + Sync + 'static> Routes<S> {
             })
             .reduce(MethodFilter::or)
             .expect("#[route] requires a method");
-        let router = axum::Router::new().route(&axum_path(info), on(filter, handler));
-        self.entries.push((info, router));
+        self.entries.push((info, on(filter, handler)));
         self
     }
 
-    /// Declared routes, in matching order.
+    /// Declared routes, in declaration order.
     pub fn infos(&self) -> impl Iterator<Item = &'static RouteInfo> + '_ {
         self.entries.iter().map(|(info, _)| *info)
     }
@@ -162,24 +187,75 @@ impl<S: Clone + Send + Sync + 'static> Routes<S> {
         render_table(self.infos())
     }
 
-    /// Gives the handlers their state and returns a plain axum router.
+    /// Gives the handlers their state and returns a plain axum router with
+    /// one axum route per declared path (and per shorter path left when
+    /// trailing defaults are omitted). Routes sharing a path are tried in
+    /// declaration order; anything else is left to the application's router
+    /// (its `.fallback()`, its other routes, its middleware).
     pub fn with_state(self, state: S) -> axum::Router {
-        let routes = self
-            .entries
+        let mut groups: Vec<(String, Vec<Candidate>)> = Vec::new();
+        for (info, method_router) in self.entries {
+            let handler = method_router.with_state(state.clone());
+            let requirements = Arc::new(Requirements::new(info));
+            let optional = info
+                .segments
+                .iter()
+                .rev()
+                .take_while(|s| {
+                    matches!(
+                        s,
+                        Segment::Param {
+                            default: Some(_),
+                            ..
+                        }
+                    )
+                })
+                .count();
+            for missing in 0..=optional {
+                let kept = &info.segments[..info.segments.len() - missing];
+                let target = if missing == 0 {
+                    Target::Direct(handler.clone())
+                } else {
+                    let tail = &info.segments[kept.len()..];
+                    let values: Vec<String> = tail
+                        .iter()
+                        .map(|s| match s {
+                            Segment::Param {
+                                default: Some(d), ..
+                            } => percent_encode(d),
+                            _ => unreachable!("only trailing placeholders have defaults"),
+                        })
+                        .collect();
+                    Target::WithDefaults {
+                        tail: format!("/{}", values.join("/"))
+                            .parse()
+                            .expect("percent-encoded defaults"),
+                        router: axum::Router::new()
+                            .route_service(&axum_path(tail), RestoreUri(handler.clone())),
+                    }
+                };
+                let candidate = Candidate {
+                    info,
+                    requirements: requirements.clone(),
+                    target,
+                };
+                let pattern = axum_path(kept);
+                match groups.iter_mut().find(|(p, _)| *p == pattern) {
+                    Some((_, candidates)) => candidates.push(candidate),
+                    None => groups.push((pattern, vec![candidate])),
+                }
+            }
+        }
+        groups
             .into_iter()
-            .map(|(info, router)| CompiledRoute::new(info, router.with_state(state.clone())))
-            .collect();
-        // Real routes, not the fallback: an application `.fallback()` on the
-        // returned router must not replace the dispatcher. The catch-all uses
-        // the capture name axum gives its own nest tail, which axum keeps out
-        // of `Path` (axum 0.8 `routing/url_params.rs`), so handlers only see
-        // their declared placeholders. The routing tests fail if that changes.
-        let dispatcher = Dispatcher {
-            routes: Arc::new(routes),
-        };
-        axum::Router::new()
-            .route_service("/", dispatcher.clone())
-            .route_service("/{*__private__axum_nest_tail_param}", dispatcher)
+            .fold(axum::Router::new(), |router, (pattern, candidates)| {
+                router.route_service(
+                    &pattern,
+                    Dispatcher {
+                        candidates: Arc::new(candidates),
+                    },
+                )
+            })
     }
 }
 
@@ -190,10 +266,9 @@ impl Routes<()> {
     }
 }
 
-/// The path axum matches for a route: placeholders without requirement.
-fn axum_path(info: &RouteInfo) -> String {
-    let segments: Vec<String> = info
-        .segments
+/// The axum path for these segments: placeholders without requirement.
+fn axum_path(segments: &[Segment]) -> String {
+    let segments: Vec<String> = segments
         .iter()
         .map(|segment| match segment {
             Segment::Static(text) => (*text).to_string(),
@@ -243,118 +318,66 @@ fn render_table(infos: impl Iterator<Item = &'static RouteInfo>) -> String {
     out.join("\n") + "\n"
 }
 
-struct CompiledRoute {
-    info: &'static RouteInfo,
-    /// Requirement of each segment, anchored; `None` for static segments and
-    /// placeholders without requirement.
-    requirements: Vec<Option<Regex>>,
-    /// Segments that must be present: the rest have defaults.
-    required: usize,
-    router: axum::Router,
+/// Requirement of each placeholder of a route, anchored. `None` is Symfony's
+/// default requirement, `[^/]+`.
+struct Requirements(Vec<(&'static str, Option<Regex>)>);
+
+impl Requirements {
+    fn new(info: &RouteInfo) -> Self {
+        Requirements(
+            info.segments
+                .iter()
+                .filter_map(|segment| match segment {
+                    Segment::Param {
+                        name, requirement, ..
+                    } => Some((
+                        *name,
+                        requirement.map(|req| {
+                            Regex::new(&format!("^(?:{req})$")).expect("checked by #[route]")
+                        }),
+                    )),
+                    Segment::Static(_) => None,
+                })
+                .collect(),
+        )
+    }
+
+    /// Checks the values axum captured, decoded as the handler receives them.
+    /// Captures from an enclosing `nest` path are not this route's.
+    fn accept(&self, params: &RawPathParams) -> bool {
+        params.iter().all(
+            |(name, value)| match self.0.iter().find(|(n, _)| *n == name) {
+                Some((_, Some(regex))) => regex.is_match(value),
+                Some((_, None)) => !value.contains('/'),
+                None => true,
+            },
+        )
+    }
 }
 
-impl CompiledRoute {
-    fn new(info: &'static RouteInfo, router: axum::Router) -> Self {
-        let requirements = info
-            .segments
-            .iter()
-            .map(|segment| match segment {
-                Segment::Param {
-                    requirement: Some(req),
-                    ..
-                } => Some(Regex::new(&format!("^(?:{req})$")).expect("checked by #[route]")),
-                _ => None,
-            })
-            .collect();
-        let required = info
-            .segments
-            .iter()
-            .take_while(|s| {
-                !matches!(
-                    s,
-                    Segment::Param {
-                        default: Some(_),
-                        ..
-                    }
-                )
-            })
-            .count();
-        CompiledRoute {
-            info,
-            requirements,
-            required,
-            router,
-        }
-    }
+#[derive(Clone)]
+enum Target {
+    /// axum matched the declared path: call the handler as is.
+    Direct(MethodRouter),
+    /// axum matched the path without its trailing defaults: route the
+    /// defaults alone (`/1` against `/{page}`) through an inner router, which
+    /// appends their values to `Path` and their pattern to `MatchedPath`,
+    /// then [`RestoreUri`] gives the handler the URI it was sent.
+    WithDefaults { tail: Uri, router: axum::Router },
+}
 
-    /// Matches the request segments; on success returns the path to forward,
-    /// rebuilt with defaults when optional segments were left out.
-    fn matches(&self, segments: &[&str]) -> Option<Option<String>> {
-        let declared = self.info.segments;
-        if segments.len() < self.required || segments.len() > declared.len() {
-            return None;
-        }
-        for (i, value) in segments.iter().enumerate() {
-            let ok = match &declared[i] {
-                // axum matches static text against the raw path: so do we.
-                Segment::Static(text) => text == value,
-                // Requirements see the decoded value the handler receives, and
-                // axum cannot capture an empty segment.
-                Segment::Param { .. } => match percent_decode(value) {
-                    Some(decoded) if !decoded.is_empty() => match &self.requirements[i] {
-                        Some(regex) => regex.is_match(&decoded),
-                        None => !decoded.contains('/'),
-                    },
-                    _ => false,
-                },
-            };
-            if !ok {
-                return None;
-            }
-        }
-        if segments.len() == declared.len() {
-            return Some(None);
-        }
-        let defaults = declared[segments.len()..]
-            .iter()
-            .map(|segment| match segment {
-                Segment::Param {
-                    default: Some(default),
-                    ..
-                } => percent_encode(default),
-                _ => unreachable!("only trailing placeholders with a default are optional"),
-            });
-        let full: Vec<String> = segments
-            .iter()
-            .map(|s| s.to_string())
-            .chain(defaults)
-            .collect();
-        Some(Some(format!("/{}", full.join("/"))))
-    }
+struct Candidate {
+    info: &'static RouteInfo,
+    requirements: Arc<Requirements>,
+    target: Target,
+}
 
+impl Candidate {
     fn allows(&self, method: &Method) -> bool {
         self.info.methods.iter().any(|m| {
             *m == method.as_str() || (*method == Method::HEAD && *m == Method::GET.as_str())
         })
     }
-}
-
-/// Decodes `%XX` escapes; `None` when an escape or the UTF-8 is invalid.
-fn percent_decode(raw: &str) -> Option<String> {
-    let bytes = raw.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' {
-            let hex = std::str::from_utf8(bytes.get(i + 1..i + 3)?).ok()?;
-            out.push(u8::from_str_radix(hex, 16).ok()?);
-            i += 3;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
-    }
-    String::from_utf8(out).ok()
 }
 
 /// Escapes every byte that is not allowed as is in a path segment.
@@ -372,10 +395,36 @@ fn percent_encode(value: &str) -> String {
         .collect()
 }
 
-/// Picks the first matching route and forwards the request to its handler.
+/// The URI the dispatcher received, put back by [`RestoreUri`].
+#[derive(Clone)]
+struct DispatchedUri(Uri);
+
+/// Calls the handler with the URI the dispatcher received.
+#[derive(Clone)]
+struct RestoreUri(MethodRouter);
+
+impl tower::Service<Request> for RestoreUri {
+    type Response = Response;
+    type Error = Infallible;
+    type Future = <MethodRouter as tower::Service<Request>>::Future;
+
+    fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<Result<(), Infallible>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, mut req: Request) -> Self::Future {
+        if let Some(DispatchedUri(uri)) = req.extensions_mut().remove() {
+            *req.uri_mut() = uri;
+        }
+        tower::Service::call(&mut self.0, req)
+    }
+}
+
+/// Serves one axum path: picks the first route sharing it whose requirements
+/// and methods accept the request, else answers 404 or 405 with `Allow`.
 #[derive(Clone)]
 struct Dispatcher {
-    routes: Arc<Vec<CompiledRoute>>,
+    candidates: Arc<Vec<Candidate>>,
 }
 
 impl tower::Service<Request> for Dispatcher {
@@ -387,56 +436,65 @@ impl tower::Service<Request> for Dispatcher {
         Poll::Ready(Ok(()))
     }
 
-    fn call(&mut self, mut req: Request) -> Self::Future {
-        let path = req.uri().path().to_string();
-        let segments: Vec<&str> = match path.strip_prefix('/') {
-            Some("") => Vec::new(),
-            Some(rest) => rest.split('/').collect(),
-            None => vec![path.as_str()],
-        };
-        let mut allowed: Vec<&'static str> = Vec::new();
-        for route in self.routes.iter() {
-            let Some(rewrite) = route.matches(&segments) else {
-                continue;
-            };
-            if !route.allows(req.method()) {
-                // GET routes also serve HEAD, so `Allow` says so.
-                for method in route.info.methods {
-                    let implied: &[&'static str] = if *method == "GET" {
-                        &["GET", "HEAD"]
-                    } else {
-                        std::slice::from_ref(method)
-                    };
-                    for method in implied {
-                        if !allowed.contains(method) {
-                            allowed.push(method);
+    fn call(&mut self, req: Request) -> Self::Future {
+        let candidates = self.candidates.clone();
+        Box::pin(async move {
+            let (mut parts, body) = req.into_parts();
+            // A capture that is not valid UTF-8 once decoded matches nothing.
+            let params = RawPathParams::from_request_parts(&mut parts, &())
+                .await
+                .ok();
+            let mut req = Request::from_parts(parts, body);
+            let mut allowed: Vec<&'static str> = Vec::new();
+            for candidate in candidates.iter() {
+                if !params
+                    .as_ref()
+                    .is_some_and(|p| candidate.requirements.accept(p))
+                {
+                    continue;
+                }
+                if !candidate.allows(req.method()) {
+                    // GET routes also serve HEAD, so `Allow` says so.
+                    for method in candidate.info.methods {
+                        let implied: &[&'static str] = if *method == "GET" {
+                            &["GET", "HEAD"]
+                        } else {
+                            std::slice::from_ref(method)
+                        };
+                        for method in implied {
+                            if !allowed.contains(method) {
+                                allowed.push(method);
+                            }
                         }
                     }
+                    continue;
                 }
-                continue;
-            }
-            if let Some(new_path) = rewrite {
-                let original = req.uri().clone();
-                req.extensions_mut()
-                    .get_or_insert_with(|| OriginalUri(original.clone()));
-                let path_and_query = match original.query() {
-                    Some(query) => format!("{new_path}?{query}"),
-                    None => new_path,
+                return match &candidate.target {
+                    Target::Direct(handler) => {
+                        tower::Service::call(&mut handler.clone(), req).await
+                    }
+                    Target::WithDefaults { tail, router } => {
+                        let dispatched = std::mem::replace(req.uri_mut(), tail.clone());
+                        req.extensions_mut().insert(DispatchedUri(dispatched));
+                        // A root route has `/` as outer pattern: drop it so the
+                        // inner router does not produce `//{page}`.
+                        if req
+                            .extensions()
+                            .get::<MatchedPath>()
+                            .is_some_and(|m| m.as_str() == "/")
+                        {
+                            req.extensions_mut().remove::<MatchedPath>();
+                        }
+                        tower::Service::call(&mut router.clone(), req).await
+                    }
                 };
-                let mut parts = original.into_parts();
-                parts.path_and_query =
-                    Some(path_and_query.parse().expect("built from a valid path"));
-                *req.uri_mut() = Uri::from_parts(parts).expect("built from a valid uri");
             }
-            let mut router = route.router.clone();
-            return Box::pin(async move { tower::Service::call(&mut router, req).await });
-        }
-        let response = if allowed.is_empty() {
-            StatusCode::NOT_FOUND.into_response()
-        } else {
-            let allow = HeaderValue::from_str(&allowed.join(", ")).expect("method names");
-            (StatusCode::METHOD_NOT_ALLOWED, [(header::ALLOW, allow)]).into_response()
-        };
-        Box::pin(async move { Ok(response) })
+            Ok(if allowed.is_empty() {
+                StatusCode::NOT_FOUND.into_response()
+            } else {
+                let allow = HeaderValue::from_str(&allowed.join(", ")).expect("method names");
+                (StatusCode::METHOD_NOT_ALLOWED, [(header::ALLOW, allow)]).into_response()
+            })
+        })
     }
 }

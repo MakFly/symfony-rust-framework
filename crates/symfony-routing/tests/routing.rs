@@ -174,7 +174,52 @@ async fn application_fallback_does_not_replace_the_routes() {
     let app = routes![home]
         .into_router()
         .fallback(|| async { (StatusCode::NOT_FOUND, "custom") });
-    assert_eq!(send(app, "GET", "/").await.2, "home");
+    assert_eq!(send(app.clone(), "GET", "/").await.2, "home");
+    assert_eq!(send(app, "GET", "/absent").await.2, "custom");
+}
+
+#[tokio::test]
+async fn table_without_root_route_leaves_root_to_the_application() {
+    let app = routes![docs]
+        .into_router()
+        .route("/", axum::routing::get(|| async { "app home" }));
+    assert_eq!(send(app, "GET", "/").await.2, "app home");
+}
+
+#[tokio::test]
+async fn outer_middleware_sees_the_declared_path_as_matched_path() {
+    let app =
+        routes![home, blog::show, blog::index]
+            .into_router()
+            .layer(axum::middleware::from_fn(
+                |req: axum::extract::Request, next: axum::middleware::Next| async move {
+                    let matched = req
+                        .extensions()
+                        .get::<axum::extract::MatchedPath>()
+                        .map(|m| m.as_str().to_string())
+                        .unwrap_or_default();
+                    let mut response = next.run(req).await;
+                    response
+                        .headers_mut()
+                        .insert("x-matched", matched.parse().unwrap());
+                    response
+                },
+            ));
+    let matched = |uri: &'static str| {
+        let app = app.clone();
+        async move {
+            let request = Request::get(uri).body(Body::empty()).unwrap();
+            let response = app.oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{uri}");
+            response.headers()["x-matched"]
+                .to_str()
+                .unwrap()
+                .to_string()
+        }
+    };
+    assert_eq!(matched("/").await, "/");
+    assert_eq!(matched("/blog/posts/42").await, "/blog/posts/{id}");
+    assert_eq!(matched("/blog/2").await, "/blog/{page}");
 }
 
 #[route(GET, r"/decoded/{id<\d+>}/{slug}", name = "decoded")]
@@ -190,6 +235,18 @@ async fn requirements_see_the_decoded_segment() {
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
 
+#[route(GET, r"/space/{v<\s>}", name = "space")]
+async fn space() -> &'static str {
+    "space"
+}
+
+#[tokio::test]
+async fn invalid_escape_is_checked_as_the_handler_receives_it() {
+    // axum hands `%+9` to the handler unchanged, which is not whitespace.
+    let (status, _, _) = send(routes![space].into_router(), "GET", "/space/%+9").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
 #[route(GET, "/docs/{title?hello world}", name = "docs")]
 async fn docs(Path(title): Path<String>) -> String {
     title
@@ -200,6 +257,28 @@ async fn default_needing_escapes_reaches_the_handler() {
     assert_eq!(
         send(routes![docs].into_router(), "GET", "/docs").await.2,
         "hello world"
+    );
+}
+
+#[tokio::test]
+async fn default_on_a_uri_near_the_length_limit_still_reaches_the_handler() {
+    let uri = format!("/docs?q={}", "a".repeat(65_520));
+    let (status, _, body) = send(routes![docs].into_router(), "GET", &uri).await;
+    assert_eq!((status, body.as_str()), (StatusCode::OK, "hello world"));
+}
+
+#[route(GET, r"/books/{book<\d+>}/{page<\d+>?1}", name = "book_page")]
+async fn book_page(Path((book, page)): Path<(u32, u32)>) -> String {
+    format!("{book} {page}")
+}
+
+#[tokio::test]
+async fn default_after_a_captured_placeholder_gives_every_value_once() {
+    assert_eq!(
+        send(routes![book_page].into_router(), "GET", "/books/3")
+            .await
+            .2,
+        "3 1"
     );
 }
 
@@ -223,7 +302,8 @@ async fn placeholder_never_matches_an_empty_segment() {
 mod api {
     use symfony_routing::route as endpoint;
 
-    #[endpoint(GET, "/users", name = "api_users")]
+    #[rustfmt::skip]
+    #[endpoint(GET, "/users", name = "api_users",)]
     pub async fn users() -> &'static str {
         "users"
     }
@@ -238,4 +318,26 @@ async fn prefix_applies_to_aliased_route_with_trailing_comma() {
             .2,
         "users"
     );
+}
+
+#[route_prefix("/tasks")]
+mod tasks {
+    use symfony_routing::route as main;
+
+    #[main(GET, "/", name = "tasks")]
+    pub async fn list() -> &'static str {
+        "tasks"
+    }
+
+    #[tokio::main(flavor = "current_thread")]
+    pub async fn run() -> &'static str {
+        "ran"
+    }
+}
+
+#[test]
+fn prefix_leaves_other_crates_attributes_alone() {
+    let table: Routes = routes![tasks::list];
+    assert_eq!(table.infos().next().unwrap().path, "/tasks/");
+    assert_eq!(tasks::run(), "ran");
 }

@@ -9,7 +9,7 @@
 
 use proc_macro::TokenStream;
 use proc_macro2::{Span, TokenStream as TokenStream2};
-use quote::quote;
+use quote::{quote, quote_spanned};
 use syn::parse::{Parse, ParseStream};
 use syn::punctuated::Punctuated;
 use syn::{Ident, Item, ItemFn, ItemMod, LitStr, Token, bracketed, parse_macro_input};
@@ -280,10 +280,23 @@ fn expand_route(args: RouteArgs, func: ItemFn) -> syn::Result<TokenStream2> {
     let vis = &func.vis;
     let fn_name = ident.to_string();
     let duplicate_error = format!("route name `{}` is declared more than once", name.value());
+    let placeholder_conflict_error = format!(
+        "route `{}` names a placeholder differently from an earlier route on the same path: \
+         axum needs the same placeholder name at the same position",
+        name.value()
+    );
     // One exported macro per route name: `#[macro_export]` puts it at the
     // crate root, so two routes of the same name anywhere in the crate fail
     // with "defined multiple times", even when listed in different tables.
+    // Spanned on the name literal, so rustc points at both `name = "..."`.
     let marker = Ident::new(&name_marker(&name.value()), name.span());
+    let marker = quote_spanned! {name.span()=>
+        #[doc(hidden)]
+        #[macro_export]
+        macro_rules! #marker {
+            () => {};
+        }
+    };
     Ok(quote! {
         #func
 
@@ -291,11 +304,7 @@ fn expand_route(args: RouteArgs, func: ItemFn) -> syn::Result<TokenStream2> {
         #[allow(non_camel_case_types, dead_code)]
         #vis struct #ident {}
 
-        #[doc(hidden)]
-        #[macro_export]
-        macro_rules! #marker {
-            () => {};
-        }
+        #marker
 
         impl ::symfony_routing::Route for #ident {
             const INFO: ::symfony_routing::RouteInfo = ::symfony_routing::RouteInfo {
@@ -305,20 +314,21 @@ fn expand_route(args: RouteArgs, func: ItemFn) -> syn::Result<TokenStream2> {
                 handler: ::core::concat!(::core::module_path!(), "::", #fn_name),
                 segments: &[#(#segments),*],
                 duplicate_error: #duplicate_error,
+                placeholder_conflict_error: #placeholder_conflict_error,
             };
         }
     })
 }
 
-/// `__symfony_route_name_` plus the route name, escaped injectively:
-/// `_` becomes `__`, any other non alphanumeric byte becomes `_xHH`.
+/// `route_name_used_twice__` plus the route name, readable in rustc's
+/// "defined multiple times" error. Bytes that cannot appear in an identifier
+/// become `_xHH_` (so `post.show` and `post_x2e_show` would clash).
 fn name_marker(name: &str) -> String {
-    let mut marker = String::from("__symfony_route_name_");
+    let mut marker = String::from("route_name_used_twice__");
     for byte in name.bytes() {
         match byte {
-            b'_' => marker.push_str("__"),
-            b if b.is_ascii_alphanumeric() => marker.push(b as char),
-            b => marker.push_str(&format!("_x{b:02x}")),
+            b if b.is_ascii_alphanumeric() || b == b'_' => marker.push(b as char),
+            b => marker.push_str(&format!("_x{b:02x}_")),
         }
     }
     marker
@@ -355,8 +365,15 @@ pub fn route_prefix(attr: TokenStream, item: TokenStream) -> TokenStream {
     quote!(#module).into()
 }
 
+/// `#[name]` alone, or `#[symfony_routing::name]` for the macro's own names.
+/// Other paths ending in `name` (`#[tokio::main]`) belong to other crates.
 fn is_named(attr: &syn::Attribute, name: &str) -> bool {
-    attr.path().segments.last().is_some_and(|s| s.ident == name)
+    let segments = &attr.path().segments;
+    match segments.len() {
+        1 => segments[0].ident == name,
+        2 => segments[0].ident == "symfony_routing" && segments[1].ident == name,
+        _ => false,
+    }
 }
 
 /// Collects the names `route` is imported under: `use symfony_routing::route as get;`.
