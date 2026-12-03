@@ -112,7 +112,7 @@ fn skeleton_follows_the_symfony_layout() {
         assert!(project.join(path).exists(), "no {path} in the project");
     }
     let lib = read(&project.join("src/lib.rs"));
-    for module in ["routes", "services", "framework"] {
+    for module in ["routes", "services", "framework", "monolog"] {
         assert!(
             lib.contains(&format!("pub mod {module};")),
             "src/lib.rs does not include config's {module}:\n{lib}"
@@ -199,8 +199,10 @@ fn skeleton_with_local_files(dir: &Path) -> PathBuf {
     for local in [".env.local", ".env.dev.local", "config/.env.local"] {
         fs::write(skeleton.join(local), "DATABASE_PASSWORD=hunter2\n").expect("write a local file");
     }
-    fs::create_dir(skeleton.join("target")).expect("create target/");
-    fs::write(skeleton.join("target/junk"), "").expect("write a build file");
+    for local in ["target", "var"] {
+        fs::create_dir(skeleton.join(local)).expect("create a local directory");
+        fs::write(skeleton.join(local).join("junk"), "").expect("write a local file");
+    }
     skeleton
 }
 

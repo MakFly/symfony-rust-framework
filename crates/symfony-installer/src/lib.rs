@@ -60,8 +60,8 @@ pub fn new_project(target: &Path) -> Result<(), InstallError> {
 /// directory it created.
 ///
 /// Local files are not copied: `.env.local` and `.env.*.local` at any depth
-/// (they may hold secrets) and the root `target/`, the paths the skeleton's
-/// `.gitignore` lists.
+/// (they may hold secrets), the root `target/` and `var/` (build output,
+/// cache and profiles), the paths the skeleton's `.gitignore` lists.
 pub fn new_project_from(skeleton: &Path, target: &Path) -> Result<(), InstallError> {
     let name = target
         .file_name()
@@ -95,9 +95,11 @@ fn is_package_name(name: &str) -> bool {
 }
 
 /// A file or directory the skeleton's `.gitignore` ignores: `/target`,
-/// `.env.local` and `.env.*.local` (the second pattern covers the first).
+/// `/var/`, `.env.local` and `.env.*.local` (the second pattern covers the
+/// first).
 fn is_local(name: &str, root: bool) -> bool {
-    (root && name == "target") || (name.starts_with(".env.") && name.ends_with(".local"))
+    (root && (name == "target" || name == "var"))
+        || (name.starts_with(".env.") && name.ends_with(".local"))
 }
 
 /// Copies the content of `from` into the existing directory `to`, except
