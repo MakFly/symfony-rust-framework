@@ -62,9 +62,9 @@ fn expand(
     // service is reported on the field that asks for it. `Arc<dyn Trait>`
     // is checked by the build script, which picks the implementation.
     let requires = dependencies.iter().filter_map(|field| match &field.kind {
-        FieldKind::Service(ty) => Some(
-            quote_spanned!(ty.span()=> #rt::__private::require::<#name, #ty>();),
-        ),
+        FieldKind::Service(ty) => {
+            Some(quote_spanned!(ty.span()=> #rt::__private::require::<#name, #ty>();))
+        }
         _ => None,
     });
     Ok(quote! {

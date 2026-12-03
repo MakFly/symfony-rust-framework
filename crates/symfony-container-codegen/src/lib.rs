@@ -212,7 +212,12 @@ fn try_export_services(cfgs: &[&str], reexports: Option<&[(&str, &str)]>) -> Res
                 .services
                 .iter_mut()
                 .map(|service| &mut service.path)
-                .chain(reexported.traits.iter_mut().map(|declared| &mut declared.path))
+                .chain(
+                    reexported
+                        .traits
+                        .iter_mut()
+                        .map(|declared| &mut declared.path),
+                )
                 .chain(
                     reexported
                         .parameters
