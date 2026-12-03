@@ -1,0 +1,5 @@
+error: a listener takes exactly one argument: `event: &mut E` where `E` implements `Event`
+ --> tests/ui/listener_event_by_value.rs:4:28
+  |
+4 | async fn on_request(event: KernelRequest) {
+  |                            ^^^^^^^^^^^^^
