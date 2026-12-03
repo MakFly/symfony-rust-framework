@@ -21,9 +21,10 @@ const TRACESTATE: &str = "tracestate";
 pub fn extract(carrier: &dyn Extractor) -> Context {
     match carrier.get(TRACEPARENT).and_then(parse_traceparent) {
         Some((trace_id, span_id, flags)) => {
+            // Several `tracestate` header lines form one list.
             let state = carrier
-                .get(TRACESTATE)
-                .and_then(|value| TraceState::from_str(value).ok())
+                .get_all(TRACESTATE)
+                .and_then(|values| TraceState::from_str(&values.join(",")).ok())
                 .unwrap_or_default();
             let remote = SpanContext::new(trace_id, span_id, flags, true, state);
             Context::new().with_remote_span_context(remote)
@@ -33,7 +34,8 @@ pub fn extract(carrier: &dyn Extractor) -> Context {
 }
 
 /// Writes `cx`'s span context into `carrier`. Writes nothing when `cx`
-/// has no valid span context.
+/// has no valid span context. `tracestate` is always written, empty when
+/// `cx` has none, so a reused carrier never keeps a previous trace's state.
 pub fn inject(cx: &Context, carrier: &mut dyn Injector) {
     let span = cx.span();
     let sc = span.span_context();
@@ -49,10 +51,7 @@ pub fn inject(cx: &Context, carrier: &mut dyn Injector) {
             sc.trace_flags().to_u8()
         ),
     );
-    let state = sc.trace_state().header();
-    if !state.is_empty() {
-        carrier.set(TRACESTATE, state);
-    }
+    carrier.set(TRACESTATE, sc.trace_state().header());
 }
 
 /// Writes the context of the current `tracing` span into `carrier`.
@@ -66,6 +65,16 @@ pub struct HeaderExtractor<'a>(pub &'a HeaderMap);
 impl Extractor for HeaderExtractor<'_> {
     fn get(&self, key: &str) -> Option<&str> {
         self.0.get(key).and_then(|value| value.to_str().ok())
+    }
+
+    fn get_all(&self, key: &str) -> Option<Vec<&str>> {
+        let values: Vec<&str> = self
+            .0
+            .get_all(key)
+            .iter()
+            .filter_map(|value| value.to_str().ok())
+            .collect();
+        (!values.is_empty()).then_some(values)
     }
 
     fn keys(&self) -> Vec<&str> {

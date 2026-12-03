@@ -2,25 +2,28 @@
 
 mod common;
 
+use std::future::ready;
+
 use common::Recorder;
-use symfony_telemetry::sql::sql_span;
+use symfony_telemetry::sql::{sql_span, trace_query};
 use tracing_subscriber::layer::SubscriberExt;
 
-#[test]
-fn sql_span_records_statement_without_parameter_values() {
+#[tokio::test]
+async fn sql_span_records_statement_without_parameter_values() {
     let recorder = Recorder::default();
     let subscriber = tracing_subscriber::registry().with(recorder.clone());
+    let _guard = tracing::subscriber::set_default(subscriber);
     let statement = "SELECT id FROM users WHERE email = $1 AND password_hash = $2";
-    let params = ["alice@example.com", "s3cr3t-hash"];
+    let params = vec!["alice@example.com".to_owned(), "s3cr3t-hash".to_owned()];
 
-    tracing::subscriber::with_default(subscriber, || {
-        let span = sql_span("postgresql", statement);
-        let _entered = span.enter();
-        // Stand-in for the driver call that binds `params`.
-        assert_eq!(params.len(), 2);
-        tracing::info!("query executed");
-    });
+    // The driver stand-in receives the values inside the span.
+    let bound = trace_query("postgresql", statement, params.clone(), |params| {
+        tracing::info!(count = params.len(), "query executed");
+        ready(params)
+    })
+    .await;
 
+    assert_eq!(bound, params, "the values reached the driver");
     assert_eq!(recorder.value("db.query.text").as_deref(), Some(statement));
     assert_eq!(
         recorder.value("db.system.name").as_deref(),
@@ -31,11 +34,30 @@ fn sql_span_records_statement_without_parameter_values() {
         Some("SELECT")
     );
     for (span, field, value) in recorder.fields() {
-        for param in params {
+        for param in &params {
             assert!(
-                !value.contains(param),
+                !value.contains(param.as_str()),
                 "parameter value leaked in {span}.{field}: {value}"
             );
         }
     }
+}
+
+#[test]
+fn operation_name_skips_leading_comments() {
+    let recorder = Recorder::default();
+    let subscriber = tracing_subscriber::registry().with(recorder.clone());
+
+    tracing::subscriber::with_default(subscriber, || {
+        drop(sql_span(
+            "sqlite",
+            "/*batch*/ -- nightly\n  select id FROM users",
+        ));
+    });
+
+    assert_eq!(
+        recorder.value("db.operation.name").as_deref(),
+        Some("SELECT")
+    );
+    assert_eq!(recorder.value("otel.name").as_deref(), Some("SELECT"));
 }
