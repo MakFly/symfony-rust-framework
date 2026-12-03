@@ -1,0 +1,23 @@
+{% extends "Profiler/layout.html" %}
+
+{% block menu %}{% if p.fragments %}
+<span class="label">
+    <span class="icon" aria-hidden="true">{{ crate::icons::EVENT|safe }}</span>
+    <strong>Events</strong>
+</span>
+{% endif %}{% endblock %}
+
+{% block panel %}
+    <h2>Dispatched Events</h2>
+
+    <div class="sf-tabs">
+            <div class="tab">
+                <h3 class="tab-title">event_dispatcher</h3>
+                <div class="tab-content">
+                        <div class="empty empty-panel">
+                            <p>No events have been recorded. Check that debugging is enabled in the kernel.</p>
+                        </div>
+                </div>
+            </div>
+    </div>
+{% endblock %}

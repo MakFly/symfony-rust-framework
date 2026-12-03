@@ -8,6 +8,7 @@ use std::sync::Arc;
 use axum::Router;
 use axum::extract::Request;
 use axum::middleware::Next;
+#[cfg(feature = "monolog")]
 use axum::response::Response;
 use symfony_clock::Clock;
 #[cfg(any(feature = "monolog", feature = "profiler"))]
@@ -148,6 +149,20 @@ impl<C: AppContainer> Kernel<C> {
     ) -> Result<Self, ConfigError> {
         let container = Arc::new(C::build_with(&env, overrides)?);
         let route_table = routes.debug_router();
+        // The Routing panel's matching logs list the application's routes.
+        #[cfg(feature = "profiler")]
+        let route_entries: Vec<symfony_web_profiler::RouteEntry> = routes
+            .infos()
+            .map(|info| symfony_web_profiler::RouteEntry {
+                name: info.name.to_owned(),
+                methods: info
+                    .methods
+                    .iter()
+                    .map(|method| (*method).to_owned())
+                    .collect(),
+                path: info.path.to_owned(),
+            })
+            .collect();
         let router = with_error_handling(routes.with_state(Arc::clone(&container)), env.debug());
         #[cfg(feature = "profiler")]
         let profiles = Arc::new(FileProfilerStorage::new(profiler_dir(&env)));
@@ -176,6 +191,31 @@ impl<C: AppContainer> Kernel<C> {
             }
             let kernel = HttpKernel::new(router, dispatcher).with_stopwatch(stopwatch);
             terminations = Some(kernel.terminations());
+            // The profiler's own pages are served outside the kernel, so
+            // they are not profiled (Symfony's controller disables the
+            // profiler).
+            #[cfg(feature = "profiler")]
+            {
+                symfony_web_profiler::WebProfiler::new(profiles.clone())
+                    .with_routes(route_entries)
+                    .with_app(
+                        env.app_env().as_str(),
+                        env.debug(),
+                        env!("CARGO_PKG_VERSION"),
+                    )
+                    .router()
+                    .fallback_service(kernel)
+                    // The debug toolbar in each profiled HTML page.
+                    .layer(axum::middleware::from_fn(
+                        |request: Request, next: Next| async move {
+                            let headers = request.headers().clone();
+                            let response = next.run(request).await;
+                            symfony_web_profiler::WebProfiler::inject_toolbar(&headers, response)
+                                .await
+                        },
+                    ))
+            }
+            #[cfg(not(feature = "profiler"))]
             Router::new().fallback_service(kernel)
         } else {
             router

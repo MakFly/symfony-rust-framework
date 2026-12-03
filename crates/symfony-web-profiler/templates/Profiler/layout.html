@@ -1,0 +1,57 @@
+{% extends "Profiler/base.html" %}
+
+{% block body %}
+    <div class="container">
+        {% include "Profiler/header.html" %}
+
+        <div id="summary">
+        {% block summary %}
+            {% if let Some(summary) = p.summary %}
+                {% include "Profiler/_request_summary.html" %}
+            {% endif %}
+        {% endblock %}
+    </div>
+
+        <div id="content">
+            <main id="main">
+                <div id="sidebar">
+                    {% block sidebar %}
+                        <div id="sidebar-contents">
+                            <div id="sidebar-shortcuts">
+                                {% block sidebar_shortcuts_links %}
+                                    <div class="shortcuts">
+                                        <a class="btn btn-link" href="/_profiler/?limit=10">{{ crate::icons::SEARCH|safe }} Search profiles</a>
+                                        <a class="btn btn-link" href="{{ p.latest_href }}">Latest</a>
+                                    </div>
+                                {% endblock sidebar_shortcuts_links %}
+                            </div>
+
+                            {% if !p.menu.is_empty() %}
+                                <nav aria-label="Profiler menu">
+                                <ul id="menu-profiler">
+                                    {% for entry in p.menu %}
+                                            <li class="{{ entry.name }} {% if entry.name == p.panel %}selected{% endif %}">
+                                                <a href="/_profiler/{{ p.token }}?panel={{ entry.name }}&amp;type=request"{% if entry.name == p.panel %} aria-current="page"{% endif %}>{{ entry.html|safe }}</a>
+                                            </li>
+                                    {% endfor %}
+                                </ul>
+                                </nav>
+                            {% endif %}
+                        </div>
+
+                        {% include "Profiler/settings.html" %}
+                    {% endblock sidebar %}
+                </div>
+
+                <div id="collector-wrapper">
+                    <div id="collector-content">
+                        <script>
+                            {{ crate::assets::BASE_JS|safe }}
+                        </script>
+                        {% block panel %}{% endblock %}
+                    </div>
+                </div>
+            </main>
+        </div>
+    </div>
+{% endblock %}

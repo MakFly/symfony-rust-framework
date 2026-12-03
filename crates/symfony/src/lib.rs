@@ -67,7 +67,9 @@
 //!   (`var/cache/<env>/profiler` without `APP_CACHE_DIR`, as Symfony's
 //!   `MicroKernelTrait`). In the `test` environment only the requests the
 //!   test client enabled are profiled. `debug:profiler` shows a profile by
-//!   its token or lists the latest. Outside debug mode nothing is
+//!   its token or lists the latest. The web profiler serves the profiles
+//!   at `/_profiler/` and injects its debug toolbar into each profiled
+//!   HTML page (`symfony-web-profiler`). Outside debug mode nothing is
 //!   collected. Profiles store full URLs, query strings, non-credential
 //!   headers, error messages and log fields: never enable the profiler in
 //!   production.

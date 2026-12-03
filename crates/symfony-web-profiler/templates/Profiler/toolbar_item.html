@@ -1,0 +1,7 @@
+{# Symfony's `toolbar_item.html.twig`; the including block sets `name`, `icon`, `text`, `status`, `link`, `additional_classes` and `accessible_label`. #}
+<div class="sf-toolbar-block sf-toolbar-block-{{ name }} sf-toolbar-status-{{ status }} {{ additional_classes }}" data-accessible-label="{{ accessible_label }}" >
+    {% if link %}<a href="{{ p.base_url }}/_profiler/{{ p.token }}?panel={{ name }}" aria-controls="sf-toolbar-info-{{ name }}-{{ p.token }}" aria-haspopup="dialog" aria-keyshortcuts="ArrowDown">{% endif %}
+        <div class="sf-toolbar-icon"{% if !link %} aria-controls="sf-toolbar-info-{{ name }}-{{ p.token }}" aria-haspopup="dialog" aria-keyshortcuts="ArrowDown"{% endif %}>{{ icon|safe }}</div>
+    {% if link %}</a>{% endif %}
+        <div class="sf-toolbar-info" id="sf-toolbar-info-{{ name }}-{{ p.token }}" role="dialog" aria-roledescription="details" aria-label="{{ accessible_label }}" tabindex="-1">{{ text|safe }}</div>
+</div>

@@ -1,0 +1,146 @@
+{% extends "Profiler/layout.html" %}
+
+{% block head %}
+    {{ super() }}
+
+    <style>
+        #timeline-control {
+            background: var(--table-background);
+            box-shadow: var(--shadow);
+            margin: 1em 0;
+            padding: 10px;
+        }
+        #timeline-control label {
+            font-weight: bold;
+            margin-right: 1em;
+        }
+        #timeline-control input {
+            background: var(--metric-value-background);
+            font-size: 16px;
+            padding: 4px;
+            text-align: right;
+            width: 5em;
+        }
+        #timeline-control .help {
+            margin-left: 1em;
+        }
+
+        .sf-profiler-timeline .legends {
+            font-size: 12px;
+            line-height: 1.5em;
+        }
+        .sf-profiler-timeline .legends button {
+            color: var(--color-text);
+        }
+        .sf-profiler-timeline + p.help {
+            margin-top: 0;
+        }
+    </style>
+{% endblock %}
+
+{% block toolbar %}{% if p.fragments %}
+    {% let name = "time" %}
+    {% let status = c.status_color() %}
+    {% let link = true %}
+    {% let additional_classes = "" %}
+    {% let accessible_label = "Time" %}
+    {% set icon %}
+        {{ crate::icons::TIME|safe }}
+        <span class="sf-toolbar-value">{{ c.total_time() }}</span>
+        <span class="sf-toolbar-label">ms</span>
+    {% endset %}
+
+    {% set text %}
+        <div class="sf-toolbar-info-piece">
+            <b>Total time</b>
+            <span>{{ c.total_time() }} ms</span>
+        </div>
+        <div class="sf-toolbar-info-piece">
+            <b>Initialization time</b>
+            <span>{{ c.initialization_time() }} ms</span>
+        </div>
+    {% endset %}
+
+    {% include "Profiler/toolbar_item.html" %}
+{% endif %}{% endblock %}
+
+{% block menu %}{% if p.fragments %}
+    <span class="label">
+        <span class="icon" aria-hidden="true">{{ crate::icons::TIME|safe }}</span>
+        <strong>Performance</strong>
+    </span>
+{% endif %}{% endblock %}
+
+{% block panel %}
+    <h2>Performance metrics</h2>
+
+    <div class="metrics">
+        <div class="metric-group">
+            <div class="metric">
+                <span class="value">{{ "{:.0}"|format(c.duration_ms) }} <span class="unit">ms</span></span>
+                <span class="label">Total execution time</span>
+            </div>
+
+            <div class="metric">
+                <span class="value">{{ "{:.0}"|format(c.init_ms) }} <span class="unit">ms</span></span>
+                <span class="label">Symfony initialization</span>
+            </div>
+        </div>
+
+        {% if let Some(mib) = c.memory_mib %}
+            <div class="metric-divider"></div>
+
+            <div class="metric">
+                <span class="value">{{ "{:.2}"|format(mib) }} <span class="unit">MiB</span></span>
+                <span class="label">Peak memory usage</span>
+            </div>
+        {% endif %}
+    </div>
+
+    <h2>Execution timeline</h2>
+
+    {% if c.events.is_empty() %}
+        <div class="empty">
+            <p>No timing events have been recorded. Check that symfony/stopwatch is installed and debugging enabled in the kernel.</p>
+        </div>
+    {% else %}
+    <form id="timeline-control" action="" method="get">
+        <input type="hidden" name="panel" value="time">
+        <label for="threshold">Threshold</label>
+        <input type="number" name="threshold" id="threshold" value="1" min="0" placeholder="1.1"> ms
+        <span class="help">(timeline only displays events with a duration longer than this threshold)</span>
+    </form>
+
+    <div class="sf-profiler-timeline">
+        <div id="legend-{{ p.token }}" class="legends"></div>
+        <svg id="timeline-{{ p.token }}" class="timeline-graph"></svg>
+        <script>
+            window.addEventListener('load', function onLoad() {
+                const theme = new Theme();
+
+                new TimelineEngine(
+                    theme,
+                    new SvgRenderer(document.getElementById('timeline-{{ p.token }}')),
+                    new Legend(document.getElementById('legend-{{ p.token }}'), theme),
+                    document.getElementById('threshold'),
+                    {{ c.request_data(p.token)|safe }}
+                );
+            });
+        </script>
+    </div>
+
+<svg id="timeline-template" width="0" height="0">
+  <defs>
+    <pattern id="subrequest" class="timeline-subrequest-pattern" patternUnits="userSpaceOnUse" width="20" height="20" viewBox="0 0 40 40">
+        <path d="M0 40L40 0H20L0 20M40 40V20L20 40"/>
+    </pattern>
+  </defs>
+</svg>
+<style>
+{{ crate::assets::TIME_CSS|safe }}
+</style>
+<script>
+{{ crate::assets::TIME_JS|safe }}
+</script>
+    {% endif %}
+{% endblock %}

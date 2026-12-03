@@ -1,0 +1,240 @@
+{# Symfony db panel with no collected data, as WebProfilerBundle 8.1.12 renders it. #}
+{% extends "Profiler/layout.html" %}
+
+{% block menu %}{% if p.fragments %}    <span class="label  disabled">
+        <span class="icon"><svg xmlns="http://www.w3.org/2000/svg" data-icon-name="icon-tabler-database" width="24" height="24" viewBox="0 0 24 24" stroke-width="1.5" stroke="currentColor" fill="none" stroke-linecap="round" stroke-linejoin="round">
+    <path stroke="none" d="M0 0h24v24H0z" fill="none"></path>
+    <ellipse cx="12" cy="6" rx="8" ry="3"></ellipse>
+    <path d="M4 6v6a8 3 0 0 0 16 0v-6"></path>
+    <path d="M4 12v6a8 3 0 0 0 16 0v-6"></path>
+</svg>
+</span>
+        <strong>Doctrine</strong>
+            </span>
+{% endif %}{% endblock %}
+
+{% block panel %}
+
+                                        <style>
+        :root {
+            --query-time-bar-color: var(--gray-200);
+        }
+        .theme-dark {
+            --query-time-bar-color: var(--gray-700);
+        }
+        .time-container { position: relative; }
+        .time-container .nowrap { position: relative; z-index: 1; text-shadow: 0 0 2px var(--page-background); }
+        .time-bar { display: block; position: absolute; top: 0; left: 0; bottom: 0; background: var(--query-time-bar-color); }
+        .sql-runnable.sf-toggle-content.sf-toggle-visible { display: flex; flex-direction: column; }
+        .sql-runnable button { align-self: end; }
+                .highlight .keyword   { color: var(--highlight-keyword); font-weight: bold; }
+        .highlight .word      { color: var(--color-text); }
+        .highlight .variable  { color: var(--highlight-variable); }
+        .highlight .symbol    { color: var(--color-text); }
+        .highlight .comment   { color: var(--highlight-comment); }
+        .highlight .string    { color: var(--highlight-string); }
+        .highlight .number    { color: var(--highlight-constant); font-weight: bold; }
+        .highlight .error     { color: var(--highlight-error); }
+            </style>
+
+    <h2>Query Metrics</h2>
+
+    <div class="metrics">
+        <div class="metric-group">
+            <div class="metric">
+                <span class="value">0</span>
+                <span class="label">Database Queries</span>
+            </div>
+
+            <div class="metric">
+                <span class="value">0</span>
+                <span class="label">Different statements</span>
+            </div>
+
+            <div class="metric">
+                <span class="value">0.00 ms</span>
+                <span class="label">Query time</span>
+            </div>
+
+            <div class="metric">
+                <span class="value">0</span>
+                <span class="label">Invalid entities</span>
+            </div>
+
+            <div class="metric">
+                <span class="value">0</span>
+                <span class="label">Managed entities</span>
+            </div>
+        </div>
+
+            </div>
+
+    <div class="sf-tabs" style="margin-top: 20px;">
+        <div class="tab disabled">
+                        <h3 class="tab-title">
+                                    Queries
+                            </h3>
+
+            <div class="tab-content">
+                                    <div class="empty">
+                        <p>No executed queries.</p>
+                    </div>
+                            </div>
+        </div>
+
+        <div class="tab ">
+            <h3 class="tab-title">Database Connections</h3>
+            <div class="tab-content">
+                                        <table>
+        <thead>
+        <tr>
+            <th scope="col" class="key">Name</th>
+            <th scope="col">Service</th>
+        </tr>
+        </thead>
+        <tbody>
+                    <tr>
+                <th scope="row">default</th>
+                <td>doctrine.dbal.default_connection</td>
+            </tr>
+                </tbody>
+    </table>
+
+                            </div>
+        </div>
+
+        <div class="tab ">
+            <h3 class="tab-title">Entity Managers</h3>
+            <div class="tab-content">
+
+                                        <table>
+        <thead>
+        <tr>
+            <th scope="col" class="key">Name</th>
+            <th scope="col">Service</th>
+        </tr>
+        </thead>
+        <tbody>
+                    <tr>
+                <th scope="row">default</th>
+                <td>doctrine.orm.default_entity_manager</td>
+            </tr>
+                </tbody>
+    </table>
+
+                            </div>
+        </div>
+
+        <div class="tab disabled">
+            <h3 class="tab-title">Second Level Cache</h3>
+            <div class="tab-content">
+
+                                    <div class="empty">
+                        <p>Second Level Cache is not enabled.</p>
+                    </div>
+                            </div>
+        </div>
+
+        <div class="tab">
+            <h3 class="tab-title">Managed Entities</h3>
+            <div class="tab-content">
+                                                            <h4>default <small>entity manager</small></h4>
+                            <table>
+        <thead>
+        <tr>
+            <th scope="col" class="key">Class</th>
+            <th scope="col">Amount of managed objects</th>
+        </tr>
+        </thead>
+        <tbody>
+                </tbody>
+    </table>
+
+                                                </div>
+        </div>
+
+        <div class="tab ">
+            <h3 class="tab-title">Entities Mapping</h3>
+            <div class="tab-content">
+
+                                                            
+                                                    <div class="empty">
+                                <p>No loaded entities.</p>
+                            </div>
+                                                                        </div>
+        </div>
+    </div>
+
+    <script type="text/javascript">//<![CDATA[
+        function explain(link) {
+            "use strict";
+
+            var targetId = link.getAttribute('data-target-id');
+            var targetElement = document.getElementById(targetId);
+
+            if (targetElement.style.display != 'block') {
+                if (targetElement.getAttribute('data-sfurl') !== link.href) {
+                    fetch(link.href, {
+                        headers: {'X-Requested-With': 'XMLHttpRequest'}
+                    }).then(async function (response) {
+                        targetElement.innerHTML = await response.text()
+                        targetElement.setAttribute('data-sfurl', link.href)
+                    }, function () {
+                        targetElement.innerHTML = 'An error occurred while loading the query explanation.';
+                    })
+                }
+
+                targetElement.style.display = 'block';
+                link.innerHTML = 'Hide query explanation';
+            } else {
+                targetElement.style.display = 'none';
+                link.innerHTML = 'Explain query';
+            }
+
+            return false;
+        }
+
+        function sortTable(header, column, targetId) {
+            "use strict";
+
+            var direction = parseInt(header.getAttribute('data-sort-direction')) || 1,
+                items = [],
+                target = document.getElementById(targetId),
+                rows = target.children,
+                headers = header.parentElement.children,
+                i;
+
+            for (i = 0; i < rows.length; ++i) {
+                items.push(rows[i]);
+            }
+
+            for (i = 0; i < headers.length; ++i) {
+                headers[i].removeAttribute('data-sort-direction');
+                if (headers[i].children.length > 0) {
+                    headers[i].children[0].innerHTML = '';
+                }
+            }
+
+            header.setAttribute('data-sort-direction', (-1*direction).toString());
+            header.children[0].innerHTML = direction > 0 ? '<span class="text-muted">&#9650;</span>' : '<span class="text-muted">&#9660;</span>';
+
+            items.sort(function(a, b) {
+                return direction * (parseFloat(a.children[column].innerHTML) - parseFloat(b.children[column].innerHTML));
+            });
+
+            for (i = 0; i < items.length; ++i) {
+                target.appendChild(items[i]);
+            }
+        }
+
+        if (navigator.clipboard) {
+            document.querySelectorAll('[data-clipboard-text]').forEach(function(button) {
+                button.classList.remove('hidden');
+                button.addEventListener('click', function() {
+                    navigator.clipboard.writeText(button.getAttribute('data-clipboard-text'));
+                })
+            });
+        }
+
+        //]]></script>
+{% endblock %}

@@ -1,0 +1,56 @@
+{# Symfony serializer panel with no collected data, as WebProfilerBundle 8.1.12 renders it. #}
+{% extends "Profiler/layout.html" %}
+
+{% block head %}
+    {{ super() }}
+    <style>
+        #collector-content .sf-serializer {
+            margin-bottom: 2em;
+        }
+
+        #collector-content .sf-serializer .trace {
+            border: var(--border);
+            background: var(--page-background);
+            padding: 10px;
+            margin: 0.5em 0;
+            overflow: auto;
+        }
+        #collector-content .sf-serializer .trace {
+            font-size: 12px;
+        }
+        #collector-content .sf-serializer .trace li {
+            margin-bottom: 0;
+            padding: 0;
+        }
+        #collector-content .sf-serializer .trace li.selected {
+            background: var(--highlight-selected-line);
+        }
+        #collector-content .sf-serializer .sf-serializer-compact-list {
+            line-height: 80%;
+            margin-top: 10px;
+        }
+    </style>
+{% endblock %}
+
+{% block menu %}{% if p.fragments %}    <span class="label disabled">
+        <span class="icon" aria-hidden="true"><svg xmlns="http://www.w3.org/2000/svg" data-icon-name="icon-tabler-arrows-right" width="24" height="24" viewBox="0 0 24 24" stroke-width="1.5" stroke="currentColor" fill="none" stroke-linecap="round" stroke-linejoin="round">
+  <path stroke="none" d="M0 0h24v24H0z" fill="none"></path>
+  <line x1="21" y1="17" x2="3" y2="17"></line>
+  <path d="M18 4l3 3l-3 3"></path>
+  <path d="M18 20l3 -3l-3 -3"></path>
+  <line x1="21" y1="7" x2="3" y2="7"></line>
+</svg>
+</span>
+        <strong>Serializer</strong>
+    </span>
+{% endif %}{% endblock %}
+
+{% block panel %}
+
+                            <h2>Serializer</h2>
+    <div class="sf-serializer sf-reset">
+                    <div class="empty empty-panel">
+                <p>Nothing was handled by the serializer.</p>
+            </div>
+            </div>
+{% endblock %}

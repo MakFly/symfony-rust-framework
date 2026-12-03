@@ -53,7 +53,9 @@ cargo run --bin console -- debug:container  # the services
   or with an injected `Logger` and `symfony::log::info!(self.logger, ...)`.
 - The `profiler` feature of `symfony` is for local development only, never
   in a production build: its profiles (under `var/`, git-ignored) hold
-  full URLs, headers and error messages.
+  full URLs, headers and error messages. With it, `/_profiler/` lists the
+  requests, `/_profiler/<token>` shows one, and HTML pages get the debug
+  toolbar.
 - `.env` holds defaults committed to git, never a secret. Secrets go in
   `.env.local` or the real environment; both `.env.local` and
   `.env.*.local` are git-ignored.

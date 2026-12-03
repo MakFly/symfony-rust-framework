@@ -1,0 +1,28 @@
+{% extends "Profiler/layout.html" %}
+
+{% block toolbar %}{% if p.fragments %}{% if let Some(mib) = c.mib() %}
+    {% let name = "time" %}
+    {% let status = c.status_color() %}
+    {% let link = true %}
+    {% let additional_classes = "" %}
+    {% let accessible_label = "Memory" %}
+    {% set icon %}
+        {{ crate::icons::MEMORY|safe }}
+        <span class="sf-toolbar-value">{{ "{:.1}"|format(mib) }}</span>
+        <span class="sf-toolbar-label">MiB</span>
+    {% endset %}
+
+    {% set text %}
+        <div class="sf-toolbar-info-piece">
+            <b>Peak memory usage</b>
+            <span>{{ "{:.1}"|format(mib) }} MiB</span>
+        </div>
+
+        <div class="sf-toolbar-info-piece">
+            <b>Memory limit</b>
+            <span>Unlimited</span>
+        </div>
+    {% endset %}
+
+    {% include "Profiler/toolbar_item.html" %}
+{% endif %}{% endif %}{% endblock %}

@@ -1,0 +1,12 @@
+{# Symfony's `toolbar.html.twig`: every collector's `toolbar` block, rendered in `items`. #}
+<div id="sfToolbarClearer-{{ p.token }}" class="sf-toolbar-clearer"></div>
+<div id="sfToolbarMainContent-{{ p.token }}" class="sf-toolbarreset notranslate clear-fix" data-no-turbolink data-turbo="false">
+    {% for item in items %}
+        {{ item|safe }}
+    {% endfor %}
+
+    <button class="sf-toolbar-toggle-button" type="button" id="sfToolbarToggleButton-{{ p.token }}" accesskey="D" aria-expanded="true" aria-controls="sfToolbarMainContent-{{ p.token }}" aria-label="Toggle Symfony Toolbar">
+        <i class="sf-toolbar-icon-opened" title="Close Toolbar">{{ crate::icons::CLOSE|safe }}</i>
+        <i class="sf-toolbar-icon-closed" title="Open Toolbar">{{ crate::icons::SYMFONY|safe }}</i>
+    </button>
+</div>
