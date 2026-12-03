@@ -10,7 +10,7 @@ use axum::body::{Body, Bytes, HttpBody};
 use hyper::body::{Frame, SizeHint};
 use tokio::sync::Notify;
 
-use symfony_stopwatch::Stopwatch;
+use symfony_stopwatch::{Stopwatch, StopwatchScope};
 
 use crate::{EventDispatcher, KernelTerminate, StopwatchToken};
 
@@ -62,8 +62,8 @@ pub(crate) struct Termination {
     dispatcher: Arc<EventDispatcher>,
     event: KernelTerminate,
     in_flight: InFlight,
-    /// The stopwatch and the request's section, in debug mode.
-    timing: Option<(Arc<Stopwatch>, StopwatchToken)>,
+    /// The stopwatch, the request's scope and its section, in debug mode.
+    timing: Option<(Arc<Stopwatch>, Arc<StopwatchScope>, StopwatchToken)>,
 }
 
 impl Termination {
@@ -71,7 +71,7 @@ impl Termination {
         dispatcher: Arc<EventDispatcher>,
         event: KernelTerminate,
         terminations: &Terminations,
-        timing: Option<(Arc<Stopwatch>, StopwatchToken)>,
+        timing: Option<(Arc<Stopwatch>, Arc<StopwatchScope>, StopwatchToken)>,
     ) -> Self {
         Self {
             dispatcher,
@@ -94,9 +94,9 @@ impl Termination {
                 } = self;
                 match timing {
                     // Reopens the request's section, as Symfony does.
-                    Some((stopwatch, token)) => {
-                        stopwatch
-                            .scope(async {
+                    Some((stopwatch, scope, token)) => {
+                        scope
+                            .run(async {
                                 let reopened = stopwatch.open_section(Some(token.as_str()));
                                 dispatcher
                                     .dispatch_timed(

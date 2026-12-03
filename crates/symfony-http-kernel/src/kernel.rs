@@ -13,7 +13,7 @@ use axum::http::header::{
 };
 use axum::http::{HeaderValue, StatusCode, request};
 use axum::response::{IntoResponse, Response};
-use symfony_stopwatch::Stopwatch;
+use symfony_stopwatch::{Stopwatch, StopwatchScope};
 use tower::{Layer, Service};
 
 use crate::terminate::{TerminateOnDrop, Termination, Terminations};
@@ -44,9 +44,12 @@ use crate::{
 /// `section`) and each listener (named after its type, category
 /// `event_listener`), and the controller (`controller`, category
 /// `section`, until `kernel.response`). `kernel.terminate` reopens the
-/// section. The request runs in a [`Stopwatch::scope`], so concurrent
-/// requests keep their sections apart. Without a stopwatch, nothing is
-/// timed.
+/// section. The request runs in a scope of its own
+/// ([`Stopwatch::open_scope`]), so concurrent requests keep their sections
+/// apart, and the scope is closed once the request is over (after
+/// `kernel.terminate`, or with the response when nothing listens to it):
+/// the request's sections leave the stopwatch, as on Symfony's
+/// `kernel.reset`. Without a stopwatch, nothing is timed.
 pub struct Kernel<S> {
     inner: S,
     dispatcher: Arc<EventDispatcher>,
@@ -55,8 +58,8 @@ pub struct Kernel<S> {
 }
 
 /// Names the stopwatch section of a request, as Symfony's
-/// `_stopwatch_token` request attribute: read the request's events back
-/// with `Stopwatch::section_events(token.as_str())` once it is answered.
+/// `_stopwatch_token` request attribute: `Stopwatch::section_events`
+/// returns the request's events under it until the request is over.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StopwatchToken(String);
 
@@ -128,8 +131,12 @@ where
         Box::pin(async move {
             let response = match &stopwatch {
                 Some(timer) => {
-                    let handled = handle(dispatcher, terminations, inner, request, Some(timer));
-                    timer.scope(handled).await
+                    // Closed, which drops the request's sections, once
+                    // the last of this and the termination's copy is gone.
+                    let scope = Arc::new(timer.open_scope());
+                    let timing = Some((timer, Arc::clone(&scope)));
+                    let handled = handle(dispatcher, terminations, inner, request, timing);
+                    scope.run(handled).await
                 }
                 None => handle(dispatcher, terminations, inner, request, None).await,
             };
@@ -143,13 +150,13 @@ async fn handle<S>(
     terminations: Terminations,
     mut inner: S,
     mut request: Request,
-    stopwatch: Option<&Arc<Stopwatch>>,
+    timing: Option<(&Arc<Stopwatch>, Arc<StopwatchScope>)>,
 ) -> Response
 where
     S: Service<Request, Response = Response>,
     S::Error: IntoKernelError,
 {
-    let timer = stopwatch.map(|stopwatch| &**stopwatch);
+    let timer = timing.as_ref().map(|(stopwatch, _)| &***stopwatch);
     let token = timer.map(|timer| {
         let token = StopwatchToken::next();
         request.extensions_mut().insert(token.clone());
@@ -216,10 +223,10 @@ where
         request: parts,
         response,
     } = event;
-    let timing = stopwatch.zip(token).map(|(stopwatch, token)| {
+    let timing = timing.zip(token).map(|((stopwatch, scope), token)| {
         // The section this function opened, still the current one.
         let _ = stopwatch.stop_section(token.as_str());
-        (Arc::clone(stopwatch), token)
+        (Arc::clone(stopwatch), scope, token)
     });
 
     if !dispatcher.has_listeners::<KernelTerminate>() {
