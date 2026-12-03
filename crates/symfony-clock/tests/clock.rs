@@ -11,11 +11,11 @@ fn start() -> SystemTime {
     UNIX_EPOCH + Duration::from_secs(1_700_000_000)
 }
 
-#[test]
-fn mock_clock_sleep_advances_time_without_waiting() {
+#[tokio::test]
+async fn mock_clock_sleep_advances_time_without_waiting() {
     let clock = MockClock::new(start());
     let wall = Instant::now();
-    clock.sleep(DAY);
+    clock.sleep(DAY).await;
     assert_eq!(clock.now(), start() + DAY);
     assert!(wall.elapsed() < Duration::from_secs(1));
 }
@@ -36,6 +36,22 @@ fn native_clock_follows_the_system_time() {
     let before = SystemTime::now();
     let now = NativeClock.now();
     assert!(before <= now && now <= SystemTime::now());
+}
+
+#[tokio::test]
+async fn native_clock_sleep_yields_the_worker_and_stops_when_dropped() {
+    let delay = Duration::from_millis(200);
+    let wall = Instant::now();
+    tokio::join!(NativeClock.sleep(delay), NativeClock.sleep(delay));
+    let both = wall.elapsed();
+    assert!(
+        delay <= both && both < delay * 2,
+        "two concurrent sleeps took {both:?}"
+    );
+
+    let wall = Instant::now();
+    drop(NativeClock.sleep(DAY));
+    assert!(wall.elapsed() < Duration::from_secs(1));
 }
 
 /// Calls that read the current time. Split so this file does not match.

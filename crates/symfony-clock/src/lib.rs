@@ -4,14 +4,15 @@
 //! current time only through a [`Clock`], never through `SystemTime::now`,
 //! so a test can swap the clock and control time:
 //!
-//! - [`NativeClock`]: the system clock. [`Clock::sleep`] blocks the thread.
+//! - [`NativeClock`]: the system clock. [`Clock::sleep`] is a Tokio timer:
+//!   it yields the worker while it waits, and dropping it stops the wait.
 //! - [`MockClock`]: a clock frozen at a given time. [`Clock::sleep`] and
 //!   [`MockClock::modify`] move it forward at once, without waiting.
 //!
 //! Time is a `std::time::SystemTime`, in UTC; no date crate is involved.
-//! [`Clock::sleep`] is synchronous, like Symfony's: on a Tokio worker, call
-//! it from `spawn_blocking`.
 
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
 
@@ -20,8 +21,8 @@ pub trait Clock: Send + Sync {
     /// The current time.
     fn now(&self) -> SystemTime;
 
-    /// Waits for `duration`, as seen by this clock.
-    fn sleep(&self, duration: Duration);
+    /// Waits for `duration`, as seen by this clock. Needs a Tokio runtime.
+    fn sleep(&self, duration: Duration) -> Pin<Box<dyn Future<Output = ()> + Send + '_>>;
 }
 
 /// The system clock.
@@ -33,8 +34,8 @@ impl Clock for NativeClock {
         SystemTime::now()
     }
 
-    fn sleep(&self, duration: Duration) {
-        std::thread::sleep(duration);
+    fn sleep(&self, duration: Duration) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(tokio::time::sleep(duration))
     }
 }
 
@@ -76,8 +77,10 @@ impl Clock for MockClock {
         *self.now.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Moves the clock forward by `duration`, without waiting.
-    fn sleep(&self, duration: Duration) {
+    /// Moves the clock forward by `duration` when called, and returns a
+    /// future that is already ready.
+    fn sleep(&self, duration: Duration) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
         self.modify(Modify::Add(duration));
+        Box::pin(std::future::ready(()))
     }
 }
