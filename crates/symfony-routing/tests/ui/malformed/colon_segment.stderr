@@ -1,0 +1,5 @@
+error: path segment `:id` cannot start with `:` or `*`: write placeholders as `{name}`
+ --> tests/ui/malformed/colon_segment.rs:3:14
+  |
+3 | #[route(GET, "/users/:id", name = "user_show")]
+  |              ^^^^^^^^^^^^

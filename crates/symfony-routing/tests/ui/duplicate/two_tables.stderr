@@ -1,0 +1,10 @@
+error[E0428]: the name `route_name_used_twice__show` is defined multiple times
+  --> tests/ui/duplicate/two_tables.rs:13:34
+   |
+ 6 |     #[route(GET, "/show", name = "show")]
+   |                                  ------ previous definition of the macro `route_name_used_twice__show` here
+...
+13 |     #[route(GET, "/show", name = "show")]
+   |                                  ^^^^^^ `route_name_used_twice__show` redefined here
+   |
+   = note: `route_name_used_twice__show` must be defined only once in the macro namespace of this module

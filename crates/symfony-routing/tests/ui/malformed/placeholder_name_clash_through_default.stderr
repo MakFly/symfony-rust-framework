@@ -1,0 +1,15 @@
+error[E0080]: evaluation panicked: route `post_by_slug` names a placeholder differently from an earlier route on the same path: axum needs the same placeholder name at the same position
+  --> tests/ui/malformed/placeholder_name_clash_through_default.rs:10:21
+   |
+10 |     let _: Routes = routes![pages, by_slug];
+   |                     ^^^^^^^^^^^^^^^^^^^^^^^ evaluation of `main::_` failed inside this call
+   |
+note: inside `symfony_routing::__private::assert_unique_names`
+  --> $RUST/core/src/panic.rs
+   |
+   = note: the failure occurred here
+   |
+  ::: src/lib.rs
+   |
+   |                     panic!("{}", routes[j].placeholder_conflict_error);
+   |                     -------------------------------------------------- in this macro invocation

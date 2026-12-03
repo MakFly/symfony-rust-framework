@@ -1,0 +1,8 @@
+error: invalid requirement for `id`: regex parse error:
+           ^(?:\d+()$
+            ^
+       error: unclosed group
+ --> tests/ui/malformed/invalid_requirement.rs:3:14
+  |
+3 | #[route(GET, r"/posts/{id<\d+(>}", name = "post_show")]
+  |              ^^^^^^^^^^^^^^^^^^^^
