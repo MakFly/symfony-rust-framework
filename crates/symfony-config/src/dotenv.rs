@@ -22,6 +22,9 @@ pub(crate) enum Part {
     Var {
         name: String,
         default: Option<String>,
+        /// `${NAME:=default}`: later references in the same value see the
+        /// default when `NAME` is empty.
+        assign: bool,
     },
 }
 
@@ -223,7 +226,7 @@ impl Parser {
                     }
                     _ => value.push('\\'),
                 },
-                Some('$') => self.reference(name, value)?,
+                Some('$') => self.reference(name, value, true)?,
                 Some(c) => value.push(c),
             }
         }
@@ -264,7 +267,7 @@ impl Parser {
                 },
                 '$' => {
                     dollar = true;
-                    self.reference(name, value)?;
+                    self.reference(name, value, false)?;
                 }
                 c => value.push(c),
             }
@@ -275,8 +278,14 @@ impl Parser {
         Ok(())
     }
 
-    /// After an unescaped `$`.
-    fn reference(&mut self, name: &str, value: &mut Value) -> Result<(), ParseError> {
+    /// After an unescaped `$`. `in_double_quotes` is set when the reference
+    /// sits inside a double-quoted segment.
+    fn reference(
+        &mut self,
+        name: &str,
+        value: &mut Value,
+        in_double_quotes: bool,
+    ) -> Result<(), ParseError> {
         if self.peek() == Some('(') {
             return Err(self.error(format!("command substitution in {name} is not supported")));
         }
@@ -285,6 +294,7 @@ impl Parser {
                 Some(var) => value.parts.push(Part::Var {
                     name: var,
                     default: None,
+                    assign: false,
                 }),
                 None => value.push('$'),
             }
@@ -295,25 +305,75 @@ impl Parser {
             return Ok(());
         };
         let mut default = None;
+        let assign = self.peek_at(1) == Some('=');
         if self.peek() == Some(':') && matches!(self.peek_at(1), Some('-' | '=')) {
             self.pos += 2;
-            let mut text = String::new();
-            while let Some(c) = self.peek().filter(|&c| c != '}' && c != '\n') {
-                if matches!(c, '\'' | '"' | '{' | '$') {
-                    return Err(self.error(format!(
-                        "unsupported character \"{c}\" in the default value of variable ${var}"
-                    )));
-                }
-                self.bump();
-                text.push(c);
-            }
-            default = Some(text);
+            default = Some(self.default_value(&var, in_double_quotes)?);
         }
         if !self.eat('}') {
             return Err(self.error("unclosed braces on variable expansion"));
         }
-        value.parts.push(Part::Var { name: var, default });
+        let assign = assign && default.is_some();
+        value.parts.push(Part::Var {
+            name: var,
+            default,
+            assign,
+        });
         Ok(())
+    }
+
+    /// The default of `${VAR:-...}` up to `}`. In an unquoted value, Symfony
+    /// joins quoted segments before resolving, so `${VAR:-"a b"}` and
+    /// `${VAR:-'a b'}` give `a b`. The characters Symfony refuses in a
+    /// default (`'`, `"`, `{`, `$`) are rejected once the quotes are removed;
+    /// a `}` inside quotes is rejected too, since it would end the default.
+    fn default_value(&mut self, var: &str, in_double_quotes: bool) -> Result<String, ParseError> {
+        let unsupported = |parser: &Self, c: char| {
+            parser.error(format!(
+                "unsupported character \"{c}\" in the default value of variable ${var}"
+            ))
+        };
+        let mut text = String::new();
+        loop {
+            match self.peek() {
+                None | Some('}' | '\n') => return Ok(text),
+                Some(quote @ ('\'' | '"')) if !in_double_quotes => {
+                    self.bump();
+                    loop {
+                        let c = self
+                            .bump()
+                            .ok_or_else(|| self.error("missing quote to end the value"))?;
+                        match c {
+                            c if c == quote => break,
+                            '\\' if quote == '"' => match self.peek() {
+                                Some(escaped @ ('\\' | '$')) => {
+                                    self.bump();
+                                    text.push(escaped);
+                                }
+                                Some('"') => return Err(unsupported(self, '"')),
+                                Some('n') => {
+                                    self.bump();
+                                    text.push('\n');
+                                }
+                                Some('r') => {
+                                    self.bump();
+                                    text.push('\r');
+                                }
+                                _ => text.push('\\'),
+                            },
+                            '\'' | '"' | '{' | '}' => return Err(unsupported(self, c)),
+                            '$' if quote == '"' => return Err(unsupported(self, c)),
+                            c => text.push(c),
+                        }
+                    }
+                }
+                Some(c @ ('\'' | '"' | '{' | '$')) => return Err(unsupported(self, c)),
+                Some(c) => {
+                    self.bump();
+                    text.push(c);
+                }
+            }
+        }
     }
 }
 
@@ -339,7 +399,7 @@ impl Value {
 /// has its references resolved against the same merge. A reference to the
 /// variable being defined (`X=${X:-default}`) sees an empty value, as in
 /// Symfony. An undefined reference is empty; `${NAME:-d}` and `${NAME:=d}`
-/// then give `d`.
+/// then give `d`, and `:=` also sets `NAME` for the rest of the value.
 pub(crate) struct Resolver<'a> {
     real: &'a HashMap<String, String>,
     files: &'a HashMap<String, Raw>,
@@ -372,17 +432,35 @@ impl<'a> Resolver<'a> {
         }
         self.visiting.push(name.to_owned());
         let mut out = String::new();
+        // `${VAR:=default}` assignments, seen by later references of this
+        // value. They stay local to it: in Symfony their reach into other
+        // variables depends on resolution order.
+        let mut assigned: HashMap<&str, &str> = HashMap::new();
         for part in raw {
             match part {
                 Part::Literal(text) => out.push_str(text),
-                Part::Var { name: var, default } => {
-                    let value = if var == name {
+                Part::Var {
+                    name: var,
+                    default,
+                    assign,
+                } => {
+                    let mut value = if var == name {
                         String::new()
                     } else {
                         self.get(var)?.unwrap_or_default()
                     };
+                    if value.is_empty()
+                        && let Some(set) = assigned.get(var.as_str())
+                    {
+                        value = (*set).to_owned();
+                    }
                     match default {
-                        Some(default) if value.is_empty() => out.push_str(default),
+                        Some(default) if value.is_empty() => {
+                            out.push_str(default);
+                            if *assign {
+                                assigned.insert(var, default);
+                            }
+                        }
                         _ => out.push_str(&value),
                     }
                 }
@@ -437,6 +515,26 @@ mod tests {
             load("A=${B:-x$y}").unwrap_err(),
             "unsupported character \"$\" in the default value of variable $B on line 1"
         );
+    }
+
+    #[test]
+    fn assign_default_is_seen_by_later_references_in_the_value() {
+        let vars = load("PAIR=${HOST:=localhost}:$HOST\nSELF=${SELF:=a}$SELF\n").unwrap();
+
+        assert_eq!(vars["PAIR"], "localhost:localhost");
+        assert_eq!(vars["SELF"], "aa");
+    }
+
+    #[test]
+    fn quoted_default_values_lose_their_quotes() {
+        let vars = load(
+            "DATABASE_URL=${DATABASE_URL:-\"sqlite::memory:\"}\nNAME=${NAME:-'a b'}\nMIXED=${M:-x\"y\"z}\n",
+        )
+        .unwrap();
+
+        assert_eq!(vars["DATABASE_URL"], "sqlite::memory:");
+        assert_eq!(vars["NAME"], "a b");
+        assert_eq!(vars["MIXED"], "xyz");
     }
 
     #[test]
