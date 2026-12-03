@@ -21,6 +21,9 @@ struct Plan {
     /// Each trait served as `dyn Trait` (a trait index) and the service
     /// that answers it.
     aliases: Vec<(usize, usize)>,
+    /// The tags of each service, by service index: the trait name and the
+    /// priority, sorted by name.
+    tags: Vec<Vec<(String, i32)>>,
 }
 
 /// What the generated code passes to one field.
@@ -134,9 +137,22 @@ fn plan(found: &Declarations) -> Result<Plan, String> {
         ));
     }
     aliases.sort_by_key(|&(trait_index, _)| &found.traits[trait_index].path);
+    // Traits sharing a name only fail where they are used: they tag nothing.
+    let mut tags = vec![Vec::new(); services.len()];
+    for (trait_index, declared) in found.traits.iter().enumerate() {
+        if index.traits[declared.name()].len() == 1 {
+            for (service, priority) in index.tag_members(trait_index) {
+                tags[service].push((declared.name().to_owned(), priority));
+            }
+        }
+    }
+    for service_tags in &mut tags {
+        service_tags.sort();
+    }
     Ok(Plan {
         order: walk.order,
         aliases,
+        tags,
     })
 }
 
@@ -297,7 +313,15 @@ impl Index<'_> {
             &format!("Tagged<dyn {name}>"),
             Asker::Field(requester),
         )?;
-        let autoconfigure = self.found.traits[trait_index].autoconfigure;
+        let members = self.tag_members(trait_index);
+        Ok((trait_index, members.into_iter().map(|(s, _)| s).collect()))
+    }
+
+    /// The services tagged with the trait at `trait_index` and their
+    /// priorities, highest first, then by path.
+    fn tag_members(&self, trait_index: usize) -> Vec<(usize, i32)> {
+        let declared = &self.found.traits[trait_index];
+        let (name, autoconfigure) = (declared.name(), declared.autoconfigure);
         let mut members: Vec<(usize, i32)> = Vec::new();
         for found in self.found.impls.iter().filter(|i| i.trait_name == name) {
             let Some(&service) = self.by_name.get(found.self_name.as_str()) else {
@@ -319,7 +343,7 @@ impl Index<'_> {
                     .cmp(&self.found.services[b.0].path)
             })
         });
-        Ok((trait_index, members.into_iter().map(|(s, _)| s).collect()))
+        members
     }
 }
 
@@ -600,6 +624,7 @@ fn emit(found: &Declarations, plan: &Plan) -> String {
             "\nimpl ::symfony_container::Provide<{path}> for RequestScope {{\n    fn provide(&self) -> ::std::sync::Arc<{path}> {{\n        ::std::sync::Arc::clone(self.r{index}.get_or_init(|| {{\n            ::std::sync::Arc::new(<{path} as ::symfony_container::Service>::build(({args}), {values}))\n        }}))\n    }}\n}}"
         );
     }
+    emit_definitions(found, plan, &mut code);
     for &(trait_index, target) in &plan.aliases {
         let object = format!("dyn {}", rust_path(&found.traits[trait_index].path));
         let target_path = path(target);
@@ -615,6 +640,59 @@ fn emit(found: &Declarations, plan: &Plan) -> String {
         );
     }
     code
+}
+
+/// `Container::definitions()`, the metadata `debug:container` lists.
+fn emit_definitions(found: &Declarations, plan: &Plan, code: &mut String) {
+    let services = &found.services;
+    let mut sorted: Vec<usize> = (0..services.len()).collect();
+    sorted.sort_by_key(|&index| (services[index].name(), &services[index].path));
+    code.push_str(
+        "\nimpl Container {\n\
+         \x20   /// Every service with its type, scope, tags, aliases and decoration,\n\
+         \x20   /// sorted by id: what `debug:container` lists.\n\
+         \x20   pub fn definitions() -> ::std::vec::Vec<::symfony_container::ServiceDefinition> {\n\
+         \x20       ::std::vec![\n",
+    );
+    for index in sorted {
+        let service = &services[index];
+        let scope = match service.scope {
+            Scope::Shared => "Shared",
+            Scope::Request => "Request",
+        };
+        let tags: String = plan.tags[index]
+            .iter()
+            .map(|(name, priority)| {
+                format!("::symfony_container::Tag {{ name: {name:?}, priority: {priority} }}, ")
+            })
+            .collect();
+        let aliases: String = plan
+            .aliases
+            .iter()
+            .filter(|&&(_, target)| target == index)
+            .map(|&(trait_index, _)| format!("\"dyn {}\", ", found.traits[trait_index].name()))
+            .collect();
+        let decorates = match &service.decorates {
+            Some((name, priority)) => format!(
+                "::std::option::Option::Some(::symfony_container::Decoration {{ decorated: \"dyn {name}\", priority: {priority} }})"
+            ),
+            None => "::std::option::Option::None".to_owned(),
+        };
+        let _ = writeln!(
+            code,
+            "            ::symfony_container::ServiceDefinition {{\n\
+             \x20               id: {:?},\n\
+             \x20               type_name: ::std::any::type_name::<{}>(),\n\
+             \x20               scope: ::symfony_container::Scope::{scope},\n\
+             \x20               tags: ::std::vec![{tags}],\n\
+             \x20               aliases: ::std::vec![{aliases}],\n\
+             \x20               decorates: {decorates},\n\
+             \x20           }},",
+            service.name(),
+            rust_path(&service.path)
+        );
+    }
+    code.push_str("        ]\n    }\n}\n");
 }
 
 #[cfg(test)]
@@ -680,8 +758,17 @@ mod tests {
 
     #[test]
     fn trait_field_receives_the_alias() {
-        let found = mailers(true, false);
+        let mut found = mailers(true, false);
+        found.traits[0].autoconfigure = true;
         let plan = plan(&found).unwrap();
+        assert_eq!(
+            plan.tags,
+            [
+                vec![],
+                vec![("Mailer".to_owned(), 0)],
+                vec![("Mailer".to_owned(), 0)]
+            ]
+        );
         assert!(
             plan.order.contains(&(0, vec![Arg::Service(1)])),
             "{:?}",

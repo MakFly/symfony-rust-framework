@@ -1,4 +1,4 @@
-//! Compiled service container runtime: shared and request-scoped services resolved by type, trait aliases, tagged services, decorators, environment variables and parameters (US-3.1 to US-3.5, DEV-SFR-13 to DEV-SFR-17).
+//! Compiled service container runtime: shared and request-scoped services resolved by type, trait aliases, tagged services, decorators, environment variables and parameters, bundles, service metadata for `debug:container` (US-3.1 to US-3.7, DEV-SFR-13 to DEV-SFR-19).
 //!
 //! Declare services with [`service`]; the application's build script
 //! (`symfony_container_codegen::generate_container`) generates a `Container`
@@ -86,6 +86,10 @@
 //! too. A bundle service named like an application service does not
 //! compile, and the error names both.
 //!
+//! `Container::definitions()` describes every service ([`ServiceDefinition`])
+//! without building any; the `debug:container` command of
+//! `symfony-container-console` lists them.
+//!
 //! ```ignore
 //! #[parameters]
 //! #[derive(Config)]
@@ -120,6 +124,55 @@ pub trait Service: Send + Sync + 'static {
     type Values;
 
     fn build(deps: Self::Deps, values: Self::Values) -> Self;
+}
+
+/// How many instances of a service exist.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Scope {
+    /// One instance per container.
+    Shared,
+    /// One instance per `RequestScope`.
+    Request,
+}
+
+impl Scope {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Shared => "shared",
+            Self::Request => "request",
+        }
+    }
+}
+
+/// A tag on a service: the name of a trait and the service's priority in
+/// `Tagged<dyn Trait>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Tag {
+    pub name: &'static str,
+    pub priority: i32,
+}
+
+/// `#[decorates(dyn Trait, priority = ...)]` on a service.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Decoration {
+    /// `dyn Trait`.
+    pub decorated: &'static str,
+    pub priority: i32,
+}
+
+/// One service of a generated container, as `debug:container` lists it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServiceDefinition {
+    /// The name dependencies are matched by: `Logger`.
+    pub id: &'static str,
+    /// The full type: `bundle::log::Logger`.
+    pub type_name: &'static str,
+    pub scope: Scope,
+    /// Sorted by name.
+    pub tags: Vec<Tag>,
+    /// The trait objects this service answers: `dyn Mailer`.
+    pub aliases: Vec<&'static str>,
+    pub decorates: Option<Decoration>,
 }
 
 /// An absolute URL (a scheme and a host) read from the environment, as in

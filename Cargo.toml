@@ -6,6 +6,7 @@ members = [
     "crates/symfony-console",
     "crates/symfony-container",
     "crates/symfony-container-codegen",
+    "crates/symfony-container-console",
     "crates/symfony-container-macros",
     "crates/symfony-error",
     "crates/symfony-http-kernel",

@@ -1,4 +1,4 @@
-//! Build-script side of the container: service discovery and graph checks, trait aliases, tags, decorators, autowired values (US-3.1 to US-3.5, DEV-SFR-13 to DEV-SFR-17).
+//! Build-script side of the container: service discovery and graph checks, trait aliases, tags, decorators, autowired values, bundles, service metadata (US-3.1 to US-3.7, DEV-SFR-13 to DEV-SFR-19).
 //!
 //! Discovery uses Cargo `links` metadata (decision of the US-3.0 spike,
 //! DEV-SFR-12):
@@ -30,7 +30,8 @@
 //! `Container::build(&Environment)`, which first reads the parameters and
 //! every `#[autowire(env = ...)]` value, request-scoped ones included) and
 //! `RequestScope` (request-scoped services, built at most once per scope),
-//! both looked up by type through `symfony_container::Provide<T>`.
+//! both looked up by type through `symfony_container::Provide<T>`, and
+//! `Container::definitions()`, the metadata `debug:container` lists.
 //!
 //! Limits:
 //! - the scanner starts at `src/lib.rs` (or `src/main.rs` when there is no

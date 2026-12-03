@@ -1,0 +1,13 @@
+[package]
+name = "symfony-container-console"
+version = "0.0.0"
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+clap = "4.6.10"
+symfony-console = { path = "../symfony-console" }
+symfony-container = { path = "../symfony-container" }
+
+[dev-dependencies]
+tokio = { version = "1.54.1", features = ["macros", "rt"] }

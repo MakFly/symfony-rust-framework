@@ -238,6 +238,19 @@ fn bundle_services_are_wired_without_registration() {
 }
 
 #[test]
+fn definitions_describe_type_scope_tags_aliases_and_decorators() {
+    assert_app_test_passes(
+        "debug",
+        "definitions_describe_type_scope_tags_aliases_and_decorators",
+    );
+}
+
+#[test]
+fn bundle_services_appear_in_debug_container() {
+    assert_app_test_passes("debug", "bundle_services_appear_in_debug_container");
+}
+
+#[test]
 fn request_service_is_not_provided_by_the_container() {
     assert_frozen("request-service-from-container");
 }
