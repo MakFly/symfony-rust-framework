@@ -38,6 +38,23 @@ impl Greeter {
     }
 }
 
+// The log channels of the application (`config/packages/monolog.rs` in the
+// skeleton).
+symfony::log::channels!("mailer");
+
+/// Logs on the `mailer` channel, as `#[WithMonologChannel('mailer')]` does.
+#[service]
+pub struct Mailer {
+    #[autowire(channel = "mailer")]
+    logger: symfony::log::Logger,
+}
+
+impl Mailer {
+    pub fn send(&self) {
+        symfony::log::info!(self.logger, "mail sent");
+    }
+}
+
 /// `app:greet`, registered by autoconfiguration.
 #[service]
 pub struct GreetCommand {
@@ -59,6 +76,7 @@ impl Command for GreetCommand {
 
 #[route(GET, "/now", name = "now")]
 pub async fn now(State(container): State<Arc<Container>>) -> String {
+    tracing::debug!("telling the time");
     container.get::<Greeter>().seconds().to_string()
 }
 
@@ -101,6 +119,7 @@ pub async fn timed(
 
 #[route(GET, "/fail", name = "fail")]
 pub async fn fail() -> Result<String, symfony::error::Error> {
+    tracing::debug!("connecting to the database");
     Err(std::io::Error::other("the database rejected the password").into())
 }
 

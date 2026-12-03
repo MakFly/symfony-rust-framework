@@ -7,22 +7,20 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use symfony_clock::{Clock, NativeClock};
-use symfony_log::{LogFormat, filter, layer, non_blocking};
-use tracing_subscriber::fmt::MakeWriter;
+use symfony_log::{Formatter, Handler, Monolog, Stream, filter, non_blocking};
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::registry::Registry;
 
 /// Runs `body` under the log layer writing to `writer`.
-fn with_log_layer<W>(writer: W, body: impl FnOnce())
-where
-    W: for<'w> MakeWriter<'w> + Send + Sync + 'static,
-{
-    let subscriber = Registry::default().with(layer(
-        LogFormat::Json,
-        filter(|_| Ok("info".to_owned())).unwrap(),
-        writer,
-        Arc::new(NativeClock),
-    ));
+fn with_log_layer(writer: impl io::Write + Send + 'static, body: impl FnOnce()) {
+    let (layer, _guard) = Monolog::new()
+        .handler(Handler::stream(Stream::writer(writer)).formatter(Formatter::Json))
+        .layer(
+            filter(|_| Ok("info".to_owned())).unwrap(),
+            Arc::new(NativeClock),
+        )
+        .unwrap();
+    let subscriber = Registry::default().with(layer);
     tracing::subscriber::with_default(subscriber, body);
 }
 

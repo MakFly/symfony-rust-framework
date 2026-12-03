@@ -1,24 +1,39 @@
 //! Boots the application: container, router, log layer and console.
 
+#[cfg(feature = "monolog")]
 use std::env::VarError;
 use std::process::ExitCode;
 use std::sync::Arc;
 
 use axum::Router;
+#[cfg(feature = "monolog")]
+use axum::extract::Request;
+#[cfg(feature = "monolog")]
+use axum::middleware::Next;
+#[cfg(feature = "monolog")]
+use axum::response::Response;
 use symfony_clock::Clock;
-use symfony_config::{AppEnv, ConfigError, Environment};
+#[cfg(feature = "monolog")]
+use symfony_config::AppEnv;
+use symfony_config::{ConfigError, Environment};
 use symfony_console::clap::{self, ArgMatches};
 use symfony_console::{Application, Command, CommandFuture, Commands, ConsoleError, ServeCommand};
 use symfony_container::{CompiledContainer, Overrides, Provide};
 use symfony_container_console::DebugContainerCommand;
-use symfony_log::{LogError, LogFormat};
+#[cfg(feature = "monolog")]
+use symfony_log::{LogError, LogGuard, Monolog, Stream};
 use symfony_routing::Routes;
 use symfony_server::with_error_handling;
 use tokio::io::AsyncWriteExt;
+#[cfg(feature = "monolog")]
+use tracing::Instrument;
+#[cfg(feature = "monolog")]
 use tracing::Subscriber;
+#[cfg(feature = "monolog")]
 use tracing_subscriber::Layer;
-use tracing_subscriber::fmt::MakeWriter;
+#[cfg(feature = "monolog")]
 use tracing_subscriber::layer::SubscriberExt;
+#[cfg(feature = "monolog")]
 use tracing_subscriber::registry::LookupSpan;
 #[cfg(feature = "profiler")]
 use {
@@ -159,6 +174,10 @@ impl<C: AppContainer> Kernel<C> {
         } else {
             router
         };
+        // Outermost: the request span encloses the whole request, the
+        // stopwatch kernel included.
+        #[cfg(feature = "monolog")]
+        let router = router.layer(axum::middleware::from_fn(request_span));
         Ok(Self {
             env,
             container,
@@ -193,17 +212,29 @@ impl<C: AppContainer> Kernel<C> {
         self.router.clone()
     }
 
-    /// The log layer: JSON lines in `prod`, text elsewhere, filtered by
-    /// `LOG_LEVEL`, timestamped by the container's `dyn Clock`.
-    pub fn log_layer<S, W>(&self, writer: W) -> Result<Box<dyn Layer<S> + Send + Sync>, LogError>
+    /// The Monolog recipe of `APP_ENV`, writing to stderr:
+    /// [`Monolog::dev`], [`Monolog::test`] or [`Monolog::prod`].
+    #[cfg(feature = "monolog")]
+    pub fn monolog(&self) -> Monolog {
+        let stream = Stream::Stderr;
+        match self.env.app_env() {
+            AppEnv::Dev => Monolog::dev(stream),
+            AppEnv::Test => Monolog::test(stream),
+            AppEnv::Prod => Monolog::prod(stream),
+        }
+    }
+
+    /// The layer of `monolog`, filtered by `LOG_LEVEL`, timestamped by the
+    /// container's `dyn Clock`, and the guard that flushes its outputs
+    /// when dropped.
+    #[cfg(feature = "monolog")]
+    pub fn log_layer<S>(
+        &self,
+        monolog: Monolog,
+    ) -> Result<(Box<dyn Layer<S> + Send + Sync>, LogGuard), LogError>
     where
         S: Subscriber + for<'a> LookupSpan<'a>,
-        W: for<'w> MakeWriter<'w> + Send + Sync + 'static,
     {
-        let format = match self.env.app_env() {
-            AppEnv::Prod => LogFormat::Json,
-            AppEnv::Dev | AppEnv::Test => LogFormat::Text,
-        };
         let filter = symfony_log::filter(|name| {
             self.env
                 .get(name)
@@ -211,7 +242,7 @@ impl<C: AppContainer> Kernel<C> {
                 .ok_or(VarError::NotPresent)
         })?;
         let clock: Arc<dyn Clock> = Provide::<dyn Clock>::provide(&*self.container);
-        Ok(symfony_log::layer(format, filter, writer, clock))
+        monolog.layer(filter, clock)
     }
 
     /// The console: `serve`, `debug:container`, `debug:router` and every
@@ -243,17 +274,29 @@ fn profiler_dir(env: &Environment) -> PathBuf {
         .join("profiler")
 }
 
+/// Runs each request in its own [`symfony_log::request_span`]: the log
+/// layer keeps per-request state (`fingers_crossed` buffers, request ids)
+/// on it.
+#[cfg(feature = "monolog")]
+async fn request_span(request: Request, next: Next) -> Response {
+    next.run(request)
+        .instrument(symfony_log::request_span())
+        .await
+}
+
 /// The application's `main`: boots the kernel from the environment, logs
-/// to stderr through [`Kernel::log_layer`], and runs the command named on
-/// the command line.
+/// through [`Kernel::log_layer`] with the recipe of `APP_ENV`
+/// ([`Kernel::monolog`], to stderr), and runs the command named on the
+/// command line.
 ///
-/// Logs go through [`symfony_log::non_blocking`], so a slow or stopped
-/// reader of stderr never blocks a request: a full queue drops new lines.
-/// The queue is flushed when `run` returns, waiting at most about 1.1 s;
-/// lines still queued after that are lost.
+/// Logs go through non-blocking queues, so a slow or stopped reader of
+/// stderr never blocks a request: a full queue drops new lines. The queues
+/// are flushed when `run` returns, waiting at most about 1.1 s; lines
+/// still queued after that are lost.
 pub fn run<C: AppContainer>(routes: Routes<Arc<C>>) -> ExitCode {
-    // Dropped when `run` returns, after the runtime: flushes the queue.
-    let (log_writer, _log_guard) = symfony_log::non_blocking(std::io::stderr());
+    // Dropped when `run` returns, after the runtime: flushes the queues.
+    #[cfg(feature = "monolog")]
+    let mut _log_guard = None;
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -272,16 +315,22 @@ pub fn run<C: AppContainer>(routes: Routes<Arc<C>>) -> ExitCode {
                 return ExitCode::FAILURE;
             }
         };
-        let subscriber = match kernel.log_layer(log_writer) {
-            Ok(layer) => tracing_subscriber::registry().with(layer),
-            Err(error) => {
-                eprintln!("{error}");
+        #[cfg(feature = "monolog")]
+        {
+            let subscriber = match kernel.log_layer(kernel.monolog()) {
+                Ok((layer, guard)) => {
+                    _log_guard = Some(guard);
+                    tracing_subscriber::registry().with(layer)
+                }
+                Err(error) => {
+                    eprintln!("{error}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            if tracing::subscriber::set_global_default(subscriber).is_err() {
+                eprintln!("a global tracing subscriber is already installed");
                 return ExitCode::FAILURE;
             }
-        };
-        if tracing::subscriber::set_global_default(subscriber).is_err() {
-            eprintln!("a global tracing subscriber is already installed");
-            return ExitCode::FAILURE;
         }
         match kernel.console() {
             Ok(console) => console.run_from_env().await,

@@ -124,6 +124,8 @@ const MISSING_DECORATED: &str =
 const NO_PROFILER: &str = "DEV-SFR-81 criterion 1: without the profiler feature the module symfony::profiler does not exist";
 const UNKNOWN_PARAMETER: &str =
     "commit 06d6a47 (DEV-SFR-17): an unknown parameter fails to compile";
+const UNDECLARED_CHANNEL: &str =
+    "commit c33ad97 (DEV-SFR-80): a logger of an undeclared channel does not compile";
 
 /// Every compile-time promise of the merged stories, in story order.
 pub const GUARANTEES: &[Guarantee] = &[
@@ -264,6 +266,12 @@ pub const GUARANTEES: &[Guarantee] = &[
         "Injecting a parameter that no #[parameters] struct declares fails the build",
         Criterion(UNKNOWN_PARAMETER),
         Fixture("crates/symfony-container/tests/fixtures/unknown-parameter"),
+    ),
+    guarantee(
+        "DEV-SFR-80",
+        "Injecting the logger of a channel that no channels! declares fails the build",
+        Criterion(UNDECLARED_CHANNEL),
+        Fixture("crates/symfony-log/tests/fixtures/undeclared-channel"),
     ),
     guarantee(
         "DEV-SFR-81",

@@ -168,6 +168,16 @@ fn log_layer_timestamps_through_the_container_clock() {
 }
 
 #[test]
+fn channel_logger_is_injected_and_tags_its_lines() {
+    assert_app_test_passes("channel_logger_is_injected_and_tags_its_lines");
+}
+
+#[test]
+fn each_request_has_its_own_fingers_crossed_buffer() {
+    assert_app_test_passes("each_request_has_its_own_fingers_crossed_buffer");
+}
+
+#[test]
 fn console_lists_debug_container_and_debug_router() {
     let help = console(&["--help"]);
     for command in ["serve", "debug:container", "debug:router"] {

@@ -1,4 +1,4 @@
-//! Acceptance tests of US-11.2 (DEV-SFR-64).
+//! Acceptance tests of US-11.2 (DEV-SFR-64): level, line contents and formats.
 
 use std::env::VarError;
 use std::io;
@@ -7,9 +7,8 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use serde_json::Value;
 use symfony_clock::{MockClock, Modify, NativeClock};
-use symfony_log::{LEVEL_VAR, LogError, LogFormat, filter, layer};
+use symfony_log::{Formatter, Handler, LEVEL_VAR, LogError, Monolog, Stream, filter};
 use tracing::Span;
-use tracing_subscriber::fmt::MakeWriter;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::registry::Registry;
 
@@ -39,25 +38,16 @@ impl io::Write for Buffer {
     }
 }
 
-impl<'a> MakeWriter<'a> for Buffer {
-    type Writer = Buffer;
-
-    fn make_writer(&'a self) -> Self::Writer {
-        self.clone()
-    }
-}
-
 /// Runs `body` under a registry with the log layer at `level`, and returns
 /// the log lines.
-fn run(format: LogFormat, level: &str, body: impl FnOnce()) -> Vec<String> {
+fn run(format: Formatter, level: &str, body: impl FnOnce()) -> Vec<String> {
     let buffer = Buffer::default();
     let level = level.to_owned();
-    let subscriber = Registry::default().with(layer(
-        format,
-        filter(|_| Ok(level)).unwrap(),
-        buffer.clone(),
-        Arc::new(NativeClock),
-    ));
+    let (layer, _guard) = Monolog::new()
+        .handler(Handler::stream(Stream::writer(buffer.clone())).formatter(format))
+        .layer(filter(|_| Ok(level)).unwrap(), Arc::new(NativeClock))
+        .unwrap();
+    let subscriber = Registry::default().with(layer);
     tracing::subscriber::with_default(subscriber, body);
     buffer.lines()
 }
@@ -68,7 +58,7 @@ fn request_span() -> Span {
 }
 
 /// One event outside any span, then two inside a request span.
-fn capture(format: LogFormat, level: &str) -> Vec<String> {
+fn capture(format: Formatter, level: &str) -> Vec<String> {
     run(format, level, || {
         tracing::info!("outside any span");
         let _entered = request_span().entered();
@@ -86,7 +76,7 @@ fn parse(lines: &[String]) -> Vec<Value> {
 
 #[test]
 fn json_line_holds_timestamp_level_target_and_the_event_fields() {
-    let lines = capture(LogFormat::Json, "info");
+    let lines = capture(Formatter::Json, "info");
     let events = parse(&lines);
 
     assert_eq!(events.len(), 2, "{lines:?}");
@@ -94,7 +84,10 @@ fn json_line_holds_timestamp_level_target_and_the_event_fields() {
     let event = events[1].as_object().unwrap();
     let mut keys: Vec<&str> = event.keys().map(String::as_str).collect();
     keys.sort_unstable();
-    assert_eq!(keys, ["level", "message", "target", "timestamp", "user"]);
+    assert_eq!(
+        keys,
+        ["channel", "level", "message", "target", "timestamp", "user"]
+    );
     assert_eq!(event["message"], "inside the request");
     assert_eq!(event["user"], 42);
     assert_eq!(event["level"], "INFO");
@@ -102,14 +95,14 @@ fn json_line_holds_timestamp_level_target_and_the_event_fields() {
 }
 
 #[test]
-fn text_line_starts_with_timestamp_level_and_target() {
-    let lines = capture(LogFormat::Text, "info");
+fn text_line_starts_with_timestamp_channel_level_and_target() {
+    let lines = capture(Formatter::Line, "info");
 
     assert_eq!(lines.len(), 2, "{lines:?}");
     for (line, message) in lines.iter().zip(["outside any span", "inside the request"]) {
         let (timestamp, rest) = line.split_once(' ').unwrap();
         assert!(timestamp.ends_with('Z'), "{line}");
-        assert!(rest.starts_with(" INFO logs: "), "{line}");
+        assert!(rest.starts_with("app.INFO logs: "), "{line}");
         assert!(rest.contains(message), "{line}");
     }
 }
@@ -126,7 +119,7 @@ fn level_comes_from_the_environment_variable() {
     assert_eq!(LEVEL_VAR, "LOG_LEVEL");
 
     let messages = |level| -> Vec<Value> {
-        parse(&capture(LogFormat::Json, level))
+        parse(&capture(Formatter::Json, level))
             .into_iter()
             .map(|event| event["message"].clone())
             .collect()
@@ -140,9 +133,9 @@ fn level_comes_from_the_environment_variable() {
 }
 
 #[test]
-fn unset_level_defaults_to_info_and_invalid_level_is_rejected() {
+fn unset_level_defaults_to_debug_and_invalid_level_is_rejected() {
     let unset = filter(|_| Err(VarError::NotPresent)).unwrap();
-    assert_eq!(unset.to_string(), "info");
+    assert_eq!(unset.to_string(), "debug");
 
     let error = filter(|_| Ok("info,app=loud".to_owned())).unwrap_err();
     assert!(matches!(error, LogError::InvalidFilter));
@@ -166,7 +159,7 @@ fn invalid_level_error_does_not_echo_the_value() {
 
 #[test]
 fn event_field_named_like_a_reserved_key_does_not_shadow_it() {
-    let lines = run(LogFormat::Json, "info", || {
+    let lines = run(Formatter::Json, "info", || {
         tracing::info!(
             timestamp = "forged",
             level = "x",
@@ -186,7 +179,7 @@ fn event_field_named_like_a_reserved_key_does_not_shadow_it() {
 
 #[test]
 fn span_fields_are_not_written() {
-    for format in [LogFormat::Json, LogFormat::Text] {
+    for format in [Formatter::Json, Formatter::Line] {
         let lines = capture(format, "info");
         assert_eq!(lines.len(), 2, "{lines:?}");
         for line in &lines {
@@ -198,7 +191,7 @@ fn span_fields_are_not_written() {
 
 #[test]
 fn multiline_text_event_stays_on_one_line() {
-    let lines = run(LogFormat::Text, "info", || {
+    let lines = run(Formatter::Line, "info", || {
         let _entered = request_span().entered();
         tracing::info!(detail = "a\nb", "first line\nsecond line\r\nthird line");
     });
@@ -213,7 +206,7 @@ fn multiline_text_event_stays_on_one_line() {
 
 #[test]
 fn text_line_escapes_terminal_control_sequences() {
-    let lines = run(LogFormat::Text, "info", || {
+    let lines = run(Formatter::Line, "info", || {
         tracing::info!(agent = "x\x1b[8m", "hidden \x1b[2Jtext\tend");
     });
 
@@ -229,7 +222,7 @@ fn text_line_escapes_terminal_control_sequences() {
 
 #[test]
 fn fields_named_level_and_field_level_keep_both_values() {
-    let lines = run(LogFormat::Json, "info", || {
+    let lines = run(Formatter::Json, "info", || {
         tracing::info!(level = "a", field.level = "b", "clash");
     });
     let event = &parse(&lines)[0];
@@ -264,7 +257,7 @@ fn error_field_keeps_its_source_chain() {
     }
 
     let error = Connect(Refused);
-    let lines = run(LogFormat::Json, "info", || {
+    let lines = run(Formatter::Json, "info", || {
         tracing::error!(error = &error as &dyn std::error::Error, "startup failed");
     });
     let event = &parse(&lines)[0];
@@ -281,12 +274,11 @@ fn timestamp_comes_from_the_clock() {
     let clock = Arc::new(MockClock::new(
         UNIX_EPOCH + Duration::from_micros(1_700_000_000_123_456),
     ));
-    let subscriber = Registry::default().with(layer(
-        LogFormat::Json,
-        filter(|_| Ok("info".to_owned())).unwrap(),
-        buffer.clone(),
-        clock.clone(),
-    ));
+    let (layer, _guard) = Monolog::new()
+        .handler(Handler::stream(Stream::writer(buffer.clone())).formatter(Formatter::Json))
+        .layer(filter(|_| Ok("info".to_owned())).unwrap(), clock.clone())
+        .unwrap();
+    let subscriber = Registry::default().with(layer);
     tracing::subscriber::with_default(subscriber, || {
         tracing::info!("first");
         clock.modify(Modify::Add(Duration::from_secs(86_400)));

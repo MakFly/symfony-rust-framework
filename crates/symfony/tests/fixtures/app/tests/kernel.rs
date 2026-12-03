@@ -3,13 +3,14 @@ use std::io;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, UNIX_EPOCH};
 
-use app::{Container, Timed, routes};
+use app::{Container, Mailer, Timed, routes};
 use symfony::Kernel;
 use symfony::axum::Router;
 use symfony::axum::http::Method;
 use symfony::clock::{Clock, MockClock, Modify, NativeClock};
 use symfony::config::Environment;
 use symfony::container::Overrides;
+use symfony::log::{Formatter, Handler, Monolog, Stream};
 use symfony::stopwatch::Stopwatch;
 use symfony::test::Client;
 use tracing_subscriber::layer::SubscriberExt;
@@ -94,16 +95,62 @@ fn log_layer_timestamps_through_the_container_clock() {
     let kernel = kernel("1", &mock_clock());
     let lines = Lines::default();
     let writer = lines.clone();
-    let layer = kernel
-        .log_layer(move || writer.clone())
+    let (layer, _guard) = kernel
+        .log_layer(Monolog::new().handler(Handler::stream(Stream::writer(writer))))
         .expect("LOG_LEVEL is unset");
     let subscriber = tracing_subscriber::registry().with(layer);
     tracing::subscriber::with_default(subscriber, || tracing::info!("booted"));
-    let written = String::from_utf8(lines.0.lock().unwrap().clone()).unwrap();
+    let written = lines.text();
     assert!(
-        written.starts_with("2023-11-14T22:13:20.000000Z  INFO "),
+        written.starts_with("2023-11-14T22:13:20.000000Z app.INFO "),
         "{written}"
     );
+}
+
+impl Lines {
+    fn text(&self) -> String {
+        String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+    }
+}
+
+#[test]
+fn channel_logger_is_injected_and_tags_its_lines() {
+    let kernel = kernel("1", &Overrides::new());
+    let lines = Lines::default();
+    let handler = Handler::stream(Stream::writer(lines.clone())).formatter(Formatter::Json);
+    let (layer, _guard) = kernel
+        .log_layer(Monolog::new().handler(handler))
+        .expect("LOG_LEVEL is unset");
+    let subscriber = tracing_subscriber::registry().with(layer);
+    tracing::subscriber::with_default(subscriber, || kernel.container().get::<Mailer>().send());
+    let written = lines.text();
+    assert!(
+        written.contains(r#""channel":"mailer""#) && written.contains("mail sent"),
+        "{written}"
+    );
+}
+
+#[symfony::test(app = plain_app)]
+async fn each_request_has_its_own_fingers_crossed_buffer(client: Client) {
+    let kernel = kernel("1", &Overrides::new());
+    let lines = Lines::default();
+    let (layer, _guard) = kernel
+        .log_layer(Monolog::prod(Stream::writer(lines.clone())))
+        .expect("LOG_LEVEL is unset");
+    // The test runs on one thread: the subscriber sees both requests.
+    let _default = tracing::subscriber::set_default(tracing_subscriber::registry().with(layer));
+    client
+        .request(Method::GET, "/now")
+        .await
+        .assert_response_is_successful();
+    client
+        .request(Method::GET, "/fail")
+        .await
+        .assert_response_status_code_same(500);
+    let written = lines.text();
+    assert!(written.contains("connecting to the database"), "{written}");
+    assert!(written.contains("unhandled error"), "{written}");
+    assert!(!written.contains("telling the time"), "{written}");
 }
 
 fn debug_app() -> Router {
