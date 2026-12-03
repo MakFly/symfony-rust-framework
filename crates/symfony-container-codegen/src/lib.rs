@@ -26,17 +26,25 @@
 //! Limits:
 //! - the scanner starts at `src/lib.rs` (or `src/main.rs` when there is no
 //!   library) and follows `mod` declarations: inline modules, `x.rs`,
-//!   `x/mod.rs` and `#[path]`. It evaluates `#[cfg]` on structs and modules
-//!   from the `CARGO_CFG_*` and `CARGO_FEATURE_*` variables; `cfg(test)` is
-//!   false, since the library and its tests share one build script run, so
-//!   a service declared only for tests is not in the container. `cfg_attr`
-//!   and items produced by macros are not seen;
+//!   `x/mod.rs` and `#[path]`. It evaluates `#[cfg]` and `#![cfg]` on
+//!   structs, modules and `use` items from the `CARGO_CFG_*` variables,
+//!   plus the cfgs a build script enables itself and passes to
+//!   [`generate_container_with_cfg`] or [`export_services_with_cfg`]. The
+//!   library and its unit tests share one build-script run, so one container
+//!   cannot follow `cfg(test)`: a service whose presence depends on `test`
+//!   is an error, and a `use` that depends on it is ignored. `cfg_attr` and
+//!   items produced by macros are not seen;
 //! - only direct dependencies are seen: a service of a crate the application
 //!   does not depend on directly is reported as provided by no service;
 //! - dependencies are matched by the last segment of the type name, since a
 //!   build script cannot resolve `use` paths in general. `use ... as Alias`
-//!   in the service's own module and `Arc<Self>` are followed; a `type`
-//!   alias is not. Two services with the same name are rejected;
+//!   in the service's own module (and `use self::Alias as Other`) applies to
+//!   a bare type name, and `Arc<Self>` is followed; a `type` alias is not.
+//!   Two services with the same name are rejected;
+//! - every scanned file is watched as written and resolved, so editing a
+//!   file or a symlink on its way reruns the build script. Cargo compares
+//!   modification times: pointing a symlink at a file older than the last
+//!   build is not seen until that file is touched or the crate is cleaned;
 //! - generated code names a service by its module path, so the struct and
 //!   its modules must be visible from the crate root (public for providers);
 //! - only the application validates the graph: a provider whose service
@@ -45,9 +53,10 @@
 //! - a provider or `symfony-container` itself renamed in the dependencies
 //!   (directly, or in `[workspace.dependencies]` and inherited with
 //!   `workspace = true`) is rejected with an error naming the package and the
-//!   key, because the generated code names them by their library name. The
-//!   workspace root is `package.workspace` when set, else the nearest parent
-//!   `Cargo.toml` with a `[workspace]` table. A crate without a build script
+//!   key, because the generated code names them by their library name.
+//!   A `[target.<cfg or triple>.dependencies]` table of another target is
+//!   skipped. The workspace root is `package.workspace` when set, else the
+//!   nearest parent `Cargo.toml` with a `[workspace]` table. A crate without a build script
 //!   that renames `symfony-container` gets rustc's unresolved path error;
 //! - when a provider's manifest is deleted while Cargo still holds the
 //!   provider as fresh, the application's build script stops with an error
@@ -56,6 +65,7 @@
 //!   script writes, so the provider would rerun on every build.
 
 mod cargo_toml;
+mod cfg;
 mod declaration;
 mod graph;
 mod scan;
@@ -67,34 +77,50 @@ use std::{env, fs};
 pub use declaration::{Scope, parse_service_args, service_dependencies};
 
 use cargo_toml::Document;
+use cfg::Cfg;
 use scan::ServiceInfo;
 
 /// Called by a provider crate's build script: exports its services to the
 /// build scripts of the crates that depend on it.
 pub fn export_services() {
-    if let Err(error) = try_export_services() {
+    export_services_with_cfg(&[]);
+}
+
+/// [`export_services`] for a build script that also enables `cfgs` with
+/// `cargo::rustc-cfg=...`: a build script does not see its own `rustc-cfg`,
+/// so it passes them here (`"has_tls"`, `"backend=\"tls\""`).
+pub fn export_services_with_cfg(cfgs: &[&str]) {
+    if let Err(error) = try_export_services(cfgs) {
         println!("cargo::error={error}");
     }
 }
 
 /// Called by the application's build script: writes `OUT_DIR/container.rs`.
 pub fn generate_container() {
-    if let Err(error) = try_generate_container() {
+    generate_container_with_cfg(&[]);
+}
+
+/// [`generate_container`] for a build script that also enables `cfgs` with
+/// `cargo::rustc-cfg=...` (see [`export_services_with_cfg`]).
+pub fn generate_container_with_cfg(cfgs: &[&str]) {
+    if let Err(error) = try_generate_container(cfgs) {
         println!("cargo::error={error}");
     }
 }
 
-fn try_export_services() -> Result<(), String> {
+fn try_export_services(cfgs: &[&str]) -> Result<(), String> {
+    let extra = parse_cfgs(cfgs)?;
+    let cfg = |name: &str, value: Option<&str>| is_set(&extra, name, value);
     let package = env_var("CARGO_PKG_NAME")?;
     // A running build script does not get `CARGO_CRATE_NAME` (it is only
     // set while rustc compiles a crate), so the library name comes from
     // `[lib] name`, else from the package name.
     let manifest = cargo_toml(&manifest_path()?)?;
-    check_runtime_name(&manifest)?;
+    check_runtime_name(&manifest, &cfg)?;
     let crate_name = manifest
         .string(&["lib", "name"])
         .map_or_else(|| package.replace('-', "_"), str::to_owned);
-    let services = scan_current_crate(&crate_name)?;
+    let services = scan_current_crate(&crate_name, &cfg)?;
     let path = Path::new(&env_var("OUT_DIR")?).join("services.manifest");
     let text: String = services
         .iter()
@@ -115,10 +141,12 @@ fn try_export_services() -> Result<(), String> {
     Ok(())
 }
 
-fn try_generate_container() -> Result<(), String> {
-    let mut services = scan_current_crate("crate")?;
+fn try_generate_container(cfgs: &[&str]) -> Result<(), String> {
+    let extra = parse_cfgs(cfgs)?;
+    let cfg = |name: &str, value: Option<&str>| is_set(&extra, name, value);
+    let mut services = scan_current_crate("crate", &cfg)?;
     let manifest = cargo_toml(&manifest_path()?)?;
-    check_runtime_name(&manifest)?;
+    check_runtime_name(&manifest, &cfg)?;
     let mut workspace = None;
     for provider in providers()? {
         if let Some(error) = rename_error(
@@ -126,6 +154,7 @@ fn try_generate_container() -> Result<(), String> {
             &mut workspace,
             &provider.package,
             &provider.crate_name,
+            &cfg,
         )? {
             return Err(error);
         }
@@ -183,12 +212,13 @@ fn providers() -> Result<Vec<Provider>, String> {
 }
 
 /// `#[service]` and the generated code name the runtime `::symfony_container`.
-fn check_runtime_name(manifest: &Document) -> Result<(), String> {
+fn check_runtime_name(manifest: &Document, cfg: Cfg) -> Result<(), String> {
     match rename_error(
         manifest,
         &mut None,
         "symfony-container",
         "symfony_container",
+        cfg,
     )? {
         Some(error) => Err(error),
         None => Ok(()),
@@ -197,14 +227,20 @@ fn check_runtime_name(manifest: &Document) -> Result<(), String> {
 
 /// The error for a dependency key that renames `package`, whose library is
 /// `crate_name`, if there is one. `workspace` caches the workspace root
-/// manifest, read on first need.
+/// manifest, read on first need. Dependencies of another target are skipped.
 fn rename_error(
     manifest: &Document,
     workspace: &mut Option<Document>,
     package_name: &str,
     crate_name: &str,
+    cfg: Cfg,
 ) -> Result<Option<String>, String> {
     for dependency in manifest.dependencies() {
+        if let Some(target) = &dependency.target
+            && !target_active(target, cfg)?
+        {
+            continue;
+        }
         let (package, inherited) = if dependency.workspace {
             if workspace.is_none() {
                 let manifest_dir = PathBuf::from(env_var("CARGO_MANIFEST_DIR")?);
@@ -264,7 +300,25 @@ fn workspace_root(manifest_dir: &Path, manifest: &Document) -> Result<Document, 
     ))
 }
 
-fn scan_current_crate(crate_path: &str) -> Result<Vec<ServiceInfo>, String> {
+/// Whether a `[target.<target>.dependencies]` table applies to this build:
+/// `<target>` is `cfg(...)` or a target triple.
+fn target_active(target: &str, cfg: Cfg) -> Result<bool, String> {
+    let Some(predicate) = target
+        .strip_prefix("cfg(")
+        .and_then(|t| t.strip_suffix(')'))
+    else {
+        return Ok(env::var("TARGET").is_ok_and(|triple| triple == target));
+    };
+    let tokens = predicate
+        .parse()
+        .map_err(|error| format!("`[target.'{target}']`: {error}"))?;
+    let predicate =
+        cfg::parse(tokens).map_err(|error| format!("`[target.'{target}']`: {error}"))?;
+    // Cargo never sets `test` for target tables.
+    Ok(predicate.holds(cfg))
+}
+
+fn scan_current_crate(crate_path: &str, cfg: Cfg) -> Result<Vec<ServiceInfo>, String> {
     let manifest_dir = PathBuf::from(env_var("CARGO_MANIFEST_DIR")?);
     let package = env_var("CARGO_PKG_NAME")?;
     let lib = manifest_dir.join("src/lib.rs");
@@ -273,38 +327,51 @@ fn scan_current_crate(crate_path: &str) -> Result<Vec<ServiceInfo>, String> {
     } else {
         manifest_dir.join("src/main.rs")
     };
-    // The directory catches new module files; files outside it (`#[path]`)
-    // are listed one by one.
+    // The directory catches new module files. Every scanned file is also
+    // listed, as written and resolved, so a file outside `src` (`#[path]`)
+    // and a symlink on the way are watched too.
     println!("cargo::rerun-if-changed=Cargo.toml");
     println!("cargo::rerun-if-changed=src");
-    let (services, files) = scan::scan_crate(&manifest_dir, &package, &root, crate_path, &cfg)?;
-    // Scanned files are canonical: compare them with the canonical `src`.
-    let src = fs::canonicalize(manifest_dir.join("src"))
-        .map_err(|error| format!("cannot resolve {}/src: {error}", manifest_dir.display()))?;
-    for file in files.iter().filter(|file| !file.starts_with(&src)) {
+    let (services, files) = scan::scan_crate(&manifest_dir, &package, &root, crate_path, cfg)?;
+    for file in &files {
         println!("cargo::rerun-if-changed={}", file.display());
     }
     Ok(services)
 }
 
-/// Answers a `#[cfg]` predicate for the crate being built, from the
-/// `CARGO_CFG_*` and `CARGO_FEATURE_*` variables Cargo gives build scripts.
-/// `test` is false: the container is shared by the library and its tests.
-fn cfg(name: &str, value: Option<&str>) -> bool {
-    match (name, value) {
-        ("test", _) => false,
-        ("feature", Some(feature)) => env::var_os(format!(
-            "CARGO_FEATURE_{}",
-            feature.to_uppercase().replace('-', "_")
-        ))
-        .is_some(),
-        (name, value) => {
-            let set = env::var(format!("CARGO_CFG_{}", name.to_uppercase()));
-            match value {
-                None => set.is_ok(),
-                Some(value) => set.is_ok_and(|values| values.split(',').any(|v| v == value)),
+/// `cfgs` given to `*_with_cfg`: `name` or `name="value"`.
+fn parse_cfgs(cfgs: &[&str]) -> Result<Vec<(String, Option<String>)>, String> {
+    cfgs.iter()
+        .map(|cfg| match cfg.split_once('=') {
+            None => Ok((cfg.trim().to_owned(), None)),
+            Some((name, value)) => {
+                let value = value.trim();
+                let value = value
+                    .strip_prefix('"')
+                    .and_then(|v| v.strip_suffix('"'))
+                    .ok_or_else(|| {
+                        format!("cfg `{cfg}`: the value must be quoted, as in `name=\"value\"`")
+                    })?;
+                Ok((name.trim().to_owned(), Some(value.to_owned())))
             }
-        }
+        })
+        .collect()
+}
+
+/// Whether a configuration option is set for the crate being built: given
+/// in `extra`, or in the `CARGO_CFG_<NAME>` variable Cargo gives build
+/// scripts (`CARGO_CFG_FEATURE` lists features by their exact names).
+fn is_set(extra: &[(String, Option<String>)], name: &str, value: Option<&str>) -> bool {
+    if extra
+        .iter()
+        .any(|(n, v)| n == name && v.as_deref() == value)
+    {
+        return true;
+    }
+    let set = env::var(format!("CARGO_CFG_{}", name.to_uppercase()));
+    match value {
+        None => set.is_ok(),
+        Some(value) => set.is_ok_and(|values| values.split(',').any(|v| v == value)),
     }
 }
 
@@ -353,7 +420,33 @@ mod tests {
     ) -> Option<String> {
         let app = cargo_toml::parse(app).unwrap();
         let mut workspace = workspace.map(|text| cargo_toml::parse(text).unwrap());
-        rename_error(&app, &mut workspace, package, crate_name).unwrap()
+        // Only `target_feature = "sse4.2"` is set.
+        let cfg =
+            |name: &str, value: Option<&str>| (name, value) == ("target_feature", Some("sse4.2"));
+        rename_error(&app, &mut workspace, package, crate_name, &cfg).unwrap()
+    }
+
+    #[test]
+    fn rename_for_another_target_is_ignored() {
+        let app = "[dependencies]\nsymfony-container = { path = \"../c\" }\n\
+                   [target.'cfg(windows)'.dependencies]\ndi = { package = \"symfony-container\", path = \"../c\" }\n\
+                   [target.x86_64-pc-windows-msvc.dependencies]\ndi = { package = \"symfony-container\" }\n";
+        assert_eq!(
+            rename(app, None, "symfony-container", "symfony_container"),
+            None
+        );
+    }
+
+    #[test]
+    fn cfgs_passed_by_the_build_script_are_set() {
+        let extra = parse_cfgs(&["has_tls", "backend=\"rustls\""]).unwrap();
+        assert!(is_set(&extra, "has_tls", None));
+        assert!(is_set(&extra, "backend", Some("rustls")));
+        assert!(!is_set(&extra, "backend", Some("native")));
+        assert_eq!(
+            parse_cfgs(&["backend=rustls"]).unwrap_err(),
+            "cfg `backend=rustls`: the value must be quoted, as in `name=\"value\"`"
+        );
     }
 
     #[test]

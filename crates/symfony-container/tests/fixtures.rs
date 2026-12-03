@@ -173,6 +173,17 @@ fn shared_service_depending_on_a_request_service_fails() {
 }
 
 #[test]
+fn service_depending_on_cfg_test_fails() {
+    assert_frozen("cfg-test-service");
+}
+
+#[test]
+fn cfg_enabled_by_the_build_script_itself_is_seen() {
+    let _lock = lock();
+    assert_check_succeeds(SHARED, "own-cfg");
+}
+
+#[test]
 fn services_with_the_same_name_fail() {
     assert_frozen("name-conflict");
 }

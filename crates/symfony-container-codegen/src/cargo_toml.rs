@@ -36,6 +36,8 @@ pub(crate) struct Dependency {
     pub package: Option<String>,
     /// `workspace = true`: the entry is inherited from `[workspace.dependencies]`.
     pub workspace: bool,
+    /// `<target>` of `[target.<target>.dependencies]`.
+    pub target: Option<String>,
 }
 
 pub(crate) fn parse(text: &str) -> Result<Document, String> {
@@ -100,8 +102,13 @@ impl Document {
             // The table path up to the key tells `[dependencies] a` from
             // `[target.x.dependencies] a`.
             let id = path[..path.len() - field.len()].to_vec();
+            let target = match path.as_slice() {
+                ["target", target, ..] => Some((*target).to_owned()),
+                _ => None,
+            };
             let dependency = found.entry(id).or_insert_with(|| Dependency {
                 key: key.to_owned(),
+                target,
                 ..Dependency::default()
             });
             match (field, value) {
@@ -429,6 +436,14 @@ mod tests {
             key: key.to_owned(),
             package: package.map(str::to_owned),
             workspace,
+            target: None,
+        }
+    }
+
+    fn in_target(target: &str, dependency: Dependency) -> Dependency {
+        Dependency {
+            target: Some(target.to_owned()),
+            ..dependency
         }
     }
 
@@ -469,8 +484,11 @@ mod tests {
         assert_eq!(
             document.dependencies(),
             [
-                dependency("mailer", Some("bundle"), false),
-                dependency("clock", Some("time-bundle"), false),
+                in_target(
+                    "cfg(target_feature = \"sse4.2\")",
+                    dependency("mailer", Some("bundle"), false)
+                ),
+                in_target("cfg(unix)", dependency("clock", Some("time-bundle"), false)),
             ]
         );
     }

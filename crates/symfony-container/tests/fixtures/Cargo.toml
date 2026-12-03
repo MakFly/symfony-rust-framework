@@ -8,10 +8,12 @@ resolver = "3"
 members = [
     "app",
     "bundle",
+    "cfg-test-service",
     "cycle",
     "invalid-field",
     "missing-dependency",
     "name-conflict",
+    "own-cfg",
     "renamed-provider",
     "renamed-provider-key-package",
     "renamed-runtime",

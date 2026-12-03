@@ -6,9 +6,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use syn::ext::IdentExt;
-use syn::punctuated::Punctuated;
-use syn::{Attribute, Item, ItemStruct, Meta, UseTree};
+use syn::{Attribute, Item, ItemStruct, Meta, Type, UseTree};
 
+use crate::cfg::{self, Cfg, State};
 use crate::declaration::{Scope, parse_service_args, service_dependencies, type_name};
 
 /// One `#[service]` struct.
@@ -31,14 +31,12 @@ impl ServiceInfo {
     }
 }
 
-/// Answers a `#[cfg]` predicate: `(name, None)` for `unix`, `(name,
-/// Some(value))` for `feature = "x"`.
-pub(crate) type Cfg<'a> = &'a dyn Fn(&str, Option<&str>) -> bool;
-
 /// Scans the crate rooted at `root` (a `src/lib.rs` or `src/main.rs`).
 /// `crate_path` prefixes every service path; items whose `#[cfg]` is false
-/// for `cfg` are skipped. Returns the services and every file read, with
-/// `..` and symlinks resolved.
+/// for `cfg` are skipped. A service whose presence depends on `cfg(test)` is
+/// an error: the library and its unit tests share one build-script run, so
+/// one container cannot match both. Returns the services and every file
+/// read, as written and with `..` and symlinks resolved.
 pub(crate) fn scan_crate(
     manifest_dir: &Path,
     package: &str,
@@ -91,79 +89,67 @@ impl Walker<'_> {
         let ast = syn::parse_file(&source).map_err(|error| located(&label, &error))?;
         let canonical = fs::canonicalize(file)
             .map_err(|error| format!("cannot resolve {}: {error}", file.display()))?;
-        self.files.push(canonical);
+        // Both: Cargo then sees a symlink on the way being redirected.
+        self.files.push(file.to_path_buf());
+        if canonical != file {
+            self.files.push(canonical);
+        }
         let file_dir = file.parent().unwrap_or(self.manifest_dir);
-        self.items(
-            &ast.items,
-            &Context {
-                label: &label,
-                module,
-                file_dir,
-                child_dir,
-                inline: false,
-            },
-        )
+        let context = Context {
+            label: &label,
+            module,
+            file_dir,
+            child_dir,
+            inline: false,
+        };
+        // Inner attributes: `#![cfg(windows)]` at the top of the file.
+        let state = self.state(&ast.attrs, &context)?;
+        self.guarded(state, |walker| walker.items(&ast.items, &context))
+    }
+
+    /// Runs `scan` for an item in `state`. A service found under a
+    /// `DependsOnTest` item is an error.
+    fn guarded(
+        &mut self,
+        state: State,
+        scan: impl FnOnce(&mut Self) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let before = self.services.len();
+        match state {
+            State::Disabled => Ok(()),
+            State::Enabled => scan(self),
+            State::DependsOnTest => {
+                scan(self)?;
+                match self.services.get(before) {
+                    Some(service) => Err(format!(
+                        "{}: service `{}` sits under a `#[cfg]` that depends on `test`; the library and its unit tests share one generated container, so declare it outside that `#[cfg]`",
+                        service.location, service.path
+                    )),
+                    None => Ok(()),
+                }
+            }
+        }
     }
 
     fn items(&mut self, items: &[Item], context: &Context) -> Result<(), String> {
-        let renames = use_renames(items);
+        let renames = self.use_renames(items, context)?;
         for item in items {
             match item {
                 Item::Struct(item) => {
-                    if !self.enabled(&item.attrs, context)? {
+                    let Some(attr) = service_attr(&item.attrs, &renames) else {
                         continue;
-                    }
-                    if let Some(attr) = service_attr(&item.attrs, &renames) {
+                    };
+                    let state = self.state(&item.attrs, context)?;
+                    self.guarded(state, |walker| {
                         let service = service(item, attr, &renames, context)
                             .map_err(|error| located(context.label, &error))?;
-                        self.services.push(service);
-                    }
+                        walker.services.push(service);
+                        Ok(())
+                    })?;
                 }
                 Item::Mod(item) => {
-                    if !self.enabled(&item.attrs, context)? {
-                        continue;
-                    }
-                    let name = item.ident.unraw().to_string();
-                    let module = format!("{}::{}", context.module, item.ident);
-                    if let Some((_, items)) = &item.content {
-                        self.items(
-                            items,
-                            &Context {
-                                module: &module,
-                                child_dir: context.child_dir.join(&name),
-                                inline: true,
-                                ..*context
-                            },
-                        )?;
-                        continue;
-                    }
-                    let (file, child_dir) = match path_attr(&item.attrs) {
-                        Some(path) => {
-                            let base = if context.inline {
-                                &context.child_dir
-                            } else {
-                                context.file_dir
-                            };
-                            let file = base.join(path);
-                            let dir = file.parent().unwrap_or(base).to_path_buf();
-                            (file, dir)
-                        }
-                        None => {
-                            let dir = context.child_dir.join(&name);
-                            let flat = context.child_dir.join(format!("{name}.rs"));
-                            let file = if flat.exists() {
-                                flat
-                            } else {
-                                dir.join("mod.rs")
-                            };
-                            (file, dir)
-                        }
-                    };
-                    // A missing module file is rustc's error to report, or a
-                    // module disabled by `#[cfg]` whose file was never written.
-                    if file.exists() {
-                        self.file(&file, &module, child_dir)?;
-                    }
+                    let state = self.state(&item.attrs, context)?;
+                    self.guarded(state, |walker| walker.module(item, context))?;
                 }
                 _ => {}
             }
@@ -171,75 +157,125 @@ impl Walker<'_> {
         Ok(())
     }
 
-    /// Whether every `#[cfg]` of an item holds.
-    fn enabled(&self, attrs: &[Attribute], context: &Context) -> Result<bool, String> {
+    fn module(&mut self, item: &syn::ItemMod, context: &Context) -> Result<(), String> {
+        let name = item.ident.unraw().to_string();
+        let module = format!("{}::{}", context.module, item.ident);
+        if let Some((_, items)) = &item.content {
+            return self.items(
+                items,
+                &Context {
+                    module: &module,
+                    child_dir: context.child_dir.join(&name),
+                    inline: true,
+                    ..*context
+                },
+            );
+        }
+        let (file, child_dir) = match path_attr(&item.attrs) {
+            Some(path) => {
+                let base = if context.inline {
+                    &context.child_dir
+                } else {
+                    context.file_dir
+                };
+                let file = base.join(path);
+                let dir = file.parent().unwrap_or(base).to_path_buf();
+                (file, dir)
+            }
+            None => {
+                let dir = context.child_dir.join(&name);
+                let flat = context.child_dir.join(format!("{name}.rs"));
+                let file = if flat.exists() {
+                    flat
+                } else {
+                    dir.join("mod.rs")
+                };
+                (file, dir)
+            }
+        };
+        // A missing module file is rustc's error to report.
+        if file.exists() {
+            self.file(&file, &module, child_dir)?;
+        }
+        Ok(())
+    }
+
+    /// What the `#[cfg]` attributes of an item say about it.
+    fn state(&self, attrs: &[Attribute], context: &Context) -> Result<State, String> {
+        let mut state = State::Enabled;
         for attr in attrs.iter().filter(|attr| attr.path().is_ident("cfg")) {
-            let predicate: Meta = attr
-                .parse_args()
-                .map_err(|error| located(context.label, &error))?;
-            if !evaluate(&predicate, self.cfg).map_err(|error| located(context.label, &error))? {
-                return Ok(false);
+            let Meta::List(list) = &attr.meta else {
+                return Err(located(
+                    context.label,
+                    &syn::Error::new_spanned(attr, "expected `cfg(...)`"),
+                ));
+            };
+            let predicate =
+                cfg::parse(list.tokens.clone()).map_err(|error| located(context.label, &error))?;
+            state = state.and(predicate.state(self.cfg));
+        }
+        Ok(state)
+    }
+
+    /// `alias -> (original name, whether the original is itself a name of
+    /// this module)` for every enabled `use ... as alias` among `items`. A
+    /// `use` that depends on `cfg(test)` is left out.
+    fn use_renames(&self, items: &[Item], context: &Context) -> Result<Renames, String> {
+        fn walk(tree: &UseTree, local: bool, renames: &mut Renames) {
+            match tree {
+                UseTree::Path(path) => walk(&path.tree, local && path.ident == "self", renames),
+                UseTree::Rename(rename) => {
+                    renames.insert(
+                        rename.rename.unraw().to_string(),
+                        (rename.ident.unraw().to_string(), local),
+                    );
+                }
+                UseTree::Group(group) => {
+                    group
+                        .items
+                        .iter()
+                        .for_each(|tree| walk(tree, local, renames));
+                }
+                UseTree::Name(_) | UseTree::Glob(_) => {}
             }
         }
-        Ok(true)
+        let mut renames = HashMap::new();
+        for item in items {
+            if let Item::Use(item) = item
+                && self.state(&item.attrs, context)? == State::Enabled
+            {
+                walk(&item.tree, item.leading_colon.is_none(), &mut renames);
+            }
+        }
+        Ok(renames)
     }
 }
 
-/// Evaluates a `#[cfg]` predicate: `all`, `any`, `not`, `name`, `name = "value"`.
-fn evaluate(predicate: &Meta, cfg: Cfg) -> syn::Result<bool> {
-    let name = predicate
-        .path()
-        .get_ident()
-        .ok_or_else(|| syn::Error::new_spanned(predicate.path(), "unsupported `cfg` predicate"))?
-        .to_string();
-    match predicate {
-        Meta::Path(_) => Ok(cfg(&name, None)),
-        Meta::NameValue(meta) => match &meta.value {
-            syn::Expr::Lit(syn::ExprLit {
-                lit: syn::Lit::Str(value),
-                ..
-            }) => Ok(cfg(&name, Some(&value.value()))),
-            value => Err(syn::Error::new_spanned(value, "expected a string")),
-        },
-        Meta::List(list) => {
-            let nested =
-                list.parse_args_with(Punctuated::<Meta, syn::Token![,]>::parse_terminated)?;
-            let mut results = nested.iter().map(|meta| evaluate(meta, cfg));
-            match name.as_str() {
-                "all" => results.try_fold(true, |all, result| Ok(all && result?)),
-                "any" => results.try_fold(false, |any, result| Ok(any || result?)),
-                "not" if nested.len() == 1 => Ok(!evaluate(&nested[0], cfg)?),
-                _ => Err(syn::Error::new_spanned(list, "unsupported `cfg` predicate")),
-            }
-        }
-    }
-}
+type Renames = HashMap<String, (String, bool)>;
 
-/// `alias -> original name` for every `use ... as alias` among `items`.
-fn use_renames(items: &[Item]) -> HashMap<String, String> {
-    fn walk(tree: &UseTree, renames: &mut HashMap<String, String>) {
-        match tree {
-            UseTree::Path(path) => walk(&path.tree, renames),
-            UseTree::Rename(rename) => {
-                renames.insert(rename.rename.to_string(), rename.ident.to_string());
+/// The service name a single-segment type or attribute name stands for,
+/// following aliases of aliases (`use self::Outbound as Sender`).
+fn resolve(name: String, renames: &Renames) -> String {
+    let mut name = name;
+    // Bounded: `use self::A as B; use self::B as A;` does not compile anyway.
+    for _ in 0..=renames.len() {
+        match renames.get(&name) {
+            Some((original, local)) => {
+                name = original.clone();
+                if !local {
+                    break;
+                }
             }
-            UseTree::Group(group) => group.items.iter().for_each(|tree| walk(tree, renames)),
-            UseTree::Name(_) | UseTree::Glob(_) => {}
+            None => break,
         }
     }
-    let mut renames = HashMap::new();
-    for item in items {
-        if let Item::Use(item) = item {
-            walk(&item.tree, &mut renames);
-        }
-    }
-    renames
+    name
 }
 
 fn service(
     item: &ItemStruct,
     attr: &Attribute,
-    renames: &HashMap<String, String>,
+    renames: &Renames,
     context: &Context,
 ) -> syn::Result<ServiceInfo> {
     let scope = match &attr.meta {
@@ -254,13 +290,17 @@ fn service(
     };
     let dependencies = service_dependencies(item)?
         .into_iter()
-        .map(|(_, ty)| {
-            let name = type_name(ty);
-            if name == "Self" {
-                item.ident.to_string()
-            } else {
-                renames.get(&name).cloned().unwrap_or(name)
+        .map(|(_, ty)| match ty {
+            // Aliases are names of this module: only a bare name can be one.
+            Type::Path(path) if path.qself.is_none() && path.path.segments.len() == 1 => {
+                let name = type_name(ty);
+                if name == "Self" {
+                    item.ident.to_string()
+                } else {
+                    resolve(name, renames)
+                }
             }
+            _ => type_name(ty),
         })
         .collect();
     Ok(ServiceInfo {
@@ -272,15 +312,16 @@ fn service(
 }
 
 /// The `#[service]` attribute, whatever path or alias it is imported under.
-fn service_attr<'a>(
-    attrs: &'a [Attribute],
-    renames: &HashMap<String, String>,
-) -> Option<&'a Attribute> {
+fn service_attr<'a>(attrs: &'a [Attribute], renames: &Renames) -> Option<&'a Attribute> {
     attrs.iter().find(|attr| {
-        attr.path().segments.last().is_some_and(|segment| {
-            let name = segment.ident.to_string();
-            renames.get(&name).unwrap_or(&name) == "service"
-        })
+        let path = attr.path();
+        match path.segments.len() {
+            1 => resolve(path.segments[0].ident.to_string(), renames) == "service",
+            _ => path
+                .segments
+                .last()
+                .is_some_and(|segment| segment.ident == "service"),
+        }
     })
 }
 
@@ -416,9 +457,63 @@ mod tests {
     fn missing_module_file_is_left_to_rustc() {
         let dir = write_crate(
             "missing",
-            &[("src/lib.rs", "#[cfg(feature = \"x\")]\nmod x;\n")],
+            &[(
+                "src/lib.rs",
+                "mod absent;\n#[service]\npub struct Present;\n",
+            )],
         );
-        assert_eq!(scan(&dir).unwrap(), []);
+        assert_eq!(
+            scan(&dir).unwrap(),
+            [found(
+                "crate::Present",
+                "app/src/lib.rs:3",
+                Scope::Shared,
+                &[]
+            )]
+        );
+    }
+
+    #[test]
+    fn inner_cfg_of_a_module_file_is_evaluated() {
+        let dir = write_crate(
+            "inner",
+            &[
+                ("src/lib.rs", "mod windows;\nmod unix;\n"),
+                (
+                    "src/windows.rs",
+                    "#![cfg(windows)]\n#[service]\npub struct WinClock;\n",
+                ),
+                (
+                    "src/unix.rs",
+                    "#![cfg(unix)]\n#[service]\npub struct UnixClock;\n",
+                ),
+            ],
+        );
+        assert_eq!(
+            scan(&dir).unwrap(),
+            [found(
+                "crate::unix::UnixClock",
+                "app/src/unix.rs:3",
+                Scope::Shared,
+                &[]
+            )]
+        );
+    }
+
+    #[test]
+    fn service_that_depends_on_cfg_test_is_rejected() {
+        let dir = write_crate(
+            "cfg-test",
+            &[(
+                "src/lib.rs",
+                "#[cfg(test)]\nmod tests;\n#[cfg(not(test))]\npub struct Plain;\n\
+                 #[cfg(not(test))]\nmod live {\n    #[service]\n    pub struct LiveDb;\n}\n",
+            )],
+        );
+        assert_eq!(
+            scan(&dir).unwrap_err(),
+            "app/src/lib.rs:8: service `crate::live::LiveDb` sits under a `#[cfg]` that depends on `test`; the library and its unit tests share one generated container, so declare it outside that `#[cfg]`"
+        );
     }
 
     #[test]
@@ -427,8 +522,7 @@ mod tests {
             "cfg",
             &[(
                 "src/lib.rs",
-                "#[cfg(test)]\nmod tests {\n    #[service]\n    pub struct TestOnly;\n}\n\
-                 #[cfg(all(unix, not(feature = \"off\")))]\n#[service]\npub struct Unix;\n\
+                "#[cfg(all(unix, not(feature = \"off\")))]\n#[service]\npub struct Unix;\n\
                  #[cfg(any(windows, feature = \"off\"))]\n#[service]\npub struct Windows;\n\
                  #[cfg(feature = \"on\")]\nmod on {\n    #[service]\n    pub struct On;\n}\n",
             )],
@@ -436,9 +530,26 @@ mod tests {
         assert_eq!(
             scan(&dir).unwrap(),
             [
-                found("crate::Unix", "app/src/lib.rs:8", Scope::Shared, &[]),
-                found("crate::on::On", "app/src/lib.rs:15", Scope::Shared, &[]),
+                found("crate::Unix", "app/src/lib.rs:3", Scope::Shared, &[]),
+                found("crate::on::On", "app/src/lib.rs:10", Scope::Shared, &[]),
             ]
+        );
+    }
+
+    #[test]
+    fn aliases_follow_cfg_chains_and_bare_names_only() {
+        let dir = write_crate(
+            "alias-rules",
+            &[(
+                "src/lib.rs",
+                "#[cfg(unix)]\nuse backend::Journal as Backend;\n#[cfg(windows)]\nuse backend::EventLog as Backend;\n\
+                 use vendor::Audit as Logger;\nuse backend::Mailer as Outbound;\nuse self::Outbound as Sender;\n\
+                 #[service]\npub struct App { a: Arc<Backend>, b: Arc<crate::logging::Logger>, c: Arc<Sender> }\n",
+            )],
+        );
+        assert_eq!(
+            scan(&dir).unwrap()[0].dependencies,
+            ["Journal", "Logger", "Mailer"]
         );
     }
 
@@ -464,22 +575,30 @@ mod tests {
     }
 
     #[test]
-    fn files_reached_through_parent_dirs_are_resolved() {
+    fn files_are_listed_as_written_and_resolved() {
         let dir = write_crate(
             "parent",
             &[
                 (
                     "src/lib.rs",
-                    "#[path = \"../shared/session.rs\"]\nmod session;\n",
+                    "#[path = \"../shared/session.rs\"]\nmod session;\nmod current;\n",
                 ),
                 ("shared/session.rs", "#[service]\npub struct Session;\n"),
+                ("shared/v1.rs", "#[service]\npub struct Cart;\n"),
             ],
         );
-        let (_, files) = scan_files(&dir).unwrap();
         let dir = fs::canonicalize(&dir).unwrap();
+        std::os::unix::fs::symlink(dir.join("shared/v1.rs"), dir.join("src/current.rs")).unwrap();
+        let (_, files) = scan_files(&dir).unwrap();
         assert_eq!(
             files,
-            [dir.join("src/lib.rs"), dir.join("shared/session.rs")]
+            [
+                dir.join("src/lib.rs"),
+                dir.join("src/../shared/session.rs"),
+                dir.join("shared/session.rs"),
+                dir.join("src/current.rs"),
+                dir.join("shared/v1.rs"),
+            ]
         );
     }
 }
