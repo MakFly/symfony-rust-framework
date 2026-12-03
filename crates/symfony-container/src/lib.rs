@@ -75,6 +75,8 @@
 //! `Container::build` reads every value first: a variable that is missing or
 //! cannot be converted stops the startup with a [`symfony_config::ConfigError`]
 //! naming it. A parameter no `#[parameters]` struct declares does not compile.
+//! A field marked `#[autowire(default)]` is the service's own state (a lock,
+//! a cache): it is built with `Default::default()` and is no dependency.
 //!
 //! A bundle (a crate that provides services) declares `links = "<unique
 //! name>"` in its `Cargo.toml` and calls
@@ -137,7 +139,8 @@ pub use symfony_container_macros::{
 pub trait Service: Send + Sync + 'static {
     /// The types of the fields that receive services, in declaration order.
     type Deps;
-    /// The types of the `#[autowire]` fields, in declaration order. The
+    /// The types of the `#[autowire(env | param)]` fields, in declaration
+    /// order (`#[autowire(default)]` fields are in neither tuple). The
     /// container reads them at startup, and clones them for each new
     /// instance of a request-scoped service.
     type Values;
