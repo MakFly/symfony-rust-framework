@@ -36,12 +36,15 @@ fn dyn_clock_is_the_native_clock_by_default() {
         .find(|definition| definition.id == "NativeClock")
         .expect("NativeClock is a service");
     assert_eq!(native.aliases, ["dyn Clock"]);
-    // The injected clock follows the system clock, unlike a mock.
-    let drift = NativeClock
-        .now()
-        .duration_since(kernel.container().get::<dyn Clock>().now())
-        .unwrap_or_default();
-    assert!(drift < Duration::from_secs(60), "{drift:?}");
+    // The injected clock follows the system clock, unlike a mock: read
+    // between two readings of the system clock, it falls between them.
+    let before = NativeClock.now();
+    let injected = kernel.container().get::<dyn Clock>().now();
+    let after = NativeClock.now();
+    assert!(
+        before <= injected && injected <= after,
+        "{before:?} <= {injected:?} <= {after:?}"
+    );
 }
 
 fn plain_app() -> Router {
