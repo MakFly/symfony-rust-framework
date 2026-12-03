@@ -12,27 +12,27 @@
 //!     .await;
 //! ```
 
-use std::io::{self, Write};
-
 use clap::{Arg, ArgMatches};
 use symfony_console::{Command, CommandFuture};
 use symfony_container::ServiceDefinition;
+use tokio::io::{AsyncWrite, AsyncWriteExt};
 
 /// `debug:container [--tag=<name>]`.
 pub struct DebugContainerCommand {
     definitions: Vec<ServiceDefinition>,
-    output: Box<dyn Write + Send + Sync>,
+    output: Box<dyn AsyncWrite + Send + Sync + Unpin>,
 }
 
 impl DebugContainerCommand {
     /// Prints to the standard output.
     pub fn new(definitions: Vec<ServiceDefinition>) -> Self {
-        Self::with_output(definitions, io::stdout())
+        Self::with_output(definitions, tokio::io::stdout())
     }
 
+    /// Writes asynchronously, so a slow or full pipe does not block the executor.
     pub fn with_output(
         definitions: Vec<ServiceDefinition>,
-        output: impl Write + Send + Sync + 'static,
+        output: impl AsyncWrite + Send + Sync + Unpin + 'static,
     ) -> Self {
         Self {
             definitions,
@@ -58,12 +58,11 @@ impl Command for DebugContainerCommand {
             &self.definitions,
             args.get_one::<String>("tag").map(String::as_str),
         );
-        let written = self
-            .output
-            .write_all(table.as_bytes())
-            .and_then(|()| self.output.flush())
-            .map_err(Into::into);
-        Box::pin(std::future::ready(written))
+        Box::pin(async move {
+            self.output.write_all(table.as_bytes()).await?;
+            self.output.flush().await?;
+            Ok(())
+        })
     }
 }
 
