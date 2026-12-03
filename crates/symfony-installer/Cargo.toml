@@ -1,0 +1,16 @@
+[package]
+name = "symfony-installer"
+version = "0.0.0"
+edition.workspace = true
+publish.workspace = true
+
+# `symfony new`, the stand-in for the Symfony CLI's command.
+[[bin]]
+name = "symfony"
+path = "src/main.rs"
+# The library's docs would collide with the facade's `symfony` docs.
+doc = false
+
+[dependencies]
+clap = "4.6.10"
+thiserror.workspace = true

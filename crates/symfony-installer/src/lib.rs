@@ -1,0 +1,125 @@
+//! Generates a project from `skeleton/` (US-1.1, DEV-SFR-2).
+//!
+//! The real `symfony new` is the external Symfony CLI; this crate provides
+//! its Rust half as the `symfony` binary of this repository:
+//!
+//! ```text
+//! cargo run -p symfony-installer -- new mon-api --rust
+//! ```
+//!
+//! [`new_project`] copies `skeleton/` into the target directory, names the
+//! package after the directory, and points the `symfony` dependency at this
+//! checkout's `crates/symfony` with an absolute path. Nothing is published
+//! to crates.io, so a path dependency is the simplest way for the project to
+//! build: no registry, no `[patch]`, and moving the project elsewhere on the
+//! machine keeps it building. Both paths are fixed when this crate is
+//! compiled, so the binary works from the checkout it was built in.
+
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+/// `skeleton/` of this repository.
+pub const SKELETON_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../skeleton");
+/// The framework crate the generated project depends on.
+const FRAMEWORK_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../symfony");
+/// The skeleton's package name, replaced by the project's.
+const SKELETON_NAME: &str = "name = \"skeleton\"";
+/// The skeleton's dependency on the framework, relative to `skeleton/`.
+const SKELETON_FRAMEWORK_PATH: &str = "path = \"../crates/symfony\"";
+
+#[derive(Debug, thiserror::Error)]
+pub enum InstallError {
+    #[error(
+        "`{0}` is not a valid package name: use ASCII letters, digits, `-` and `_`, not starting with a digit"
+    )]
+    InvalidName(String),
+    #[error("{} already exists", .0.display())]
+    Exists(PathBuf),
+    #[error("{}: {source}", path.display())]
+    Io { path: PathBuf, source: io::Error },
+}
+
+fn io_error(path: &Path) -> impl FnOnce(io::Error) -> InstallError + '_ {
+    move |source| InstallError::Io {
+        path: path.to_owned(),
+        source,
+    }
+}
+
+/// Creates the project `target` from the skeleton; its package is named
+/// after the last component of `target`, which must not exist yet. On
+/// failure, the directory is removed.
+pub fn new_project(target: &Path) -> Result<(), InstallError> {
+    let name = target
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    if !is_package_name(&name) {
+        return Err(InstallError::InvalidName(name));
+    }
+    if target.exists() {
+        return Err(InstallError::Exists(target.to_owned()));
+    }
+    let framework = fs::canonicalize(FRAMEWORK_DIR).map_err(io_error(Path::new(FRAMEWORK_DIR)))?;
+    let result = copy_dir(Path::new(SKELETON_DIR), target, true)
+        .and_then(|()| rename_package(target, &name, &framework));
+    if result.is_err() {
+        // Ours alone: `target` did not exist before this call.
+        let _ = fs::remove_dir_all(target);
+    }
+    result
+}
+
+/// Cargo's rule for a package name.
+fn is_package_name(name: &str) -> bool {
+    name.chars()
+        .next()
+        .is_some_and(|first| first.is_ascii_alphabetic() || first == '_')
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+/// Copies `from` into the new directory `to`; at the root, skips the
+/// skeleton's own build output.
+fn copy_dir(from: &Path, to: &Path, root: bool) -> Result<(), InstallError> {
+    fs::create_dir(to).map_err(io_error(to))?;
+    for entry in fs::read_dir(from).map_err(io_error(from))? {
+        let entry = entry.map_err(io_error(from))?;
+        let source = entry.path();
+        let destination = to.join(entry.file_name());
+        if root && entry.file_name() == "target" {
+            continue;
+        }
+        if entry.file_type().map_err(io_error(&source))?.is_dir() {
+            copy_dir(&source, &destination, false)?;
+        } else {
+            fs::copy(&source, &destination).map_err(io_error(&source))?;
+        }
+    }
+    Ok(())
+}
+
+/// Names the package `name` in `Cargo.toml` and `Cargo.lock`, and points
+/// the framework dependency at `framework`.
+fn rename_package(target: &Path, name: &str, framework: &Path) -> Result<(), InstallError> {
+    let package = format!("name = \"{name}\"");
+    let framework = framework.to_str().ok_or_else(|| InstallError::Io {
+        path: framework.to_owned(),
+        source: io::Error::new(io::ErrorKind::InvalidData, "the path is not UTF-8"),
+    })?;
+    let framework = format!(
+        "path = \"{}\"",
+        framework.replace('\\', "\\\\").replace('"', "\\\"")
+    );
+    let manifest = target.join("Cargo.toml");
+    let text = fs::read_to_string(&manifest).map_err(io_error(&manifest))?;
+    let text = text
+        .replacen(SKELETON_NAME, &package, 1)
+        .replace(SKELETON_FRAMEWORK_PATH, &framework);
+    fs::write(&manifest, text).map_err(io_error(&manifest))?;
+    let lock = target.join("Cargo.lock");
+    let text = fs::read_to_string(&lock).map_err(io_error(&lock))?;
+    fs::write(&lock, text.replacen(SKELETON_NAME, &package, 1)).map_err(io_error(&lock))
+}
