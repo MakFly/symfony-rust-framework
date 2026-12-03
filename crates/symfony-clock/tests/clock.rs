@@ -21,6 +21,13 @@ async fn mock_clock_sleep_advances_time_without_waiting() {
 }
 
 #[test]
+fn mock_clock_sleep_dropped_unpolled_leaves_time_unchanged() {
+    let clock = MockClock::new(start());
+    drop(clock.sleep(DAY));
+    assert_eq!(clock.now(), start());
+}
+
+#[test]
 fn mock_clock_modify_moves_time_without_waiting() {
     let clock = MockClock::new(start());
     let wall = Instant::now();

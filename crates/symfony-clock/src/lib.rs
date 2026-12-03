@@ -77,10 +77,9 @@ impl Clock for MockClock {
         *self.now.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Moves the clock forward by `duration` when called, and returns a
-    /// future that is already ready.
+    /// Moves the clock forward by `duration` on the first poll, and is then
+    /// ready. A future dropped unpolled leaves the time unchanged.
     fn sleep(&self, duration: Duration) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
-        self.modify(Modify::Add(duration));
-        Box::pin(std::future::ready(()))
+        Box::pin(async move { self.modify(Modify::Add(duration)) })
     }
 }
