@@ -3,3 +3,15 @@ name = "symfony-test"
 version = "0.0.0"
 edition.workspace = true
 publish.workspace = true
+
+[dependencies]
+axum = { version = "0.8", default-features = false }
+serde = "1"
+serde_json = "1"
+symfony-test-macros = { path = "../symfony-test-macros" }
+tokio = { version = "1", features = ["rt"] }
+tower = { version = "0.5", features = ["util"] }
+
+[dev-dependencies]
+axum = { version = "0.8", default-features = false, features = ["json"] }
+serde_json = "1"
