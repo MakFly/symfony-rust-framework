@@ -116,16 +116,22 @@ fn parse_path(path: &str) -> Result<Vec<Segment>, String> {
     let mut current = String::new();
     let mut param: Option<Segment> = None;
     let mut chars = rest.char_indices().peekable();
-    let finish =
-        |current: &mut String, param: &mut Option<Segment>, segments: &mut Vec<Segment>| {
-            match param.take() {
-                Some(p) if current.is_empty() => segments.push(p),
-                Some(_) => return Err("a placeholder must fill a whole path segment".to_string()),
-                None => segments.push(Segment::Static(std::mem::take(current))),
+    let finish = |current: &mut String,
+                  param: &mut Option<Segment>,
+                  segments: &mut Vec<Segment>| {
+        match param.take() {
+            Some(p) if current.is_empty() => segments.push(p),
+            Some(_) => return Err("a placeholder must fill a whole path segment".to_string()),
+            None if current.starts_with([':', '*']) => {
+                return Err(format!(
+                    "path segment `{current}` cannot start with `:` or `*`: write placeholders as `{{name}}`"
+                ));
             }
-            current.clear();
-            Ok(())
-        };
+            None => segments.push(Segment::Static(std::mem::take(current))),
+        }
+        current.clear();
+        Ok(())
+    };
     if rest.is_empty() {
         return Ok(segments);
     }
@@ -242,6 +248,12 @@ fn expand_route(args: RouteArgs, func: ItemFn) -> syn::Result<TokenStream2> {
             "missing route name, as in `name = \"post_show\"`",
         )
     })?;
+    if !args.path.value().starts_with('/') {
+        return Err(syn::Error::new(
+            args.path.span(),
+            format!("route path `{}` must start with `/`", args.path.value()),
+        ));
+    }
     let full_path = match &args.prefix {
         Some(prefix) => join_prefix(&prefix.value(), &args.path.value()),
         None => args.path.value(),
@@ -268,12 +280,22 @@ fn expand_route(args: RouteArgs, func: ItemFn) -> syn::Result<TokenStream2> {
     let vis = &func.vis;
     let fn_name = ident.to_string();
     let duplicate_error = format!("route name `{}` is declared more than once", name.value());
+    // One exported macro per route name: `#[macro_export]` puts it at the
+    // crate root, so two routes of the same name anywhere in the crate fail
+    // with "defined multiple times", even when listed in different tables.
+    let marker = Ident::new(&name_marker(&name.value()), name.span());
     Ok(quote! {
         #func
 
         #[doc(hidden)]
         #[allow(non_camel_case_types, dead_code)]
         #vis struct #ident {}
+
+        #[doc(hidden)]
+        #[macro_export]
+        macro_rules! #marker {
+            () => {};
+        }
 
         impl ::symfony_routing::Route for #ident {
             const INFO: ::symfony_routing::RouteInfo = ::symfony_routing::RouteInfo {
@@ -286,6 +308,20 @@ fn expand_route(args: RouteArgs, func: ItemFn) -> syn::Result<TokenStream2> {
             };
         }
     })
+}
+
+/// `__symfony_route_name_` plus the route name, escaped injectively:
+/// `_` becomes `__`, any other non alphanumeric byte becomes `_xHH`.
+fn name_marker(name: &str) -> String {
+    let mut marker = String::from("__symfony_route_name_");
+    for byte in name.bytes() {
+        match byte {
+            b'_' => marker.push_str("__"),
+            b if b.is_ascii_alphanumeric() => marker.push(b as char),
+            b => marker.push_str(&format!("_x{b:02x}")),
+        }
+    }
+    marker
 }
 
 fn option_tokens(value: &Option<String>) -> TokenStream2 {
@@ -315,7 +351,7 @@ pub fn route_prefix(attr: TokenStream, item: TokenStream) -> TokenStream {
         .into_compile_error()
         .into();
     };
-    apply_prefix(items, &prefix.value());
+    apply_prefix(items, &prefix.value(), &mut vec!["route".to_string()]);
     quote!(#module).into()
 }
 
@@ -323,15 +359,49 @@ fn is_named(attr: &syn::Attribute, name: &str) -> bool {
     attr.path().segments.last().is_some_and(|s| s.ident == name)
 }
 
-fn apply_prefix(items: &mut [Item], prefix: &str) {
+/// Collects the names `route` is imported under: `use symfony_routing::route as get;`.
+fn route_aliases(tree: &syn::UseTree, names: &mut Vec<String>) {
+    match tree {
+        syn::UseTree::Path(path) => route_aliases(&path.tree, names),
+        syn::UseTree::Rename(rename) if rename.ident == "route" => {
+            names.push(rename.rename.to_string());
+        }
+        syn::UseTree::Group(group) => {
+            for tree in &group.items {
+                route_aliases(tree, names);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// `names` holds the names `#[route]` is known under in this module.
+fn apply_prefix(items: &mut [Item], prefix: &str, names: &mut Vec<String>) {
+    for item in items.iter() {
+        if let Item::Use(item_use) = item {
+            route_aliases(&item_use.tree, names);
+        }
+    }
     for item in items {
         match item {
             Item::Fn(func) => {
-                for attr in func.attrs.iter_mut().filter(|a| is_named(a, "route")) {
+                let routes = func
+                    .attrs
+                    .iter_mut()
+                    .filter(|a| names.iter().any(|n| is_named(a, n)));
+                for attr in routes {
                     if let syn::Meta::List(list) = &mut attr.meta {
                         let key = Ident::new(PREFIX_ARG, Span::call_site());
                         let tokens = &list.tokens;
-                        list.tokens = quote!(#tokens, #key = #prefix);
+                        let trailing_comma = matches!(
+                            tokens.clone().into_iter().last(),
+                            Some(proc_macro2::TokenTree::Punct(p)) if p.as_char() == ','
+                        );
+                        list.tokens = if trailing_comma {
+                            quote!(#tokens #key = #prefix)
+                        } else {
+                            quote!(#tokens, #key = #prefix)
+                        };
                     }
                 }
             }
@@ -351,7 +421,7 @@ fn apply_prefix(items: &mut [Item], prefix: &str) {
                     }
                     None => {
                         if let Some((_, items)) = &mut module.content {
-                            apply_prefix(items, prefix);
+                            apply_prefix(items, prefix, &mut names.clone());
                         }
                     }
                 }

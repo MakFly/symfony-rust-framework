@@ -1,7 +1,7 @@
 //! US-2.1 acceptance tests: declaring, matching and listing routes.
 
 use axum::body::{Body, to_bytes};
-use axum::extract::State;
+use axum::extract::{Path, State};
 use axum::http::{Request, StatusCode, header};
 use symfony_routing::{Route, Routes, Segment, route, route_prefix, routes};
 use tower::ServiceExt;
@@ -131,11 +131,11 @@ async fn url_breaking_requirements_is_404_and_wrong_method_is_405_with_allow() {
 
     let (status, allow, _) = send(app(), "POST", "/blog/posts/42").await;
     assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
-    assert_eq!(allow.as_deref(), Some("GET"));
+    assert_eq!(allow.as_deref(), Some("GET, HEAD"));
 
     let (status, allow, _) = send(app(), "DELETE", "/blog/2").await;
     assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
-    assert_eq!(allow.as_deref(), Some("GET, POST"));
+    assert_eq!(allow.as_deref(), Some("GET, HEAD, POST"));
 
     // HEAD is served by GET routes, as in Symfony and axum.
     let (status, _, _) = send(app(), "HEAD", "/blog/posts/42").await;
@@ -161,5 +161,81 @@ fn debug_router_lists_name_methods_path_and_handler() {
 
 #[test]
 fn duplicate_route_names_do_not_compile() {
-    trybuild::TestCases::new().compile_fail("tests/ui/*.rs");
+    trybuild::TestCases::new().compile_fail("tests/ui/duplicate/*.rs");
+}
+
+#[test]
+fn malformed_routes_do_not_compile() {
+    trybuild::TestCases::new().compile_fail("tests/ui/malformed/*.rs");
+}
+
+#[tokio::test]
+async fn application_fallback_does_not_replace_the_routes() {
+    let app = routes![home]
+        .into_router()
+        .fallback(|| async { (StatusCode::NOT_FOUND, "custom") });
+    assert_eq!(send(app, "GET", "/").await.2, "home");
+}
+
+#[route(GET, r"/decoded/{id<\d+>}/{slug}", name = "decoded")]
+async fn decoded(Path((id, slug)): Path<(u32, String)>) -> String {
+    format!("{id} {slug}")
+}
+
+#[tokio::test]
+async fn requirements_see_the_decoded_segment() {
+    let app = || routes![decoded].into_router();
+    assert_eq!(send(app(), "GET", "/decoded/%34%32/x").await.2, "42 x");
+    let (status, _, _) = send(app(), "GET", "/decoded/42/a%2Fb").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[route(GET, "/docs/{title?hello world}", name = "docs")]
+async fn docs(Path(title): Path<String>) -> String {
+    title
+}
+
+#[tokio::test]
+async fn default_needing_escapes_reaches_the_handler() {
+    assert_eq!(
+        send(routes![docs].into_router(), "GET", "/docs").await.2,
+        "hello world"
+    );
+}
+
+#[route(GET, "/items/{id<.*>}", name = "item_any")]
+async fn item_any() -> &'static str {
+    "item"
+}
+
+#[route(GET, "/items/", name = "item_list")]
+async fn item_list() -> &'static str {
+    "list"
+}
+
+#[tokio::test]
+async fn placeholder_never_matches_an_empty_segment() {
+    let app = routes![item_any, item_list].into_router();
+    assert_eq!(send(app, "GET", "/items/").await.2, "list");
+}
+
+#[route_prefix("/api")]
+mod api {
+    use symfony_routing::route as endpoint;
+
+    #[endpoint(GET, "/users", name = "api_users")]
+    pub async fn users() -> &'static str {
+        "users"
+    }
+}
+
+#[tokio::test]
+async fn prefix_applies_to_aliased_route_with_trailing_comma() {
+    assert_eq!(<api::users as Route>::INFO.path, "/api/users");
+    assert_eq!(
+        send(routes![api::users].into_router(), "GET", "/api/users")
+            .await
+            .2,
+        "users"
+    );
 }

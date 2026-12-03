@@ -1,0 +1,5 @@
+error: route path `users` must start with `/`
+ --> tests/ui/malformed/prefixed_path_without_slash.rs:7:18
+  |
+7 |     #[route(GET, "users", name = "api_users")]
+  |                  ^^^^^^^

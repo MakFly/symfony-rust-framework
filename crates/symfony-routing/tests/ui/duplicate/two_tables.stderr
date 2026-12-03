@@ -1,0 +1,11 @@
+error[E0428]: the name `__symfony_route_name_show` is defined multiple times
+  --> tests/ui/duplicate/two_tables.rs:13:5
+   |
+ 6 |     #[route(GET, "/show", name = "show")]
+   |     ------------------------------------- previous definition of the macro `__symfony_route_name_show` here
+...
+13 |     #[route(GET, "/show", name = "show")]
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `__symfony_route_name_show` redefined here
+   |
+   = note: `__symfony_route_name_show` must be defined only once in the macro namespace of this module
+   = note: this error originates in the attribute macro `route` (in Nightly builds, run with -Z macro-backtrace for more info)

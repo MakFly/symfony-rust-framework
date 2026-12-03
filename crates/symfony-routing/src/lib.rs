@@ -17,11 +17,12 @@
 //! let app: axum::Router = symfony_routing::routes![blog::show].into_router();
 //! ```
 //!
-//! Routes are listed explicitly in one `routes!` call: it is the application's
-//! route table, and two routes of the same name in it do not compile.
+//! Routes are listed explicitly in a `routes!` call. Two routes of the same
+//! name in one crate do not compile, whether or not they share a table.
 //! Matching follows Symfony: routes are tried in the listed order, a path that
 //! matches no route (requirements included) is a 404, a path that matches
-//! only with other methods is a 405 with an `Allow` header.
+//! only with other methods is a 405 with an `Allow` header. Requirements are
+//! checked against the percent-decoded segment, as the handler receives it.
 
 use std::convert::Infallible;
 use std::future::Future;
@@ -168,9 +169,17 @@ impl<S: Clone + Send + Sync + 'static> Routes<S> {
             .into_iter()
             .map(|(info, router)| CompiledRoute::new(info, router.with_state(state.clone())))
             .collect();
-        axum::Router::new().fallback_service(Dispatcher {
+        // Real routes, not the fallback: an application `.fallback()` on the
+        // returned router must not replace the dispatcher. The catch-all uses
+        // the capture name axum gives its own nest tail, which axum keeps out
+        // of `Path` (axum 0.8 `routing/url_params.rs`), so handlers only see
+        // their declared placeholders. The routing tests fail if that changes.
+        let dispatcher = Dispatcher {
             routes: Arc::new(routes),
-        })
+        };
+        axum::Router::new()
+            .route_service("/", dispatcher.clone())
+            .route_service("/{*__private__axum_nest_tail_param}", dispatcher)
     }
 }
 
@@ -287,10 +296,16 @@ impl CompiledRoute {
         }
         for (i, value) in segments.iter().enumerate() {
             let ok = match &declared[i] {
+                // axum matches static text against the raw path: so do we.
                 Segment::Static(text) => text == value,
-                Segment::Param { .. } => match &self.requirements[i] {
-                    Some(regex) => regex.is_match(value),
-                    None => !value.is_empty(),
+                // Requirements see the decoded value the handler receives, and
+                // axum cannot capture an empty segment.
+                Segment::Param { .. } => match percent_decode(value) {
+                    Some(decoded) if !decoded.is_empty() => match &self.requirements[i] {
+                        Some(regex) => regex.is_match(&decoded),
+                        None => !decoded.contains('/'),
+                    },
+                    _ => false,
                 },
             };
             if !ok {
@@ -306,10 +321,14 @@ impl CompiledRoute {
                 Segment::Param {
                     default: Some(default),
                     ..
-                } => *default,
+                } => percent_encode(default),
                 _ => unreachable!("only trailing placeholders with a default are optional"),
             });
-        let full: Vec<&str> = segments.iter().copied().chain(defaults).collect();
+        let full: Vec<String> = segments
+            .iter()
+            .map(|s| s.to_string())
+            .chain(defaults)
+            .collect();
         Some(Some(format!("/{}", full.join("/"))))
     }
 
@@ -318,6 +337,39 @@ impl CompiledRoute {
             *m == method.as_str() || (*method == Method::HEAD && *m == Method::GET.as_str())
         })
     }
+}
+
+/// Decodes `%XX` escapes; `None` when an escape or the UTF-8 is invalid.
+fn percent_decode(raw: &str) -> Option<String> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let hex = std::str::from_utf8(bytes.get(i + 1..i + 3)?).ok()?;
+            out.push(u8::from_str_radix(hex, 16).ok()?);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// Escapes every byte that is not allowed as is in a path segment.
+fn percent_encode(value: &str) -> String {
+    value
+        .bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' => (b as char).to_string(),
+            b'-' | b'.' | b'_' | b'~' | b'!' | b'$' | b'&' | b'\'' | b'(' | b')' | b'*' => {
+                (b as char).to_string()
+            }
+            b'+' | b',' | b';' | b'=' | b':' | b'@' => (b as char).to_string(),
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
 }
 
 /// Picks the first matching route and forwards the request to its handler.
@@ -348,9 +400,17 @@ impl tower::Service<Request> for Dispatcher {
                 continue;
             };
             if !route.allows(req.method()) {
+                // GET routes also serve HEAD, so `Allow` says so.
                 for method in route.info.methods {
-                    if !allowed.contains(method) {
-                        allowed.push(method);
+                    let implied: &[&'static str] = if *method == "GET" {
+                        &["GET", "HEAD"]
+                    } else {
+                        std::slice::from_ref(method)
+                    };
+                    for method in implied {
+                        if !allowed.contains(method) {
+                            allowed.push(method);
+                        }
                     }
                 }
                 continue;
