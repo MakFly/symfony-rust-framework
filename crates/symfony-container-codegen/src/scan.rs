@@ -458,15 +458,18 @@ fn service(
     };
     let dependencies = service_fields(item)?
         .into_iter()
-        .map(|field| match field.kind {
-            FieldKind::Service(ty) if ty.qself.is_none() => {
-                Dependency::Service(local_name(&ty.path, renames, Some(&item.ident)))
-            }
-            FieldKind::Service(ty) => Dependency::Service(path_name(&ty.path)),
-            FieldKind::Trait(path) => Dependency::Trait(local_name(path, renames, None)),
-            FieldKind::Tagged(path) => Dependency::Tagged(local_name(path, renames, None)),
-            FieldKind::Env(name) => Dependency::Env(name),
-            FieldKind::Param(name) => Dependency::Param(name),
+        .filter_map(|field| match field.kind {
+            FieldKind::Service(ty) if ty.qself.is_none() => Some(Dependency::Service(local_name(
+                &ty.path,
+                renames,
+                Some(&item.ident),
+            ))),
+            FieldKind::Service(ty) => Some(Dependency::Service(path_name(&ty.path))),
+            FieldKind::Trait(path) => Some(Dependency::Trait(local_name(path, renames, None))),
+            FieldKind::Tagged(path) => Some(Dependency::Tagged(local_name(path, renames, None))),
+            FieldKind::Env(name) => Some(Dependency::Env(name)),
+            FieldKind::Param(name) => Some(Dependency::Param(name)),
+            FieldKind::Default => None,
         })
         .collect();
     let decorates = match named_attr(&item.attrs, renames, "decorates").map(|(attr, _)| &attr.meta)
@@ -691,7 +694,7 @@ mod tests {
         );
         assert_eq!(
             scan(&dir).unwrap_err(),
-            "app/src/reports.rs:4: fields of `Reporter` must be `Arc<T>` where `T` is a service, `Arc<dyn Trait>`, `Tagged<dyn Trait>`, or a value marked `#[autowire(env = \"NAME\")]` or `#[autowire(param = \"name\")]`"
+            "app/src/reports.rs:4: fields of `Reporter` must be `Arc<T>` where `T` is a service, `Arc<dyn Trait>`, `Tagged<dyn Trait>`, a value marked `#[autowire(env = \"NAME\")]` or `#[autowire(param = \"name\")]`, or a field marked `#[autowire(default)]`"
         );
     }
 
