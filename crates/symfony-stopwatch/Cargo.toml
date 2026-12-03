@@ -1,0 +1,9 @@
+[package]
+name = "symfony-stopwatch"
+version = "0.0.0"
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+symfony-clock = { path = "../symfony-clock" }
+thiserror.workspace = true

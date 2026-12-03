@@ -830,6 +830,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "symfony-stopwatch"
+version = "0.0.0"
+dependencies = [
+ "symfony-clock",
+ "thiserror",
+]
+
+[[package]]
 name = "symfony-test"
 version = "0.0.0"
 dependencies = [
