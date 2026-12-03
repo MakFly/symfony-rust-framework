@@ -1,4 +1,4 @@
-//! Compiled service container runtime: shared and request-scoped services resolved by type, trait aliases (US-3.1 and US-3.2, DEV-SFR-13 and DEV-SFR-14).
+//! Compiled service container runtime: shared and request-scoped services resolved by type, trait aliases, tagged services (US-3.1 to US-3.3, DEV-SFR-13 to DEV-SFR-15).
 //!
 //! Declare services with [`service`]; the application's build script
 //! (`symfony_container_codegen::generate_container`) generates a `Container`
@@ -31,10 +31,31 @@
 //!     mailer: Arc<dyn Mailer>, // the `SmtpMailer`
 //! }
 //! ```
+//!
+//! A tag is a name and a priority on a service. [`tag`] on an
+//! `impl Trait for Service` block tags the service with the trait's name;
+//! [`autoconfigure_tag`] on a trait tags every service implementing it. A
+//! field [`Tagged<dyn Trait>`](Tagged) receives the services tagged with
+//! `Trait`, highest priority first; no tagged service gives an empty
+//! collection:
+//!
+//! ```ignore
+//! #[autoconfigure_tag]
+//! pub trait Exporter: Send + Sync {}
+//!
+//! #[tag(priority = 10)]
+//! impl Exporter for CsvExporter {}
+//! impl Exporter for JsonExporter {} // priority 0
+//!
+//! #[service]
+//! pub struct Report {
+//!     exporters: Tagged<dyn Exporter>, // CsvExporter, then JsonExporter
+//! }
+//! ```
 
 use std::sync::Arc;
 
-pub use symfony_container_macros::{as_alias, service};
+pub use symfony_container_macros::{as_alias, autoconfigure_tag, service, tag};
 
 /// Implemented by `#[service]`: how the container builds the service from
 /// its dependencies.
@@ -56,6 +77,46 @@ pub trait Service: Send + Sync + 'static {
 /// (`Provide<dyn Logger>`).
 pub trait Provide<T: ?Sized> {
     fn provide(&self) -> Arc<T>;
+}
+
+/// The services tagged with a trait's name, highest priority first: the
+/// value of a `Tagged<dyn Trait>` field.
+pub struct Tagged<T: ?Sized> {
+    services: Vec<Arc<T>>,
+}
+
+impl<T: ?Sized> Tagged<T> {
+    /// Called by the generated container with the services already sorted.
+    pub fn new(services: Vec<Arc<T>>) -> Self {
+        Self { services }
+    }
+
+    pub fn iter(&self) -> std::slice::Iter<'_, Arc<T>> {
+        self.services.iter()
+    }
+
+    pub fn len(&self) -> usize {
+        self.services.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.services.is_empty()
+    }
+}
+
+impl<T: ?Sized> Clone for Tagged<T> {
+    fn clone(&self) -> Self {
+        Self::new(self.services.clone())
+    }
+}
+
+impl<'a, T: ?Sized> IntoIterator for &'a Tagged<T> {
+    type Item = &'a Arc<T>;
+    type IntoIter = std::slice::Iter<'a, Arc<T>>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
 }
 
 #[doc(hidden)]

@@ -184,6 +184,19 @@ fn two_implementations_without_as_alias_fail_and_list_both() {
 }
 
 #[test]
+fn tagged_collection_holds_tagged_services_by_descending_priority() {
+    assert_app_test_passes(
+        "tags",
+        "tagged_collection_holds_tagged_services_by_descending_priority",
+    );
+}
+
+#[test]
+fn tag_without_service_is_an_empty_collection() {
+    assert_app_test_passes("tags", "tag_without_service_is_an_empty_collection");
+}
+
+#[test]
 fn request_service_is_not_provided_by_the_container() {
     assert_frozen("request-service-from-container");
 }

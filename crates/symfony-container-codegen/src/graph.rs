@@ -15,12 +15,23 @@ pub(crate) fn render(found: &Declarations) -> String {
 }
 
 struct Plan {
-    /// Build order: each entry is a service index and the indices of the
-    /// services its fields receive.
-    order: Vec<(usize, Vec<usize>)>,
+    /// Build order: each entry is a service index and what its fields
+    /// receive, in field order.
+    order: Vec<(usize, Vec<Arg>)>,
     /// Each trait served as `dyn Trait` (a trait index) and the service
     /// that answers it.
     aliases: Vec<(usize, usize)>,
+}
+
+/// What the generated code passes to one field.
+#[derive(Debug, PartialEq)]
+enum Arg {
+    /// The service at this index, coerced to `dyn Trait` when the field
+    /// asks for a trait object.
+    Service(usize),
+    /// `Tagged<dyn Trait>`: the trait index and the tagged services,
+    /// highest priority first.
+    Tagged(usize, Vec<usize>),
 }
 
 fn plan(found: &Declarations) -> Result<Plan, String> {
@@ -74,14 +85,14 @@ fn plan(found: &Declarations) -> Result<Plan, String> {
                 .iter()
                 .filter_map(|dependency| match dependency {
                     Dependency::Trait(name) => Some(name.as_str()),
-                    Dependency::Service(_) => None,
+                    Dependency::Service(_) | Dependency::Tagged(_) => None,
                 })
         }))
         .collect();
     let mut aliases = Vec::new();
     for name in served {
         aliases.push((
-            index.trait_index(name, None)?,
+            index.trait_index(name, &format!("dyn {name}"), None)?,
             index.implementation(name, None)?,
         ));
     }
@@ -114,8 +125,13 @@ impl Index<'_> {
         }
     }
 
-    /// The declared trait named `name`.
-    fn trait_index(&self, name: &str, requester: Option<usize>) -> Result<usize, String> {
+    /// The declared trait named `name`, which `requester` asks for as `what`.
+    fn trait_index(
+        &self,
+        name: &str,
+        what: &str,
+        requester: Option<usize>,
+    ) -> Result<usize, String> {
         match self.traits.get(name).map(Vec::as_slice) {
             Some([index]) => Ok(*index),
             Some(several) => Err(format!(
@@ -127,7 +143,7 @@ impl Index<'_> {
             )),
             None => Err(format!(
                 "{}, but no trait named `{name}` is declared in this crate or in its direct dependencies that export services",
-                self.requested(requester, &format!("dyn {name}"))
+                self.requested(requester, what)
             )),
         }
     }
@@ -135,7 +151,7 @@ impl Index<'_> {
     /// The service `Arc<dyn name>` receives: the implementation marked
     /// `#[as_alias]`, else the only one.
     fn implementation(&self, name: &str, requester: Option<usize>) -> Result<usize, String> {
-        self.trait_index(name, requester)?;
+        self.trait_index(name, &format!("dyn {name}"), requester)?;
         let mut implementations: Vec<(usize, bool)> = Vec::new();
         for found in self.found.impls.iter().filter(|i| i.trait_name == name) {
             let Some(&service) = self.by_name.get(found.self_name.as_str()) else {
@@ -178,6 +194,38 @@ impl Index<'_> {
     }
 }
 
+impl Index<'_> {
+    /// The trait named `name` and the services tagged with it, highest
+    /// priority first: those whose `impl` is marked `#[tag]`, and every
+    /// implementation when the trait is marked `#[autoconfigure_tag]`.
+    fn tagged(&self, name: &str, requester: usize) -> Result<(usize, Vec<usize>), String> {
+        let trait_index =
+            self.trait_index(name, &format!("Tagged<dyn {name}>"), Some(requester))?;
+        let autoconfigure = self.found.traits[trait_index].autoconfigure;
+        let mut members: Vec<(usize, i32)> = Vec::new();
+        for found in self.found.impls.iter().filter(|i| i.trait_name == name) {
+            let (Some(&service), Some(priority)) = (
+                self.by_name.get(found.self_name.as_str()),
+                found.tag.or(autoconfigure.then_some(0)),
+            ) else {
+                continue;
+            };
+            match members.iter_mut().find(|(s, _)| *s == service) {
+                Some((_, kept)) => *kept = (*kept).max(priority),
+                None => members.push((service, priority)),
+            }
+        }
+        members.sort_by(|a, b| {
+            b.1.cmp(&a.1).then_with(|| {
+                self.found.services[a.0]
+                    .path
+                    .cmp(&self.found.services[b.0].path)
+            })
+        });
+        Ok((trait_index, members.into_iter().map(|(s, _)| s).collect()))
+    }
+}
+
 /// `` `a` (location), `b` (location) ``.
 fn listed<'a>(items: impl Iterator<Item = (&'a str, &'a str)>) -> String {
     items
@@ -191,7 +239,7 @@ struct Walk<'a> {
     done: Vec<bool>,
     /// Services being visited, outermost first.
     path: Vec<usize>,
-    order: Vec<(usize, Vec<usize>)>,
+    order: Vec<(usize, Vec<Arg>)>,
 }
 
 impl Walk<'_> {
@@ -210,25 +258,37 @@ impl Walk<'_> {
         }
         let service = &services[index];
         self.path.push(index);
-        let mut providers = Vec::new();
+        let mut args = Vec::new();
         for dependency in &service.dependencies {
-            let provider = match dependency {
-                Dependency::Service(name) => *self.index.by_name.get(name.as_str()).ok_or_else(|| {
-                    format!(
-                        "service `{}` ({}) depends on `{name}`, which no service provides; services come from this crate and from its direct dependencies that export them",
-                        service.path, service.location
-                    )
-                })?,
-                Dependency::Trait(name) => self.index.implementation(name, Some(index))?,
+            let (arg, providers) = match dependency {
+                Dependency::Service(name) => {
+                    let provider = *self.index.by_name.get(name.as_str()).ok_or_else(|| {
+                        format!(
+                            "service `{}` ({}) depends on `{name}`, which no service provides; services come from this crate and from its direct dependencies that export them",
+                            service.path, service.location
+                        )
+                    })?;
+                    (Arg::Service(provider), vec![provider])
+                }
+                Dependency::Trait(name) => {
+                    let provider = self.index.implementation(name, Some(index))?;
+                    (Arg::Service(provider), vec![provider])
+                }
+                Dependency::Tagged(name) => {
+                    let (trait_index, members) = self.index.tagged(name, index)?;
+                    (Arg::Tagged(trait_index, members.clone()), members)
+                }
             };
-            // Visited first, so a cycle through both scopes shows its path.
-            self.visit(provider)?;
-            check_scope(service, &services[provider])?;
-            providers.push(provider);
+            for provider in providers {
+                // Visited first, so a cycle through both scopes shows its path.
+                self.visit(provider)?;
+                check_scope(service, &services[provider])?;
+            }
+            args.push(arg);
         }
         self.path.pop();
         self.done[index] = true;
-        self.order.push((index, providers));
+        self.order.push((index, args));
         Ok(())
     }
 }
@@ -255,15 +315,32 @@ fn rust_path(path: &str) -> String {
 fn emit(found: &Declarations, plan: &Plan) -> String {
     let services = &found.services;
     let order = &plan.order;
-    let shared: Vec<&(usize, Vec<usize>)> = order
+    let shared: Vec<&(usize, Vec<Arg>)> = order
         .iter()
         .filter(|(index, _)| services[*index].scope == Scope::Shared)
         .collect();
-    let request: Vec<&(usize, Vec<usize>)> = order
+    let request: Vec<&(usize, Vec<Arg>)> = order
         .iter()
         .filter(|(index, _)| services[*index].scope == Scope::Request)
         .collect();
     let path = |index: usize| rust_path(&services[index].path);
+    // The arguments of `Service::build`. `service` is how one service is
+    // reached: a local of `Container::build`, or `Provide` on the scope.
+    let args = |args: &[Arg], service: &dyn Fn(usize) -> String| -> String {
+        args.iter()
+            .map(|arg| match arg {
+                Arg::Service(p) => format!("{}, ", service(*p)),
+                Arg::Tagged(trait_index, members) => {
+                    let object = format!("dyn {}", rust_path(&found.traits[*trait_index].path));
+                    let members: String = members
+                        .iter()
+                        .map(|&m| format!("{} as ::std::sync::Arc<{object}>, ", service(m)))
+                        .collect();
+                    format!("::symfony_container::Tagged::new(::std::vec![{members}]), ")
+                }
+            })
+            .collect()
+    };
     let mut code = String::from(
         "// Generated by symfony-container-codegen from the build script. Do not edit.\n\n\
          /// The shared services of this crate and of its direct dependencies, each built once.\n\
@@ -273,11 +350,8 @@ fn emit(found: &Declarations, plan: &Plan) -> String {
         let _ = writeln!(code, "    s{index}: ::std::sync::Arc<{}>,", path(*index));
     }
     code.push_str("}\n\nimpl Container {\n    /// Builds every shared service, dependencies first.\n    pub fn build() -> Self {\n");
-    for (index, providers) in &shared {
-        let args: String = providers
-            .iter()
-            .map(|p| format!("s{p}.clone(), "))
-            .collect();
+    for (index, fields) in &shared {
+        let args = args(fields, &|p| format!("s{p}.clone()"));
         let _ = writeln!(
             code,
             "        let s{index} = ::std::sync::Arc::new(<{} as ::symfony_container::Service>::build(({args})));",
@@ -341,17 +415,14 @@ fn emit(found: &Declarations, plan: &Plan) -> String {
              \nimpl ::symfony_container::Provide<{path}> for RequestScope {{\n    fn provide(&self) -> ::std::sync::Arc<{path}> {{\n        ::std::sync::Arc::clone(&self.container.s{index})\n    }}\n}}"
         );
     }
-    for (index, providers) in &request {
+    for (index, fields) in &request {
         let path = path(*index);
-        let args: String = providers
-            .iter()
-            .map(|&p| {
-                format!(
-                    "<Self as ::symfony_container::Provide<{}>>::provide(self), ",
-                    rust_path(&services[p].path)
-                )
-            })
-            .collect();
+        let args = args(fields, &|p| {
+            format!(
+                "<Self as ::symfony_container::Provide<{}>>::provide(self)",
+                rust_path(&services[p].path)
+            )
+        });
         let _ = writeln!(
             code,
             "\nimpl ::symfony_container::Provide<{path}> for RequestScope {{\n    fn provide(&self) -> ::std::sync::Arc<{path}> {{\n        ::std::sync::Arc::clone(self.r{index}.get_or_init(|| {{\n            ::std::sync::Arc::new(<{path} as ::symfony_container::Service>::build(({args})))\n        }}))\n    }}\n}}"
@@ -408,6 +479,7 @@ mod tests {
             self_name: self_name.to_owned(),
             location: "app/src/lib.rs:1".to_owned(),
             alias,
+            tag: None,
         }
     }
 
@@ -422,6 +494,7 @@ mod tests {
             traits: vec![TraitInfo {
                 path: "crate::mail::Mailer".to_owned(),
                 location: "app/src/mail.rs:1".to_owned(),
+                autoconfigure: false,
             }],
             impls: vec![
                 implementation("Mailer", "Smtp", smtp_alias),
@@ -435,7 +508,11 @@ mod tests {
     fn trait_field_receives_the_alias() {
         let found = mailers(true, false);
         let plan = plan(&found).unwrap();
-        assert!(plan.order.contains(&(0, vec![1])), "{:?}", plan.order);
+        assert!(
+            plan.order.contains(&(0, vec![Arg::Service(1)])),
+            "{:?}",
+            plan.order
+        );
         assert_eq!(plan.aliases, [(0, 1)]);
         let code = emit(&found, &plan);
         assert!(
@@ -461,6 +538,31 @@ mod tests {
         assert_eq!(
             plan(&unknown).err().unwrap(),
             "service `crate::Notifier` (app/src/lib.rs:15) depends on `dyn Mailer`, but no trait named `Mailer` is declared in this crate or in its direct dependencies that export services"
+        );
+    }
+
+    #[test]
+    fn tagged_services_are_sorted_by_priority_then_path() {
+        let mut found = mailers(false, false);
+        found.services[0].dependencies = vec![Dependency::Tagged("Mailer".to_owned())];
+        found
+            .services
+            .push(service("crate::Fax", Scope::Shared, &[]));
+        found.impls[0].tag = Some(5);
+        found.impls.push(implementation("Mailer", "Fax", false));
+        found.impls.push(ImplInfo {
+            tag: Some(1),
+            ..implementation("Debug", "Null", false)
+        });
+        let plan = plan(&found).unwrap();
+        // Only `Smtp` is tagged: the trait is not autoconfigured.
+        assert!(plan.order.contains(&(0, vec![Arg::Tagged(0, vec![1])])));
+
+        found.traits[0].autoconfigure = true;
+        let plan = super::plan(&found).unwrap();
+        assert!(
+            plan.order
+                .contains(&(0, vec![Arg::Tagged(0, vec![1, 3, 2])]))
         );
     }
 

@@ -1,4 +1,4 @@
-//! The #[service] and #[as_alias] attributes (US-3.1 and US-3.2, DEV-SFR-13 and DEV-SFR-14).
+//! The #[service], #[as_alias], #[tag] and #[autoconfigure_tag] attributes (US-3.1 to US-3.3, DEV-SFR-13 to DEV-SFR-15).
 //!
 //! The macro checks the declaration and writes the constructor. Discovery
 //! and wiring happen in the application's build script
@@ -8,13 +8,14 @@ use proc_macro::TokenStream;
 use quote::{quote, quote_spanned};
 use symfony_container_codegen::FieldKind;
 use syn::spanned::Spanned;
-use syn::{ItemImpl, ItemStruct, parse_macro_input};
+use syn::{ItemImpl, ItemStruct, ItemTrait, parse_macro_input};
 
 /// Declares a service: `#[service]` (shared, one instance per container) or
 /// `#[service(scope = "request")]` (one instance per `RequestScope`).
 ///
 /// Every field must be `Arc<T>` where `T` is another service, or
-/// `Arc<dyn Trait>` for the implementation chosen with [`macro@as_alias`];
+/// `Arc<dyn Trait>` for the implementation chosen with [`macro@as_alias`],
+/// or `Tagged<dyn Trait>` for every service tagged with [`macro@tag`];
 /// the container injects it. A field whose type is not a service fails to
 /// compile on that field, naming the type and the service that asks for it.
 #[proc_macro_attribute]
@@ -46,7 +47,7 @@ fn expand(
         FieldKind::Service(ty) => Some(
             quote_spanned!(ty.span()=> ::symfony_container::__private::require::<#name, #ty>();),
         ),
-        FieldKind::Trait(_) => None,
+        FieldKind::Trait(_) | FieldKind::Tagged(_) => None,
     });
     Ok(quote! {
         #input
@@ -75,15 +76,47 @@ fn expand(
 #[proc_macro_attribute]
 pub fn as_alias(args: TokenStream, item: TokenStream) -> TokenStream {
     let input = parse_macro_input!(item as ItemImpl);
-    let checked = symfony_container_codegen::parse_as_alias_args(args.into()).and_then(|()| {
-        match &input.trait_ {
-            Some(_) => Ok(()),
-            None => Err(syn::Error::new_spanned(
-                &input.self_ty,
-                "`#[as_alias]` goes on an `impl Trait for Service` block",
-            )),
-        }
-    });
+    let checked = symfony_container_codegen::parse_as_alias_args(args.into())
+        .and_then(|()| trait_impl(&input, "as_alias"));
+    unchanged(input, checked)
+}
+
+/// Tags the service of an `impl Trait for Service` block with `Trait`
+/// (Symfony's `#[AutoconfigureTag]` on one class): `#[tag]`, or
+/// `#[tag(priority = 10)]`. A `Tagged<dyn Trait>` field receives every
+/// service tagged `Trait`, highest priority first, then by path; the
+/// priority is `0` by default.
+#[proc_macro_attribute]
+pub fn tag(args: TokenStream, item: TokenStream) -> TokenStream {
+    let input = parse_macro_input!(item as ItemImpl);
+    let checked = symfony_container_codegen::parse_tag_args(args.into())
+        .and_then(|_| trait_impl(&input, "tag"));
+    unchanged(input, checked)
+}
+
+/// Tags every service implementing this trait with the trait's name
+/// (Symfony's `#[AutoconfigureTag]` on an interface), with priority `0`
+/// unless its `impl` block sets one with [`macro@tag`].
+#[proc_macro_attribute]
+pub fn autoconfigure_tag(args: TokenStream, item: TokenStream) -> TokenStream {
+    let input = parse_macro_input!(item as ItemTrait);
+    let checked = symfony_container_codegen::parse_autoconfigure_tag_args(args.into());
+    unchanged(input, checked)
+}
+
+/// `#[name]` only goes on `impl Trait for Type` blocks.
+fn trait_impl(input: &ItemImpl, name: &str) -> syn::Result<()> {
+    match &input.trait_ {
+        Some(_) => Ok(()),
+        None => Err(syn::Error::new_spanned(
+            &input.self_ty,
+            format!("`#[{name}]` goes on an `impl Trait for Service` block"),
+        )),
+    }
+}
+
+/// The item as written, plus the error when its attribute is invalid.
+fn unchanged(input: impl quote::ToTokens, checked: syn::Result<()>) -> TokenStream {
     match checked {
         Ok(()) => quote!(#input).into(),
         Err(error) => {

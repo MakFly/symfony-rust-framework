@@ -10,7 +10,9 @@ use syn::ext::IdentExt;
 use syn::{Attribute, Item, ItemImpl, ItemStruct, Meta, Path as SynPath, Type, UseTree};
 
 use crate::cfg::{self, Cfg, Presence};
-use crate::declaration::{FieldKind, Scope, parse_service_args, path_name, service_fields};
+use crate::declaration::{
+    FieldKind, Scope, parse_service_args, parse_tag_args, path_name, service_fields,
+};
 
 /// One `#[service]` struct.
 #[derive(Debug, Clone, PartialEq)]
@@ -39,6 +41,8 @@ pub(crate) enum Dependency {
     Service(String),
     /// `Arc<dyn Mailer>`.
     Trait(String),
+    /// `Tagged<dyn Exporter>`.
+    Tagged(String),
 }
 
 /// A trait declaration, which `Arc<dyn Trait>` fields and aliases name.
@@ -47,6 +51,8 @@ pub(crate) struct TraitInfo {
     /// Path from the crate that declares it: `crate::mail::Mailer`.
     pub path: String,
     pub location: String,
+    /// Marked `#[autoconfigure_tag]`: every service implementing it is tagged.
+    pub autoconfigure: bool,
 }
 
 impl TraitInfo {
@@ -63,6 +69,8 @@ pub(crate) struct ImplInfo {
     pub location: String,
     /// Marked `#[as_alias]`: the implementation `Arc<dyn Trait>` receives.
     pub alias: bool,
+    /// Marked `#[tag]`: the priority of the service in `Tagged<dyn Trait>`.
+    pub tag: Option<i32>,
 }
 
 /// Everything the container is built from: the services, traits and trait
@@ -211,12 +219,15 @@ impl Walker<'_> {
                                 context.label,
                                 item.ident.span().start().line
                             ),
+                            autoconfigure: named_attr(&item.attrs, &renames, "autoconfigure_tag")
+                                .is_some(),
                         });
                     }
                 }
                 Item::Impl(item) => {
                     if self.in_library(&item.attrs, context)?
                         && let Some(found) = trait_impl(item, &renames, context)
+                            .map_err(|error| located(context.label, &error))?
                     {
                         self.found.impls.push(found);
                     }
@@ -412,6 +423,7 @@ fn service(
             }
             FieldKind::Service(ty) => Dependency::Service(path_name(&ty.path)),
             FieldKind::Trait(path) => Dependency::Trait(local_name(path, renames, None)),
+            FieldKind::Tagged(path) => Dependency::Tagged(local_name(path, renames, None)),
         })
         .collect();
     Ok(ServiceInfo {
@@ -437,13 +449,30 @@ fn local_name(path: &SynPath, renames: &Renames, self_type: Option<&syn::Ident>)
 }
 
 /// `impl Trait for Type`, by the names both stand for.
-fn trait_impl(item: &ItemImpl, renames: &Renames, context: &Context) -> Option<ImplInfo> {
-    let (trait_path, _) = item.trait_.as_ref()?;
+fn trait_impl(
+    item: &ItemImpl,
+    renames: &Renames,
+    context: &Context,
+) -> syn::Result<Option<ImplInfo>> {
+    let Some((trait_path, _)) = item.trait_.as_ref() else {
+        return Ok(None);
+    };
     let Type::Path(self_type) = &*item.self_ty else {
-        return None;
+        return Ok(None);
+    };
+    let tag = match named_attr(&item.attrs, renames, "tag").map(|(attr, _)| &attr.meta) {
+        None => None,
+        Some(Meta::Path(_)) => Some(0),
+        Some(Meta::List(list)) => Some(parse_tag_args(list.tokens.clone())?),
+        Some(Meta::NameValue(meta)) => {
+            return Err(syn::Error::new_spanned(
+                meta,
+                "expected `#[tag]` or `#[tag(priority = <integer>)]`",
+            ));
+        }
     };
     let trait_name = local_name(trait_path, renames, None);
-    Some(ImplInfo {
+    Ok(Some(ImplInfo {
         location: format!(
             "{}:{}",
             context.label,
@@ -454,8 +483,9 @@ fn trait_impl(item: &ItemImpl, renames: &Renames, context: &Context) -> Option<I
         ),
         self_name: local_name(&self_type.path, renames, None),
         alias: named_attr(&item.attrs, renames, "as_alias").is_some(),
+        tag,
         trait_name,
-    })
+    }))
 }
 
 /// The attribute `name` (`service`, `as_alias`), whatever path or alias it
@@ -602,7 +632,7 @@ mod tests {
         );
         assert_eq!(
             scan(&dir).unwrap_err(),
-            "app/src/reports.rs:4: fields of `Reporter` must be `Arc<T>` where `T` is a service, or `Arc<dyn Trait>`"
+            "app/src/reports.rs:4: fields of `Reporter` must be `Arc<T>` where `T` is a service, `Arc<dyn Trait>` or `Tagged<dyn Trait>`"
         );
     }
 
@@ -777,11 +807,11 @@ mod tests {
             "traits",
             &[(
                 "src/lib.rs",
-                "pub mod mail {\n    pub trait Mailer {}\n}\nuse mail::Mailer as Outbound;\n\
+                "pub mod mail {\n    #[autoconfigure_tag]\n    pub trait Mailer {}\n}\nuse mail::Mailer as Outbound;\n\
                  use symfony_container::as_alias as chosen;\n#[service]\npub struct Smtp;\n\
-                 #[chosen]\nimpl Outbound for Smtp {}\nimpl std::fmt::Debug for Smtp {}\n\
+                 #[chosen]\nimpl Outbound for Smtp {}\n#[tag(priority = -3)]\nimpl std::fmt::Debug for Smtp {}\n\
                  #[cfg(windows)]\nimpl Outbound for Win {}\n\
-                 #[service]\npub struct Notifier { mailer: Arc<dyn Outbound> }\n",
+                 #[service]\npub struct Notifier { mailer: Arc<dyn Outbound>, all: Tagged<dyn Outbound> }\n",
             )],
         );
         let (found, _) = scan_files(&dir).unwrap();
@@ -789,7 +819,8 @@ mod tests {
             found.traits,
             [TraitInfo {
                 path: "crate::mail::Mailer".to_owned(),
-                location: "app/src/lib.rs:2".to_owned(),
+                location: "app/src/lib.rs:3".to_owned(),
+                autoconfigure: true,
             }]
         );
         assert_eq!(
@@ -798,20 +829,25 @@ mod tests {
                 ImplInfo {
                     trait_name: "Mailer".to_owned(),
                     self_name: "Smtp".to_owned(),
-                    location: "app/src/lib.rs:9".to_owned(),
+                    location: "app/src/lib.rs:10".to_owned(),
                     alias: true,
+                    tag: None,
                 },
                 ImplInfo {
                     trait_name: "Debug".to_owned(),
                     self_name: "Smtp".to_owned(),
-                    location: "app/src/lib.rs:10".to_owned(),
+                    location: "app/src/lib.rs:12".to_owned(),
                     alias: false,
+                    tag: Some(-3),
                 },
             ]
         );
         assert_eq!(
             found.services[1].dependencies,
-            [Dependency::Trait("Mailer".to_owned())]
+            [
+                Dependency::Trait("Mailer".to_owned()),
+                Dependency::Tagged("Mailer".to_owned())
+            ]
         );
     }
 

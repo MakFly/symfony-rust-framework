@@ -63,6 +63,8 @@ pub enum FieldKind<'a> {
     Service(&'a TypePath),
     /// `Arc<dyn Trait>`: the implementation chosen for `Trait`.
     Trait(&'a Path),
+    /// `Tagged<dyn Trait>`: every service tagged `Trait`.
+    Tagged(&'a Path),
 }
 
 /// One field of a `#[service]` struct.
@@ -75,7 +77,7 @@ pub struct ServiceField<'a> {
 /// The fields of a `#[service]` struct and what each one receives.
 ///
 /// A service has named fields only, no generic parameters, and every field
-/// is `Arc<T>` where `T` is a service, or `Arc<dyn Trait>`.
+/// is `Arc<T>` where `T` is a service, `Arc<dyn Trait>` or `Tagged<dyn Trait>`.
 pub fn service_fields(item: &ItemStruct) -> syn::Result<Vec<ServiceField<'_>>> {
     let name = &item.ident;
     if !item.generics.params.is_empty() {
@@ -100,7 +102,7 @@ pub fn service_fields(item: &ItemStruct) -> syn::Result<Vec<ServiceField<'_>>> {
                 syn::Error::new_spanned(
                     &field.ty,
                     format!(
-                        "fields of `{name}` must be `Arc<T>` where `T` is a service, or `Arc<dyn Trait>`"
+                        "fields of `{name}` must be `Arc<T>` where `T` is a service, `Arc<dyn Trait>` or `Tagged<dyn Trait>`"
                     ),
                 )
             })?;
@@ -110,6 +112,9 @@ pub fn service_fields(item: &ItemStruct) -> syn::Result<Vec<ServiceField<'_>>> {
 }
 
 fn field_kind(ty: &Type) -> Option<FieldKind<'_>> {
+    if let Some(inner) = generic_inner(ty, "Tagged") {
+        return dyn_trait(inner).map(FieldKind::Tagged);
+    }
     match generic_inner(ty, "Arc")? {
         Type::Path(inner) => Some(FieldKind::Service(inner)),
         inner => dyn_trait(inner).map(FieldKind::Trait),
@@ -167,6 +172,45 @@ pub fn parse_as_alias_args(args: TokenStream) -> syn::Result<()> {
     Ok(())
 }
 
+/// The arguments of `#[tag]` on an `impl Trait for Service` block: nothing
+/// or `priority = <i32>`. Returns the priority, `0` by default.
+pub fn parse_tag_args(args: TokenStream) -> syn::Result<i32> {
+    let mut priority = None;
+    let parser = syn::meta::parser(|meta| {
+        if !meta.path.is_ident("priority") {
+            return Err(meta.error("unknown `#[tag]` argument, expected `priority = <integer>`"));
+        }
+        if priority.is_some() {
+            return Err(meta.error("`priority` is set twice"));
+        }
+        priority = Some(parse_priority(meta.value()?)?);
+        Ok(())
+    });
+    syn::parse::Parser::parse2(parser, args)?;
+    Ok(priority.unwrap_or(0))
+}
+
+/// The arguments of `#[autoconfigure_tag]`: none.
+pub fn parse_autoconfigure_tag_args(args: TokenStream) -> syn::Result<()> {
+    if let Some(token) = args.into_iter().next() {
+        return Err(syn::Error::new(
+            token.span(),
+            "`#[autoconfigure_tag]` takes no arguments; set a priority with `#[tag(priority = ...)]` on an implementation",
+        ));
+    }
+    Ok(())
+}
+
+/// An `i32` literal, optionally negative.
+fn parse_priority(input: syn::parse::ParseStream) -> syn::Result<i32> {
+    let negative: Option<syn::Token![-]> = input.parse()?;
+    let literal: syn::LitInt = input.parse()?;
+    let digits: i64 = literal.base10_parse()?;
+    let value = if negative.is_some() { -digits } else { digits };
+    i32::try_from(value)
+        .map_err(|_| syn::Error::new(literal.span(), "the priority must fit in an `i32`"))
+}
+
 /// The last segment of a path: `Logger` for `crate::log::Logger`.
 pub(crate) fn path_name(path: &Path) -> String {
     path.segments
@@ -188,6 +232,7 @@ mod tests {
                     .map(|field| match field.kind {
                         FieldKind::Service(ty) => path_name(&ty.path),
                         FieldKind::Trait(path) => format!("dyn {}", path_name(path)),
+                        FieldKind::Tagged(path) => format!("tagged {}", path_name(path)),
                     })
                     .collect()
             })
@@ -198,10 +243,10 @@ mod tests {
     fn named_arc_fields_are_dependencies() {
         assert_eq!(
             dependencies(
-                "struct A { b: Arc<crate::b::B>, c: std::sync::Arc<C>, d: Arc<dyn mail::Mailer> }"
+                "struct A { b: Arc<crate::b::B>, c: std::sync::Arc<C>, d: Arc<dyn mail::Mailer>, e: Tagged<dyn Exporter> }"
             )
             .unwrap(),
-            ["B", "C", "dyn Mailer"]
+            ["B", "C", "dyn Mailer", "tagged Exporter"]
         );
         assert_eq!(dependencies("struct A;").unwrap(), Vec::<String>::new());
     }
@@ -214,9 +259,14 @@ mod tests {
         );
         assert_eq!(
             dependencies("struct A { b: B }").unwrap_err(),
-            "fields of `A` must be `Arc<T>` where `T` is a service, or `Arc<dyn Trait>`"
+            "fields of `A` must be `Arc<T>` where `T` is a service, `Arc<dyn Trait>` or `Tagged<dyn Trait>`"
         );
-        for field in ["Arc<dyn Mailer + Send>", "Arc<dyn Repo<User>>", "Arc<[u8]>"] {
+        for field in [
+            "Arc<dyn Mailer + Send>",
+            "Arc<dyn Repo<User>>",
+            "Arc<[u8]>",
+            "Tagged<Exporter>",
+        ] {
             assert!(
                 dependencies(&format!("struct A {{ b: {field} }}")).is_err(),
                 "{field}"
@@ -225,6 +275,22 @@ mod tests {
         assert_eq!(
             dependencies("struct A<T> { b: Arc<T> }").unwrap_err(),
             "`A` cannot have generic parameters, the container builds one concrete type per service"
+        );
+    }
+
+    #[test]
+    fn tag_priority_is_parsed() {
+        let parse = |args: &str| parse_tag_args(args.parse().unwrap()).map_err(|e| e.to_string());
+        assert_eq!(parse(""), Ok(0));
+        assert_eq!(parse("priority = 10"), Ok(10));
+        assert_eq!(parse("priority = -5"), Ok(-5));
+        assert_eq!(
+            parse("priority = 3000000000").unwrap_err(),
+            "the priority must fit in an `i32`"
+        );
+        assert_eq!(
+            parse("name = \"x\"").unwrap_err(),
+            "unknown `#[tag]` argument, expected `priority = <integer>`"
         );
     }
 

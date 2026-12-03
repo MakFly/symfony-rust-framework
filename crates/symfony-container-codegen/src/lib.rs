@@ -1,11 +1,13 @@
-//! Build-script side of the container: service discovery and graph checks, trait aliases (US-3.1 and US-3.2, DEV-SFR-13 and DEV-SFR-14).
+//! Build-script side of the container: service discovery and graph checks, trait aliases, tags (US-3.1 to US-3.3, DEV-SFR-13 to DEV-SFR-15).
 //!
 //! Discovery uses Cargo `links` metadata (decision of the US-3.0 spike,
 //! DEV-SFR-12):
 //! - a provider crate (framework component, bundle) declares
 //!   `links = "<unique name>"` and calls [`export_services`] from its build
 //!   script. It scans its own sources for `#[service]` structs, trait
-//!   declarations and `impl Trait for Type` blocks, writes a manifest in
+//!   declarations (and their `#[autoconfigure_tag]`) and
+//!   `impl Trait for Type` blocks (and their `#[as_alias]` and `#[tag]`),
+//!   writes a manifest in
 //!   `OUT_DIR` and prints `cargo::metadata=services=<path>`,
 //!   `package=<package>` and `crate=<library name>`;
 //! - Cargo hands those values to the build script of every direct dependent
@@ -46,8 +48,10 @@
 //!   Two services with the same name are rejected. Traits and the two sides
 //!   of `impl Trait for Type` are matched the same way, and the generated
 //!   code names a trait by its module path, so a trait used as
-//!   `Arc<dyn Trait>` or with `#[as_alias]` must be reachable from its
-//!   crate root like a service;
+//!   `Arc<dyn Trait>`, `Tagged<dyn Trait>` or with `#[as_alias]` must be
+//!   reachable from its crate root like a service. A tag is the name of a
+//!   trait, so `Tagged<dyn Trait>` on a trait that is not declared is an
+//!   error rather than an empty collection;
 //! - every scanned file is watched as written and resolved, so editing a
 //!   file or a symlink on its way reruns the build script. Cargo compares
 //!   modification times: pointing a symlink at a file older than the last
@@ -82,7 +86,8 @@ use std::path::{Path, PathBuf};
 use std::{env, fs};
 
 pub use declaration::{
-    FieldKind, Scope, ServiceField, parse_as_alias_args, parse_service_args, service_fields,
+    FieldKind, Scope, ServiceField, parse_as_alias_args, parse_autoconfigure_tag_args,
+    parse_service_args, parse_tag_args, service_fields,
 };
 
 use cargo_toml::Document;
@@ -394,6 +399,7 @@ fn manifest_text(found: &Declarations) -> String {
             .map(|dependency| match dependency {
                 Dependency::Service(name) => format!("service:{name}"),
                 Dependency::Trait(name) => format!("trait:{name}"),
+                Dependency::Tagged(name) => format!("tagged:{name}"),
             })
             .collect();
         text += &format!(
@@ -405,15 +411,27 @@ fn manifest_text(found: &Declarations) -> String {
         );
     }
     for declared in &found.traits {
-        text += &format!("trait\t{}\t{}\n", declared.path, declared.location);
+        text += &format!(
+            "trait\t{}\t{}\t{}\n",
+            declared.path,
+            declared.location,
+            if declared.autoconfigure {
+                "autoconfigure"
+            } else {
+                "-"
+            }
+        );
     }
     for found in &found.impls {
         text += &format!(
-            "impl\t{}\t{}\t{}\t{}\n",
+            "impl\t{}\t{}\t{}\t{}\t{}\n",
             found.trait_name,
             found.self_name,
             found.location,
-            if found.alias { "alias" } else { "-" }
+            if found.alias { "alias" } else { "-" },
+            found
+                .tag
+                .map_or_else(|| "-".to_owned(), |priority| priority.to_string())
         );
     }
     text
@@ -434,16 +452,22 @@ fn parse_manifest_line(line: &str, found: &mut Declarations) -> Option<()> {
                     .map(|dependency| match dependency.split_once(':')? {
                         ("service", name) => Some(Dependency::Service(name.to_owned())),
                         ("trait", name) => Some(Dependency::Trait(name.to_owned())),
+                        ("tagged", name) => Some(Dependency::Tagged(name.to_owned())),
                         _ => None,
                     })
                     .collect::<Option<_>>()?,
             });
         }
-        ["trait", path, location] => found.traits.push(TraitInfo {
+        ["trait", path, location, autoconfigure] => found.traits.push(TraitInfo {
             path: (*path).to_owned(),
             location: (*location).to_owned(),
+            autoconfigure: match *autoconfigure {
+                "autoconfigure" => true,
+                "-" => false,
+                _ => return None,
+            },
         }),
-        ["impl", trait_name, self_name, location, alias] => found.impls.push(ImplInfo {
+        ["impl", trait_name, self_name, location, alias, tag] => found.impls.push(ImplInfo {
             trait_name: (*trait_name).to_owned(),
             self_name: (*self_name).to_owned(),
             location: (*location).to_owned(),
@@ -451,6 +475,10 @@ fn parse_manifest_line(line: &str, found: &mut Declarations) -> Option<()> {
                 "alias" => true,
                 "-" => false,
                 _ => return None,
+            },
+            tag: match *tag {
+                "-" => None,
+                priority => Some(priority.parse().ok()?),
             },
         }),
         _ => return None,
@@ -589,17 +617,20 @@ mod tests {
                 dependencies: vec![
                     Dependency::Service("Clock".to_owned()),
                     Dependency::Trait("Format".to_owned()),
+                    Dependency::Tagged("Format".to_owned()),
                 ],
             }],
             traits: vec![TraitInfo {
                 path: "bundle::Format".to_owned(),
                 location: "bundle/src/lib.rs:1".to_owned(),
+                autoconfigure: true,
             }],
             impls: vec![ImplInfo {
                 trait_name: "Format".to_owned(),
                 self_name: "Plain".to_owned(),
                 location: "bundle/src/lib.rs:9".to_owned(),
                 alias: true,
+                tag: Some(-2),
             }],
         };
         let mut read = Declarations::default();
@@ -612,7 +643,8 @@ mod tests {
             "service\tbundle::log::Logger\tbundle/src/log.rs:3\t",
             "service\ta\tb\tsession\t",
             "service\ta\tb\tshared\tarc:Clock",
-            "impl\tFormat\tPlain\tbundle/src/lib.rs:9\tyes",
+            "impl\tFormat\tPlain\tbundle/src/lib.rs:9\tyes\t-",
+            "impl\tFormat\tPlain\tbundle/src/lib.rs:9\talias\thigh",
             "bundle::log::Logger\tbundle/src/log.rs:3\tshared\t",
         ] {
             assert!(
