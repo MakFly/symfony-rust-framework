@@ -16,3 +16,4 @@ symfony-container-codegen = { path = "../symfony-container-codegen" }
 
 [dev-dependencies]
 tokio = { version = "1.54.1", features = ["macros", "rt", "sync"] }
+trybuild.workspace = true

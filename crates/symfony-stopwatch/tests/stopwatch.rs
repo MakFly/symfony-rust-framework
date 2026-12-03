@@ -164,44 +164,74 @@ fn the_clock_gives_exact_durations_without_waiting() {
 }
 
 /// Concurrent requests share one stopwatch: each scope has its own open
-/// sections, so interleaved sections never nest into each other, and
-/// closing a scope removes its sections and returns them.
+/// sections, so interleaved sections never nest into each other, and a
+/// section id is unique within its scope only. Closing a scope removes its
+/// sections and returns them.
 #[tokio::test]
 async fn scopes_keep_concurrent_sections_apart_and_close_them() {
     let (clock, stopwatch) = stopwatch();
     let stopwatch = Arc::new(stopwatch);
     let (scope_a, scope_b) = (stopwatch.open_scope(), stopwatch.open_scope());
     let (a_opened, b_opened) = (tokio::sync::Notify::new(), tokio::sync::Notify::new());
+    // Both requests name their section "database".
     let a = scope_a.run(async {
         stopwatch.open_section(None).unwrap();
         stopwatch.start("a", None);
         a_opened.notify_one();
         b_opened.notified().await;
         stopwatch.stop("a").unwrap();
-        stopwatch.stop_section("a").unwrap();
+        stopwatch.stop_section("database").unwrap();
+        names(&stopwatch.section_events("database")).join(",")
     });
     let b = scope_b.run(async {
         a_opened.notified().await;
         stopwatch.open_section(None).unwrap();
         clock.modify(Modify::Add(ms(2)));
         stopwatch.start("b", None);
-        b_opened.notify_one();
         stopwatch.stop("b").unwrap();
-        stopwatch.stop_section("b").unwrap();
+        stopwatch.stop_section("database").unwrap();
+        b_opened.notify_one();
+        names(&stopwatch.section_events("database")).join(",")
     });
-    tokio::join!(a, b);
+    let (seen_a, seen_b) = tokio::join!(a, b);
 
-    assert_eq!(names(&stopwatch.section_events("a")), ["__section__", "a"]);
-    assert_eq!(names(&stopwatch.section_events("b")), ["__section__", "b"]);
+    assert_eq!(seen_a, "__section__,a");
+    assert_eq!(seen_b, "__section__,b");
     // Neither section is a child of the stopwatch's own root.
     assert!(stopwatch.get_event("__section__.child").is_err());
-
-    let closed = scope_a.close();
-    assert_eq!(closed.len(), 1);
-    assert_eq!(closed[0].0, "a");
-    assert_eq!(names(&closed[0].1), ["__section__", "a"]);
-    assert_eq!(stopwatch.sections(), ["b"]);
-    drop(scope_b);
     assert!(stopwatch.sections().is_empty());
-    assert!(stopwatch.section_events("b").is_empty());
+
+    let closed_a = scope_a.close();
+    let closed_b = scope_b.close();
+    assert_eq!(closed_a.len(), 1);
+    assert_eq!(closed_a[0].0, "database");
+    assert_eq!(names(&closed_a[0].1), ["__section__", "a"]);
+    assert_eq!(closed_b.len(), 1);
+    assert_eq!(names(&closed_b[0].1), ["__section__", "b"]);
+    assert!(stopwatch.is_empty());
+}
+
+/// The future `run` returns borrows the scope: the scope cannot be dropped
+/// (and its sections removed) while code still runs in it.
+#[tokio::test]
+async fn a_scope_outlives_the_code_it_runs() {
+    let (_clock, stopwatch) = stopwatch();
+    let stopwatch = Arc::new(stopwatch);
+    let scope = stopwatch.open_scope();
+    let running = scope.run(async {
+        stopwatch.open_section(None).unwrap();
+        stopwatch.start("work", None);
+        stopwatch.stop("work").unwrap();
+        stopwatch.stop_section("s").unwrap();
+    });
+    // `drop(scope)` here does not compile: `running` borrows it (frozen in
+    // tests/ui/scope_dropped_while_running.rs).
+    running.await;
+    assert_eq!(names(&scope.close()[0].1), ["__section__", "work"]);
+    assert!(stopwatch.is_empty());
+}
+
+#[test]
+fn dropping_a_scope_while_its_code_runs_does_not_compile() {
+    trybuild::TestCases::new().compile_fail("tests/ui/*.rs");
 }

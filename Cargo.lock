@@ -875,6 +875,7 @@ dependencies = [
  "symfony-container-codegen",
  "thiserror",
  "tokio",
+ "trybuild",
 ]
 
 [[package]]

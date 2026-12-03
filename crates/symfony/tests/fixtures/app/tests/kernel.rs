@@ -177,8 +177,7 @@ async fn debug_request_is_timed_in_a_section(client: Client) {
     );
     // Once the request is over, its section has left the stopwatch.
     let stopwatch = DEBUG_STOPWATCH.get().unwrap();
-    assert!(stopwatch.sections().is_empty());
-    assert!(stopwatch.section_events(token).is_empty());
+    assert!(stopwatch.is_empty());
 }
 
 static NO_DEBUG_STOPWATCH: OnceLock<Arc<Stopwatch>> = OnceLock::new();

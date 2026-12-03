@@ -293,8 +293,10 @@ struct State {
     next: usize,
     /// Open sections outside any scope, root first.
     active: Vec<usize>,
-    /// Stopped sections by id, in the order they were first stopped.
-    stopped: Vec<(String, usize)>,
+    /// Stopped sections: the root of their scope ([`ROOT`] outside any
+    /// scope), their id, unique within that scope only, and their index;
+    /// in the order they were first stopped.
+    stopped: Vec<(usize, String, usize)>,
 }
 
 /// Index of the root section.
@@ -303,8 +305,15 @@ const ROOT: usize = 0;
 /// The open sections of one stack, root first.
 type Stack = Vec<usize>;
 
+/// The current section: the last one opened. A stack is never empty
+/// (`stop_section` keeps its root); the fallback keeps that out of panics.
 fn current(stack: &Stack) -> usize {
-    *stack.last().expect("the root section is always open")
+    stack.last().copied().unwrap_or(ROOT)
+}
+
+/// The root of the scope a stack belongs to.
+fn scope_root(stack: &Stack) -> usize {
+    stack.first().copied().unwrap_or(ROOT)
 }
 
 impl Default for State {
@@ -339,10 +348,10 @@ impl State {
         }
         let (gone, kept) = std::mem::take(&mut self.stopped)
             .into_iter()
-            .partition::<Vec<_>, _>(|(_, index)| removed.contains_key(index));
+            .partition::<Vec<_>, _>(|(_, _, index)| removed.contains_key(index));
         self.stopped = kept;
         gone.into_iter()
-            .filter_map(|(id, index)| Some((id, removed.remove(&index)?)))
+            .filter_map(|(_, id, index)| Some((id, removed.remove(&index)?)))
             .collect()
     }
 
@@ -353,23 +362,32 @@ impl State {
         name: &str,
         category: &str,
     ) -> StopwatchEvent {
-        let section = self
-            .sections
-            .get_mut(&current(stack))
-            .expect("an open section exists");
-        if section.event(name).is_none() {
-            let origin = section.origin.unwrap_or_else(|| clock.now());
-            let event = StopwatchEvent::new(clock.clone(), origin, name, category);
-            section.events.push(event);
-        }
-        let event = section.event(name).expect("inserted above").clone();
+        let event = match self.sections.get_mut(&current(stack)) {
+            Some(section) => match section.event(name) {
+                Some(event) => event.clone(),
+                None => {
+                    let origin = section.origin.unwrap_or_else(|| clock.now());
+                    let event = StopwatchEvent::new(clock.clone(), origin, name, category);
+                    section.events.push(event.clone());
+                    event
+                }
+            },
+            // Unreachable while scopes are borrowed by what runs in them;
+            // the event is then timed but recorded nowhere.
+            None => StopwatchEvent::new(clock.clone(), clock.now(), name, category),
+        };
         event.start();
         event
     }
 
+    /// The event `name` of the current section.
+    fn event(&self, stack: &Stack, name: &str) -> Option<&StopwatchEvent> {
+        self.sections.get(&current(stack))?.event(name)
+    }
+
     fn stop(&self, stack: &Stack, name: &str) -> Result<StopwatchEvent, StopwatchError> {
-        let event = self.sections[&current(stack)]
-            .event(name)
+        let event = self
+            .event(stack, name)
             .ok_or_else(|| StopwatchError::EventNotStarted(name.to_owned()))?;
         event.stop()?;
         Ok(event.clone())
@@ -459,14 +477,31 @@ impl Stopwatch {
         }
     }
 
-    /// The ids of the stopped sections it holds, in the order they were
+    /// The ids of the stopped sections of the current scope (outside any
+    /// scope, the ones stopped outside any scope), in the order they were
     /// first stopped (Symfony's `getSections`).
     pub fn sections(&self) -> Vec<String> {
-        self.lock()
-            .stopped
-            .iter()
-            .map(|(id, _)| id.clone())
-            .collect()
+        self.with_stack(|state, stack| {
+            let root = scope_root(stack);
+            state
+                .stopped
+                .iter()
+                .filter(|(scope, _, _)| *scope == root)
+                .map(|(_, id, _)| id.clone())
+                .collect()
+        })
+    }
+
+    /// Whether it holds no section but its own root, and no event: a
+    /// stopwatch as new, or after Symfony's `reset`.
+    pub fn is_empty(&self) -> bool {
+        let state = self.lock();
+        state.sections.len() == 1
+            && state.stopped.is_empty()
+            && state
+                .sections
+                .get(&ROOT)
+                .is_some_and(|root| root.events.is_empty())
     }
 
     /// Starts a period of `name` in the current section, creating the event
@@ -480,8 +515,8 @@ impl Stopwatch {
     /// Whether `name` has a running period in the current section.
     pub fn is_started(&self, name: &str) -> bool {
         self.with_stack(|state, stack| {
-            state.sections[&current(stack)]
-                .event(name)
+            state
+                .event(stack, name)
                 .is_some_and(StopwatchEvent::is_started)
         })
     }
@@ -501,8 +536,8 @@ impl Stopwatch {
     /// The event `name` of the current section.
     pub fn get_event(&self, name: &str) -> Result<StopwatchEvent, StopwatchError> {
         self.with_stack(|state, stack| {
-            state.sections[&current(stack)]
-                .event(name)
+            state
+                .event(stack, name)
                 .cloned()
                 .ok_or_else(|| StopwatchError::EventNotKnown(name.to_owned()))
         })
@@ -516,11 +551,14 @@ impl Stopwatch {
             let parent = current(stack);
             let existing = match id {
                 Some(id) => Some(
-                    state.sections[&parent]
-                        .children
-                        .iter()
-                        .copied()
-                        .find(|child| state.sections[child].id.as_deref() == Some(id))
+                    state
+                        .sections
+                        .get(&parent)
+                        .into_iter()
+                        .flat_map(|parent| parent.children.iter().copied())
+                        .find(|child| {
+                            state.sections.get(child).and_then(|c| c.id.as_deref()) == Some(id)
+                        })
                         .ok_or_else(|| StopwatchError::SectionAtOtherLevel(id.to_owned()))?,
                 ),
                 None => None,
@@ -528,8 +566,9 @@ impl Stopwatch {
             state.start(stack, &self.clock, SECTION_CHILD_EVENT, "section");
             let child = existing.unwrap_or_else(|| {
                 let child = state.insert(Section::new(Some(self.clock.now())));
-                let parent = state.sections.get_mut(&parent).expect("open");
-                parent.children.push(child);
+                if let Some(parent) = state.sections.get_mut(&parent) {
+                    parent.children.push(child);
+                }
                 child
             });
             stack.push(child);
@@ -545,27 +584,41 @@ impl Stopwatch {
                 return Err(StopwatchError::NoStartedSection);
             }
             state.stop(stack, SECTION_EVENT)?;
-            let section = stack.pop().expect("checked above");
-            state.sections.get_mut(&section).expect("open").id = Some(id.to_owned());
-            match state.stopped.iter_mut().find(|(stopped, _)| stopped == id) {
-                Some(entry) => entry.1 = section,
-                None => state.stopped.push((id.to_owned(), section)),
+            let Some(section) = stack.pop() else {
+                return Err(StopwatchError::NoStartedSection);
+            };
+            if let Some(stopped) = state.sections.get_mut(&section) {
+                stopped.id = Some(id.to_owned());
+            }
+            let root = scope_root(stack);
+            let entry = state
+                .stopped
+                .iter_mut()
+                .find(|(scope, stopped, _)| *scope == root && stopped == id);
+            match entry {
+                Some(entry) => entry.2 = section,
+                None => state.stopped.push((root, id.to_owned(), section)),
             }
             state.stop(stack, SECTION_CHILD_EVENT)?;
             Ok(())
         })
     }
 
-    /// The events of the section stopped under `id`, in start order; empty
-    /// when there is none.
+    /// The events of the section stopped under `id` in the current scope
+    /// (an id is unique within its scope only, as in Symfony, where one
+    /// request owns the stopwatch), in start order; empty when there is
+    /// none.
     pub fn section_events(&self, id: &str) -> Vec<StopwatchEvent> {
-        let state = self.lock();
-        state
-            .stopped
-            .iter()
-            .find(|(stopped, _)| stopped == id)
-            .map(|(_, section)| state.sections[section].events.clone())
-            .unwrap_or_default()
+        self.with_stack(|state, stack| {
+            let root = scope_root(stack);
+            state
+                .stopped
+                .iter()
+                .find(|(scope, stopped, _)| *scope == root && stopped == id)
+                .and_then(|(_, _, section)| state.sections.get(section))
+                .map(|section| section.events.clone())
+                .unwrap_or_default()
+        })
     }
 }
 
@@ -579,16 +632,21 @@ pub struct StopwatchScope {
 }
 
 impl StopwatchScope {
-    /// Runs `future` in this scope. Tasks it spawns (`tokio::spawn`) run
-    /// outside it: their events go to the stopwatch's own root section,
-    /// where nothing removes them. PHP has no such tasks, so Symfony has no
-    /// equivalent.
-    pub fn run<F: Future>(&self, future: F) -> impl Future<Output = F::Output> + use<F> {
+    /// Runs `future` in this scope. The returned future borrows the scope,
+    /// so the scope cannot be closed or dropped before it completes. Tasks
+    /// it spawns (`tokio::spawn`) run outside it: their events go to the
+    /// stopwatch's own root section, where nothing removes them. PHP has no
+    /// such tasks, so Symfony has no equivalent.
+    pub fn run<F: Future>(&self, future: F) -> impl Future<Output = F::Output> + use<'_, F> {
         let id = self.stopwatch.id;
         let mut scopes = SCOPES.try_with(Clone::clone).unwrap_or_default();
         scopes.retain(|(scoped, _)| *scoped != id);
         scopes.push((id, Arc::clone(&self.stack)));
-        SCOPES.scope(scopes, future)
+        async move {
+            // Ties the future to the scope's lifetime.
+            let _scope = self;
+            SCOPES.scope(scopes, future).await
+        }
     }
 
     /// Removes the scope's sections and events from the stopwatch and
