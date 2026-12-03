@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use clap::ArgMatches;
 use symfony_console::{Application, Command, CommandFuture, ConsoleError};
 
@@ -8,13 +10,13 @@ impl Command for Named {
         self.0.clone()
     }
 
-    fn run(self: Box<Self>, _: ArgMatches) -> CommandFuture {
+    fn run(&self, _: ArgMatches) -> CommandFuture<'_> {
         Box::pin(async { Ok(()) })
     }
 }
 
-fn named(name: &'static str) -> Named {
-    Named(clap::Command::new(name))
+fn named(name: &'static str) -> Arc<Named> {
+    Arc::new(Named(clap::Command::new(name)))
 }
 
 #[test]
@@ -35,7 +37,9 @@ fn registering_a_taken_command_name_is_an_error() {
 #[test]
 fn registering_a_name_taken_by_an_alias_is_an_error() {
     let error = Application::new("app")
-        .register(Named(clap::Command::new("app:sync").alias("sync")))
+        .register(Arc::new(Named(
+            clap::Command::new("app:sync").alias("sync"),
+        )))
         .unwrap()
         .register(named("sync"))
         .err()
@@ -50,7 +54,9 @@ fn registering_a_name_taken_by_an_alias_is_an_error() {
 #[tokio::test]
 async fn a_command_renamed_by_clap_is_an_error_not_a_panic() {
     let renamed = clap::Command::new("app:old").defer(|command| command.name("app:new"));
-    let application = Application::new("app").register(Named(renamed)).unwrap();
+    let application = Application::new("app")
+        .register(Arc::new(Named(renamed)))
+        .unwrap();
 
     let outcome = application.run(["app", "app:old"]).await;
 

@@ -1,10 +1,17 @@
-//! The single application binary and its subcommands (US-11.3, DEV-SFR-65).
+//! The single application binary and its subcommands (US-11.3, DEV-SFR-65);
+//! commands registered by autoconfiguration (US-1.0, DEV-SFR-78).
 //!
 //! The application's `main` builds an [`Application`], registers its
 //! commands and calls [`Application::run_from_env`]. `serve` comes from
 //! [`ServeCommand`]; crates that own other commands (for example
 //! `messenger:consume` or `doctrine:migrations:migrate`) implement
 //! [`Command`] and the application registers them the same way.
+//!
+//! The crate exports its services to the container: [`Command`] is
+//! `#[autoconfigure_tag]`, so every `#[service]` implementing it is tagged
+//! `Command`, and the [`Commands`] service holds them all. The `symfony`
+//! facade registers them in the console it builds, so an application command
+//! needs no registration line.
 
 use std::{
     error::Error,
@@ -21,6 +28,7 @@ use std::{
 
 use axum::Router;
 use clap::{Arg, ArgMatches, value_parser};
+use symfony_container::{Tagged, autoconfigure_tag, service};
 use symfony_server::{ReadinessCheck, serve, shutdown_signal, with_probes};
 use tokio::net::TcpListener;
 
@@ -30,17 +38,35 @@ pub const READINESS_TIMEOUT: Duration = Duration::from_secs(3);
 /// Error a command returns when it fails.
 pub type CommandError = Box<dyn Error + Send + Sync>;
 
-/// Future returned by [`Command::run`].
-pub type CommandFuture = Pin<Box<dyn Future<Output = Result<(), CommandError>> + Send>>;
+/// The argument parser commands are defined with, so an application needs
+/// no `clap` dependency of its own.
+pub use clap;
 
-/// A subcommand of the application binary.
+/// Future returned by [`Command::run`].
+pub type CommandFuture<'a> = Pin<Box<dyn Future<Output = Result<(), CommandError>> + Send + 'a>>;
+
+/// A subcommand of the application binary. A `#[service]` implementing it
+/// is tagged `Command` and registered with no line.
+#[autoconfigure_tag]
 pub trait Command: Send + Sync {
     /// The clap definition; its name is the subcommand name.
     fn definition(&self) -> clap::Command;
 
     /// Runs the command with the arguments parsed from [`Command::definition`].
-    /// A process runs one command, so it consumes the command.
-    fn run(self: Box<Self>, args: ArgMatches) -> CommandFuture;
+    /// Commands are shared services, so it borrows the command.
+    fn run(&self, args: ArgMatches) -> CommandFuture<'_>;
+}
+
+/// Every service tagged `Command`, highest priority first.
+#[service]
+pub struct Commands {
+    commands: Tagged<dyn Command>,
+}
+
+impl Commands {
+    pub fn iter(&self) -> impl Iterator<Item = &Arc<dyn Command>> {
+        self.commands.iter()
+    }
 }
 
 /// A command's error. Its text can carry secrets such as a connection
@@ -74,7 +100,7 @@ pub enum ConsoleError {
 /// The application console: one binary, one subcommand per registered command.
 pub struct Application {
     name: &'static str,
-    commands: Vec<Box<dyn Command>>,
+    commands: Vec<Arc<dyn Command>>,
 }
 
 impl Application {
@@ -86,7 +112,7 @@ impl Application {
     }
 
     /// Adds a command; none of its names and aliases may be taken yet.
-    pub fn register(mut self, command: impl Command + 'static) -> Result<Self, ConsoleError> {
+    pub fn register(mut self, command: Arc<dyn Command>) -> Result<Self, ConsoleError> {
         let taken: Vec<String> = self
             .commands
             .iter()
@@ -98,7 +124,7 @@ impl Application {
         {
             return Err(ConsoleError::DuplicateCommand(name));
         }
-        self.commands.push(Box::new(command));
+        self.commands.push(command);
         Ok(self)
     }
 
@@ -124,12 +150,7 @@ impl Application {
         let Some(index) = names.iter().position(|registered| *registered == name) else {
             return Err(ConsoleError::UnknownCommand(name));
         };
-        let command = self
-            .commands
-            .into_iter()
-            .nth(index)
-            .expect("index is in range");
-        command
+        self.commands[index]
             .run(args)
             .await
             .map_err(|error| ConsoleError::Failed {
@@ -192,7 +213,7 @@ impl Command for ServeCommand {
             )
     }
 
-    fn run(self: Box<Self>, args: ArgMatches) -> CommandFuture {
+    fn run(&self, args: ArgMatches) -> CommandFuture<'_> {
         Box::pin(async move {
             let shutdown = shutdown_signal()?;
             let addr = *args
@@ -205,7 +226,7 @@ impl Command for ServeCommand {
                 "Listening on http://{}",
                 listener.local_addr()?
             );
-            serve(listener, self.app, shutdown).await?;
+            serve(listener, self.app.clone(), shutdown).await?;
             Ok(())
         })
     }

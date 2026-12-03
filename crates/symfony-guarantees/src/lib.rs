@@ -123,8 +123,6 @@ const MISSING_DECORATED: &str =
     "commit 1a760bf (DEV-SFR-16): decorating a service that does not exist fails to compile";
 const UNKNOWN_PARAMETER: &str =
     "commit 06d6a47 (DEV-SFR-17): an unknown parameter fails to compile";
-const SQL_PARAMS: &str =
-    "crates/symfony-telemetry/src/sql.rs: the trace_query future cannot print its parameters";
 
 /// Every compile-time promise of the merged stories, in story order.
 pub const GUARANTEES: &[Guarantee] = &[
@@ -265,12 +263,6 @@ pub const GUARANTEES: &[Guarantee] = &[
         "Injecting a parameter that no #[parameters] struct declares fails the build",
         Criterion(UNKNOWN_PARAMETER),
         Fixture("crates/symfony-container/tests/fixtures/unknown-parameter"),
-    ),
-    guarantee(
-        "DEV-SFR-63",
-        "Formatting the trace_query future with Debug does not compile",
-        Contract(SQL_PARAMS),
-        Ui("crates/symfony-telemetry/tests/ui/trace_query_not_debug.rs"),
     ),
 ];
 

@@ -1,0 +1,196 @@
+//! Boots the application: container, router, log layer and console.
+
+use std::env::VarError;
+use std::process::ExitCode;
+use std::sync::Arc;
+
+use axum::Router;
+use symfony_clock::Clock;
+use symfony_config::{AppEnv, ConfigError, Environment};
+use symfony_console::clap::{self, ArgMatches};
+use symfony_console::{Application, Command, CommandFuture, Commands, ConsoleError, ServeCommand};
+use symfony_container::{CompiledContainer, Overrides, Provide};
+use symfony_container_console::DebugContainerCommand;
+use symfony_log::{LogError, LogFormat};
+use symfony_routing::Routes;
+use symfony_server::with_error_handling;
+use tokio::io::AsyncWriteExt;
+use tracing::Subscriber;
+use tracing_subscriber::Layer;
+use tracing_subscriber::fmt::MakeWriter;
+use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::registry::LookupSpan;
+
+/// What the kernel needs from the application's generated `Container`.
+pub trait AppContainer:
+    CompiledContainer + Provide<dyn Clock> + Provide<Commands> + Send + Sync + 'static
+{
+}
+
+impl<C> AppContainer for C where
+    C: CompiledContainer + Provide<dyn Clock> + Provide<Commands> + Send + Sync + 'static
+{
+}
+
+/// The booted application: its environment, container and router.
+pub struct Kernel<C> {
+    env: Environment,
+    container: Arc<C>,
+    router: Router,
+    route_table: String,
+}
+
+impl<C: AppContainer> Kernel<C> {
+    /// Boots with the process environment and the `.env` files of the
+    /// current directory.
+    pub fn boot(routes: Routes<Arc<C>>) -> Result<Self, ConfigError> {
+        Self::boot_with(Environment::load(".")?, routes, &Overrides::new())
+    }
+
+    /// Boots with `env`, the services of `overrides` replacing the ones
+    /// they name (Symfony's test container `set()`). Handlers receive the
+    /// container as their state.
+    pub fn boot_with(
+        env: Environment,
+        routes: Routes<Arc<C>>,
+        overrides: &Overrides,
+    ) -> Result<Self, ConfigError> {
+        let container = Arc::new(C::build_with(&env, overrides)?);
+        let route_table = routes.debug_router();
+        let router = with_error_handling(routes.with_state(Arc::clone(&container)), env.debug());
+        Ok(Self {
+            env,
+            container,
+            router,
+            route_table,
+        })
+    }
+
+    pub fn environment(&self) -> &Environment {
+        &self.env
+    }
+
+    pub fn container(&self) -> &Arc<C> {
+        &self.container
+    }
+
+    /// The application's routes behind the error handling of the server,
+    /// in debug mode when `APP_DEBUG` is on. The test client drives it.
+    pub fn router(&self) -> Router {
+        self.router.clone()
+    }
+
+    /// The log layer: JSON lines in `prod`, text elsewhere, filtered by
+    /// `LOG_LEVEL`, timestamped by the container's `dyn Clock`.
+    pub fn log_layer<S, W>(&self, writer: W) -> Result<Box<dyn Layer<S> + Send + Sync>, LogError>
+    where
+        S: Subscriber + for<'a> LookupSpan<'a>,
+        W: for<'w> MakeWriter<'w> + Send + Sync + 'static,
+    {
+        let format = match self.env.app_env() {
+            AppEnv::Prod => LogFormat::Json,
+            AppEnv::Dev | AppEnv::Test => LogFormat::Text,
+        };
+        let filter = symfony_log::filter(|name| {
+            self.env
+                .get(name)
+                .map(str::to_owned)
+                .ok_or(VarError::NotPresent)
+        })?;
+        let clock: Arc<dyn Clock> = Provide::<dyn Clock>::provide(&*self.container);
+        Ok(symfony_log::layer(format, filter, writer, clock))
+    }
+
+    /// The console: `serve`, `debug:container`, `debug:router` and every
+    /// service tagged `Command`.
+    pub fn console(&self) -> Result<Application, ConsoleError> {
+        let commands: Arc<Commands> = Provide::<Commands>::provide(&*self.container);
+        let mut application = Application::new("console")
+            .register(Arc::new(ServeCommand::new(self.router(), Vec::new())))?
+            .register(Arc::new(DebugContainerCommand::new(C::definitions())))?
+            .register(Arc::new(DebugRouterCommand::new(self.route_table.clone())))?;
+        for command in commands.iter() {
+            application = application.register(Arc::clone(command))?;
+        }
+        Ok(application)
+    }
+}
+
+/// The application's `main`: boots the kernel from the environment, logs
+/// to stderr through [`Kernel::log_layer`], and runs the command named on
+/// the command line.
+///
+/// Logs go through [`symfony_log::non_blocking`], so a slow or stopped
+/// reader of stderr never blocks a request: a full queue drops new lines.
+/// The queue is flushed when `run` returns, waiting at most about 1.1 s;
+/// lines still queued after that are lost.
+pub fn run<C: AppContainer>(routes: Routes<Arc<C>>) -> ExitCode {
+    // Dropped when `run` returns, after the runtime: flushes the queue.
+    let (log_writer, _log_guard) = symfony_log::non_blocking(std::io::stderr());
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            eprintln!("cannot start the runtime: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    runtime.block_on(async {
+        let kernel = match Kernel::<C>::boot(routes) {
+            Ok(kernel) => kernel,
+            Err(error) => {
+                eprintln!("{error}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let subscriber = match kernel.log_layer(log_writer) {
+            Ok(layer) => tracing_subscriber::registry().with(layer),
+            Err(error) => {
+                eprintln!("{error}");
+                return ExitCode::FAILURE;
+            }
+        };
+        if tracing::subscriber::set_global_default(subscriber).is_err() {
+            eprintln!("a global tracing subscriber is already installed");
+            return ExitCode::FAILURE;
+        }
+        match kernel.console() {
+            Ok(console) => console.run_from_env().await,
+            Err(error) => {
+                eprintln!("{error}");
+                ExitCode::FAILURE
+            }
+        }
+    })
+}
+
+/// `debug:router`: lists the routes with their name, methods, path and
+/// handler.
+pub struct DebugRouterCommand {
+    table: String,
+}
+
+impl DebugRouterCommand {
+    /// `table` is `Routes::debug_router()`.
+    pub fn new(table: String) -> Self {
+        Self { table }
+    }
+}
+
+impl Command for DebugRouterCommand {
+    fn definition(&self) -> clap::Command {
+        clap::Command::new("debug:router")
+            .about("Lists the routes: name, methods, path and handler")
+    }
+
+    fn run(&self, _: ArgMatches) -> CommandFuture<'_> {
+        Box::pin(async move {
+            let mut output = tokio::io::stdout();
+            output.write_all(self.table.as_bytes()).await?;
+            output.flush().await?;
+            Ok(())
+        })
+    }
+}

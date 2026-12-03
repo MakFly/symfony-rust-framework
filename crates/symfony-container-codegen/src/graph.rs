@@ -7,9 +7,14 @@ use crate::declaration::Scope;
 use crate::scan::{Declarations, Dependency, ServiceInfo};
 
 /// The container code, or a `compile_error!` naming what is wrong.
-pub(crate) fn render(found: &Declarations) -> String {
+/// `runtime` is the path of `symfony-container` in the crate being built
+/// (`::symfony_container` or `::symfony::container`).
+pub(crate) fn render(found: &Declarations, runtime: &str) -> String {
     match plan(found) {
-        Ok(plan) => emit(found, &plan),
+        // The code is written against `::symfony_container`. Replacing it
+        // everywhere is exact: a service path starting with it would name
+        // that same runtime crate.
+        Ok(plan) => emit(found, &plan).replace("::symfony_container::", &format!("{runtime}::")),
         Err(message) => format!("compile_error!({message:?});\n"),
     }
 }
@@ -30,8 +35,11 @@ struct Plan {
 #[derive(Debug, PartialEq)]
 enum Arg {
     /// The service at this index, coerced to `dyn Trait` when the field
-    /// asks for a trait object.
+    /// asks for a trait object (a decorator receiving what it wraps).
     Service(usize),
+    /// `Arc<dyn Trait>`: the trait index and the service that answers it,
+    /// unless the container is built with an override of `dyn Trait`.
+    Alias(usize, usize),
     /// `Tagged<dyn Trait>`: the trait index and the tagged services,
     /// highest priority first.
     Tagged(usize, Vec<usize>),
@@ -408,7 +416,17 @@ impl Walk<'_> {
                 }
                 Dependency::Trait(name) => {
                     let provider = self.index.implementation(name, Asker::Field(index))?;
-                    (Arg::Service(provider), vec![provider])
+                    // A decorator receives what it wraps, never an override.
+                    let arg = if self.index.decorates(index, name) {
+                        Arg::Service(provider)
+                    } else {
+                        let what = format!("dyn {name}");
+                        Arg::Alias(
+                            self.index.trait_index(name, &what, Asker::Field(index))?,
+                            provider,
+                        )
+                    };
+                    (arg, vec![provider])
                 }
                 Dependency::Tagged(name) => {
                     let (trait_index, members) = self.index.tagged(name, index)?;
@@ -470,13 +488,19 @@ fn emit(found: &Declarations, plan: &Plan) -> String {
         .filter(|(index, _)| services[*index].scope == Scope::Request)
         .collect();
     let path = |index: usize| rust_path(&services[index].path);
+    let object = |trait_index: usize| format!("dyn {}", rust_path(&found.traits[trait_index].path));
     // The `Service::Deps` tuple. `service` is how one service is reached:
-    // a local of `Container::build`, or `Provide` on the scope.
-    let args = |args: &[Arg], service: &dyn Fn(usize) -> String| -> String {
+    // a local of `Container::build`, or `Provide` on the scope; `alias` is
+    // how `dyn Trait` (a trait index) answered by a service is reached.
+    let args = |args: &[Arg],
+                service: &dyn Fn(usize) -> String,
+                alias: &dyn Fn(usize, usize) -> String|
+     -> String {
         args.iter()
             .filter(|arg| !arg.is_value())
             .map(|arg| match arg {
                 Arg::Service(p) => format!("{}, ", service(*p)),
+                Arg::Alias(trait_index, p) => format!("{}, ", alias(*trait_index, *p)),
                 Arg::Tagged(trait_index, members) => {
                     let object = format!("dyn {}", rust_path(&found.traits[*trait_index].path));
                     let members: String = members
@@ -497,7 +521,7 @@ fn emit(found: &Declarations, plan: &Plan) -> String {
                     "::symfony_container::__private::Environment::required(env, {name:?})?, "
                 )),
                 Arg::Param(declared, field) => Some(format!("p{declared}.{field}.clone(), ")),
-                Arg::Service(_) | Arg::Tagged(..) => None,
+                Arg::Service(_) | Arg::Alias(..) | Arg::Tagged(..) => None,
             })
             .collect()
     };
@@ -523,6 +547,20 @@ fn emit(found: &Declarations, plan: &Plan) -> String {
             path(*index)
         );
     }
+    // `dyn Trait` answered by a shared service, or by its override.
+    let shared_aliases: Vec<(usize, usize)> = plan
+        .aliases
+        .iter()
+        .copied()
+        .filter(|&(_, target)| services[target].scope == Scope::Shared)
+        .collect();
+    for &(trait_index, _) in &shared_aliases {
+        let _ = writeln!(
+            code,
+            "    a{trait_index}: ::std::sync::Arc<{}>,",
+            object(trait_index)
+        );
+    }
     code.push_str(
         "}\n\nimpl Container {\n\
          \x20   /// Reads the parameters and the environment variables services ask for,\n\
@@ -532,7 +570,16 @@ fn emit(found: &Declarations, plan: &Plan) -> String {
          \x20   pub fn build(\n\
          \x20       env: &::symfony_container::__private::Environment,\n\
          \x20   ) -> ::std::result::Result<Self, ::symfony_container::__private::ConfigError> {\n\
-         \x20       let _ = env;\n",
+         \x20       Self::build_with(env, &::symfony_container::Overrides::new())\n\
+         \x20   }\n\n\
+         \x20   /// [`Container::build`], with `dyn Trait` replaced by the service\n\
+         \x20   /// `overrides` holds for it wherever it is injected (Symfony's test\n\
+         \x20   /// container `set()`).\n\
+         \x20   pub fn build_with(\n\
+         \x20       env: &::symfony_container::__private::Environment,\n\
+         \x20       overrides: &::symfony_container::Overrides,\n\
+         \x20   ) -> ::std::result::Result<Self, ::symfony_container::__private::ConfigError> {\n\
+         \x20       let _ = (env, overrides);\n",
     );
     for (declared, parameters) in found.parameters.iter().enumerate() {
         let _ = writeln!(
@@ -544,13 +591,29 @@ fn emit(found: &Declarations, plan: &Plan) -> String {
     for (index, fields) in &request_values {
         let _ = writeln!(code, "        let v{index} = ({});", values(fields));
     }
+    // The override of `dyn Trait`, else the service that answers it.
+    let overridden = |trait_index: usize, service: String| {
+        let object = object(trait_index);
+        format!(
+            "overrides.get::<{object}>().unwrap_or_else(|| {service} as ::std::sync::Arc<{object}>)"
+        )
+    };
     for (index, fields) in &shared {
-        let args = args(fields, &|p| format!("s{p}.clone()"));
+        let args = args(fields, &|p| format!("s{p}.clone()"), &|trait_index, p| {
+            overridden(trait_index, format!("s{p}.clone()"))
+        });
         let _ = writeln!(
             code,
             "        let s{index} = ::std::sync::Arc::new(<{} as ::symfony_container::Service>::build(({args}), ({})));",
             path(*index),
             values(fields)
+        );
+    }
+    for &(trait_index, target) in &shared_aliases {
+        let _ = writeln!(
+            code,
+            "        let a{trait_index} = {};",
+            overridden(trait_index, format!("s{target}.clone()"))
         );
     }
     let fields: Vec<String> = shared
@@ -563,6 +626,11 @@ fn emit(found: &Declarations, plan: &Plan) -> String {
                 format!("v{index}")
             }
         })
+        .chain(
+            shared_aliases
+                .iter()
+                .map(|(trait_index, _)| format!("a{trait_index}")),
+        )
         .collect();
     let _ = writeln!(
         code,
@@ -623,12 +691,21 @@ fn emit(found: &Declarations, plan: &Plan) -> String {
     }
     for (index, fields) in &request {
         let path = path(*index);
-        let args = args(fields, &|p| {
-            format!(
-                "<Self as ::symfony_container::Provide<{}>>::provide(self)",
-                rust_path(&services[p].path)
-            )
-        });
+        let args = args(
+            fields,
+            &|p| {
+                format!(
+                    "<Self as ::symfony_container::Provide<{}>>::provide(self)",
+                    rust_path(&services[p].path)
+                )
+            },
+            &|trait_index, _| {
+                format!(
+                    "<Self as ::symfony_container::Provide<{}>>::provide(self)",
+                    object(trait_index)
+                )
+            },
+        );
         let values = if has_values(fields) {
             format!("::std::clone::Clone::clone(&self.container.v{index})")
         } else {
@@ -641,19 +718,33 @@ fn emit(found: &Declarations, plan: &Plan) -> String {
     }
     emit_definitions(found, plan, &mut code);
     for &(trait_index, target) in &plan.aliases {
-        let object = format!("dyn {}", rust_path(&found.traits[trait_index].path));
-        let target_path = path(target);
+        let object = object(trait_index);
         if services[target].scope == Scope::Shared {
             let _ = writeln!(
                 code,
-                "\nimpl ::symfony_container::Provide<{object}> for Container {{\n    fn provide(&self) -> ::std::sync::Arc<{object}> {{\n        ::std::sync::Arc::clone(&self.s{target}) as ::std::sync::Arc<{object}>\n    }}\n}}"
+                "\nimpl ::symfony_container::Provide<{object}> for Container {{\n    fn provide(&self) -> ::std::sync::Arc<{object}> {{\n        ::std::sync::Arc::clone(&self.a{trait_index})\n    }}\n}}\n\
+                 \nimpl ::symfony_container::Provide<{object}> for RequestScope {{\n    fn provide(&self) -> ::std::sync::Arc<{object}> {{\n        ::std::sync::Arc::clone(&self.container.a{trait_index})\n    }}\n}}"
+            );
+        } else {
+            let _ = writeln!(
+                code,
+                "\nimpl ::symfony_container::Provide<{object}> for RequestScope {{\n    fn provide(&self) -> ::std::sync::Arc<{object}> {{\n        <Self as ::symfony_container::Provide<{}>>::provide(self) as ::std::sync::Arc<{object}>\n    }}\n}}",
+                path(target)
             );
         }
-        let _ = writeln!(
-            code,
-            "\nimpl ::symfony_container::Provide<{object}> for RequestScope {{\n    fn provide(&self) -> ::std::sync::Arc<{object}> {{\n        <Self as ::symfony_container::Provide<{target_path}>>::provide(self) as ::std::sync::Arc<{object}>\n    }}\n}}"
-        );
     }
+    code.push_str(
+        "\nimpl ::symfony_container::CompiledContainer for Container {\n\
+         \x20   fn build_with(\n\
+         \x20       env: &::symfony_container::__private::Environment,\n\
+         \x20       overrides: &::symfony_container::Overrides,\n\
+         \x20   ) -> ::std::result::Result<Self, ::symfony_container::__private::ConfigError> {\n\
+         \x20       Container::build_with(env, overrides)\n\
+         \x20   }\n\n\
+         \x20   fn definitions() -> ::std::vec::Vec<::symfony_container::ServiceDefinition> {\n\
+         \x20       Container::definitions()\n\
+         \x20   }\n}\n",
+    );
     code
 }
 
@@ -785,7 +876,7 @@ mod tests {
             ]
         );
         assert!(
-            plan.order.contains(&(0, vec![Arg::Service(1)])),
+            plan.order.contains(&(0, vec![Arg::Alias(0, 1)])),
             "{:?}",
             plan.order
         );
@@ -854,11 +945,16 @@ mod tests {
             found.impls.push(implementation("Mailer", name, false));
         }
         let plan = plan(&found).unwrap();
-        // Notifier -> Outer (3) -> Inner (4) -> Smtp (1).
-        for (service, receives) in [(0, 3), (3, 4), (4, 1)] {
+        // Notifier -> Outer (3) -> Inner (4) -> Smtp (1). Only Notifier
+        // receives `dyn Mailer`, which an override can replace; each
+        // decorator receives what it wraps.
+        for (service, receives) in [
+            (0, Arg::Alias(0, 3)),
+            (3, Arg::Service(4)),
+            (4, Arg::Service(1)),
+        ] {
             assert!(
-                plan.order
-                    .contains(&(service, vec![Arg::Service(receives)])),
+                plan.order.contains(&(service, vec![receives])),
                 "{:?}",
                 plan.order
             );
@@ -929,10 +1025,10 @@ mod tests {
             service("crate::Session", Scope::Request, &[]),
             service("bundle::Logger", Scope::Shared, &[]),
         ]);
-        let code = render(&services);
+        let code = render(&services, "::symfony::container");
         assert!(code.contains("pub struct RequestScope"), "{code}");
         assert!(
-            code.contains("impl ::symfony_container::Provide<::bundle::Logger> for RequestScope"),
+            code.contains("impl ::symfony::container::Provide<::bundle::Logger> for RequestScope"),
             "{code}"
         );
         assert!(!code.contains("compile_error!"), "{code}");

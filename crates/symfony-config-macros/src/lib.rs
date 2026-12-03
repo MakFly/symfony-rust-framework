@@ -21,6 +21,7 @@ pub fn derive_config(input: TokenStream) -> TokenStream {
 }
 
 fn expand(input: &DeriveInput) -> syn::Result<TokenStream2> {
+    let rt = runtime();
     let fields = match &input.data {
         Data::Struct(data) => match &data.fields {
             Fields::Named(fields) => &fields.named,
@@ -93,10 +94,10 @@ fn expand(input: &DeriveInput) -> syn::Result<TokenStream2> {
     let ident = &input.ident;
     let (impl_generics, ty_generics, where_clause) = input.generics.split_for_impl();
     Ok(quote! {
-        impl #impl_generics ::symfony_config::FromEnvironment for #ident #ty_generics #where_clause {
+        impl #impl_generics #rt::FromEnvironment for #ident #ty_generics #where_clause {
             fn from_environment(
-                env: &::symfony_config::Environment,
-            ) -> ::core::result::Result<Self, ::symfony_config::ConfigError> {
+                env: &#rt::Environment,
+            ) -> ::core::result::Result<Self, #rt::ConfigError> {
                 ::core::result::Result::Ok(Self { #(#inits),* })
             }
         }
@@ -117,4 +118,12 @@ fn option_inner(ty: &Type) -> Option<&Type> {
         GenericArgument::Type(inner) => Some(inner),
         _ => None,
     }
+}
+
+/// The path of `symfony-config` in the crate being compiled: `::symfony_config`, or
+/// `::symfony::config` when it depends on the `symfony` facade instead.
+fn runtime() -> proc_macro2::TokenStream {
+    symfony_container_codegen::component_path("symfony-config")
+        .parse()
+        .expect("a crate path is a token stream")
 }

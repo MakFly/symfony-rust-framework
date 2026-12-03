@@ -250,6 +250,7 @@ pub fn route(attr: TokenStream, item: TokenStream) -> TokenStream {
 }
 
 fn expand_route(args: RouteArgs, func: ItemFn) -> syn::Result<TokenStream2> {
+    let rt = runtime();
     let name = args.name.ok_or_else(|| {
         syn::Error::new(
             Span::call_site(),
@@ -268,7 +269,7 @@ fn expand_route(args: RouteArgs, func: ItemFn) -> syn::Result<TokenStream2> {
     };
     let parsed = parse_path(&full_path).map_err(|e| syn::Error::new(args.path.span(), e))?;
     let segments = parsed.iter().map(|segment| match segment {
-        Segment::Static(text) => quote!(::symfony_routing::Segment::Static(#text)),
+        Segment::Static(text) => quote!(#rt::Segment::Static(#text)),
         Segment::Param {
             name,
             requirement,
@@ -276,7 +277,7 @@ fn expand_route(args: RouteArgs, func: ItemFn) -> syn::Result<TokenStream2> {
         } => {
             let requirement = option_tokens(requirement);
             let default = option_tokens(default);
-            quote!(::symfony_routing::Segment::Param {
+            quote!(#rt::Segment::Param {
                 name: #name,
                 requirement: #requirement,
                 default: #default,
@@ -317,8 +318,8 @@ fn expand_route(args: RouteArgs, func: ItemFn) -> syn::Result<TokenStream2> {
 
         #generator
 
-        impl ::symfony_routing::Route for #ident {
-            const INFO: ::symfony_routing::RouteInfo = ::symfony_routing::RouteInfo {
+        impl #rt::Route for #ident {
+            const INFO: #rt::RouteInfo = #rt::RouteInfo {
                 name: #name,
                 methods: &[#(#methods),*],
                 path: #full_path,
@@ -383,13 +384,19 @@ pub fn route_prefix(attr: TokenStream, item: TokenStream) -> TokenStream {
     quote!(#module).into()
 }
 
-/// `#[name]` alone, or `#[symfony_routing::name]` for the macro's own names.
-/// Other paths ending in `name` (`#[tokio::main]`) belong to other crates.
+/// `#[name]` alone, `#[symfony_routing::name]`, or `#[symfony::routing::name]`
+/// through the `symfony` facade, for the macro's own names. Other paths
+/// ending in `name` (`#[tokio::main]`) belong to other crates.
 fn is_named(attr: &syn::Attribute, name: &str) -> bool {
-    let segments = &attr.path().segments;
-    match segments.len() {
-        1 => segments[0].ident == name,
-        2 => segments[0].ident == "symfony_routing" && segments[1].ident == name,
+    let segments: Vec<String> = attr
+        .path()
+        .segments
+        .iter()
+        .map(|segment| segment.ident.to_string())
+        .collect();
+    let segments: Vec<&str> = segments.iter().map(String::as_str).collect();
+    match segments.as_slice() {
+        [last] | ["symfony_routing", last] | ["symfony", "routing", last] => *last == name,
         _ => false,
     }
 }
@@ -528,6 +535,7 @@ fn argument_type(ty: Option<&syn::Type>) -> TokenStream2 {
 /// values are rendered at the call site, so `T: Display` is only required
 /// where a path is generated, never by the handler itself.
 fn url_generator(func: &ItemFn, name: &LitStr, segments: &[Segment]) -> TokenStream2 {
+    let rt = runtime();
     let params: Vec<(&str, bool)> = segments
         .iter()
         .filter_map(|segment| match segment {
@@ -581,7 +589,7 @@ fn url_generator(func: &ItemFn, name: &LitStr, segments: &[Segment]) -> TokenStr
         #[doc(hidden)]
         macro_rules! #macro_name {
             ([$($route:tt)*] $($args:tt)*) => {
-                ::symfony_routing::__generate_path!(#name [#(#spec)*] [$($route)*] $($args)*)
+                #rt::__generate_path!(#name [#(#spec)*] [$($route)*] $($args)*)
             };
         }
 
@@ -653,6 +661,7 @@ pub fn __generate_path(input: TokenStream) -> TokenStream {
 }
 
 fn expand_generate_path(input: GenerateInput) -> syn::Result<TokenStream2> {
+    let rt = runtime();
     let route_name = input.name.value();
     let expected = || {
         input
@@ -732,10 +741,51 @@ fn expand_generate_path(input: GenerateInput) -> syn::Result<TokenStream2> {
     // value) alive until the values are rendered; a `let` would drop them.
     Ok(quote!(
         match <#route>::__symfony_params(#(#args),*) {
-            (#(#names,)*) => ::symfony_routing::__private::generate_path(
-                <#route as ::symfony_routing::Route>::INFO.segments,
+            (#(#names,)*) => #rt::__private::generate_path(
+                <#route as #rt::Route>::INFO.segments,
                 &[#(#rendered),*],
             ),
         }
     ))
+}
+
+/// The path of `symfony-routing` in the crate being compiled: `::symfony_routing`, or
+/// `::symfony::routing` when it depends on the `symfony` facade instead.
+fn runtime() -> proc_macro2::TokenStream {
+    symfony_container_codegen::component_path("symfony-routing")
+        .parse()
+        .expect("a crate path is a token stream")
+}
+
+#[cfg(test)]
+mod tests {
+    use syn::parse::Parser;
+
+    use super::is_named;
+
+    fn attr(source: &str) -> syn::Attribute {
+        syn::Attribute::parse_outer
+            .parse_str(source)
+            .expect("an attribute")
+            .remove(0)
+    }
+
+    #[test]
+    fn route_attributes_are_recognised_under_every_path_the_crates_give() {
+        for source in [
+            "#[route(GET, \"/\")]",
+            "#[symfony_routing::route(GET, \"/\")]",
+            "#[symfony::routing::route(GET, \"/\")]",
+            "#[::symfony::routing::route(GET, \"/\")]",
+        ] {
+            assert!(is_named(&attr(source), "route"), "{source}");
+        }
+        for source in [
+            "#[other::route]",
+            "#[symfony::route]",
+            "#[symfony::routing::get]",
+        ] {
+            assert!(!is_named(&attr(source), "route"), "{source}");
+        }
+    }
 }

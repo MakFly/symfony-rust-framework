@@ -35,7 +35,7 @@ impl Command for FailCommand {
         clap::Command::new("app:fail")
     }
 
-    fn run(self: Box<Self>, _: ArgMatches) -> CommandFuture {
+    fn run(&self, _: ArgMatches) -> CommandFuture<'_> {
         Box::pin(async { Err(SECRET.into()) })
     }
 }
@@ -47,9 +47,12 @@ fn fixture() -> ExitCode {
         .route("/", get(|| async { "home" }))
         .route("/health", get(|| async { "app health" }));
     let application = Application::new("app")
-        .register(ServeCommand::new(app, vec![Arc::new(DownDatabase)]))
+        .register(Arc::new(ServeCommand::new(
+            app,
+            vec![Arc::new(DownDatabase)],
+        )))
         .unwrap()
-        .register(FailCommand)
+        .register(Arc::new(FailCommand))
         .unwrap();
     tokio::runtime::Builder::new_current_thread()
         .enable_all()

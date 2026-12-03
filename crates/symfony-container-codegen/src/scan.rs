@@ -98,6 +98,16 @@ pub(crate) struct Declarations {
     pub parameters: Vec<ParametersInfo>,
 }
 
+impl Declarations {
+    /// Moves every declaration of `other` after those of `self`.
+    pub(crate) fn append(&mut self, other: &mut Self) {
+        self.services.append(&mut other.services);
+        self.traits.append(&mut other.traits);
+        self.impls.append(&mut other.impls);
+        self.parameters.append(&mut other.parameters);
+    }
+}
+
 fn last_segment(path: &str) -> &str {
     path.rsplit("::").next().unwrap_or(path)
 }

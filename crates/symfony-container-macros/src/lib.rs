@@ -45,6 +45,7 @@ fn expand(
     args: proc_macro2::TokenStream,
     input: &ItemStruct,
 ) -> syn::Result<proc_macro2::TokenStream> {
+    let rt = runtime();
     symfony_container_codegen::parse_service_args(args)?;
     let dependencies = symfony_container_codegen::service_fields(input)?;
     let name = &input.ident;
@@ -61,13 +62,13 @@ fn expand(
     // service is reported on the field that asks for it. `Arc<dyn Trait>`
     // is checked by the build script, which picks the implementation.
     let requires = dependencies.iter().filter_map(|field| match &field.kind {
-        FieldKind::Service(ty) => Some(
-            quote_spanned!(ty.span()=> ::symfony_container::__private::require::<#name, #ty>();),
-        ),
+        FieldKind::Service(ty) => {
+            Some(quote_spanned!(ty.span()=> #rt::__private::require::<#name, #ty>();))
+        }
         _ => None,
     });
     Ok(quote! {
-        impl ::symfony_container::Service for #name {
+        impl #rt::Service for #name {
             type Deps = (#(#dep_types,)*);
             type Values = (#(#value_types,)*);
 
@@ -80,7 +81,7 @@ fn expand(
         }
 
         // Not `S`: a service may itself be named `S`.
-        impl<__SymfonyRequester> ::symfony_container::__private::Injectable<__SymfonyRequester> for #name {}
+        impl<__SymfonyRequester> #rt::__private::Injectable<__SymfonyRequester> for #name {}
     })
 }
 
@@ -169,4 +170,12 @@ fn unchanged(input: impl quote::ToTokens, checked: syn::Result<()>) -> TokenStre
             quote!(#input #error).into()
         }
     }
+}
+
+/// The path of `symfony-container` in the crate being compiled: `::symfony_container`, or
+/// `::symfony::container` when it depends on the `symfony` facade instead.
+fn runtime() -> proc_macro2::TokenStream {
+    symfony_container_codegen::component_path("symfony-container")
+        .parse()
+        .expect("a crate path is a token stream")
 }

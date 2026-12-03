@@ -79,6 +79,16 @@ impl Document {
         })
     }
 
+    /// The entries of `[dev-dependencies]` and
+    /// `[target.<cfg>.dev-dependencies]`.
+    pub(crate) fn dev_dependencies(&self) -> Vec<Dependency> {
+        self.collect_dependencies(|path| match path {
+            ["dev-dependencies", ..] => Some(1),
+            ["target", _, "dev-dependencies", ..] => Some(3),
+            _ => None,
+        })
+    }
+
     /// The entries of `[workspace.dependencies]`.
     pub(crate) fn workspace_dependencies(&self) -> Vec<Dependency> {
         self.collect_dependencies(|path| match path {

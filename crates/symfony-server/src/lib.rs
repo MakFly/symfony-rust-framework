@@ -1,4 +1,12 @@
-//! HTTP serving with graceful shutdown, /health and /ready (US-11.3, DEV-SFR-65).
+//! HTTP serving with graceful shutdown, /health and /ready (US-11.3, DEV-SFR-65);
+//! debug mode (US-1.0, DEV-SFR-78).
+//!
+//! [`with_error_handling`] is the server's debug switch, set from
+//! `APP_DEBUG` by the `symfony` facade. As in Symfony, where `kernel.debug`
+//! decides what the `ErrorListener` shows, debug mode changes what an error
+//! response carries: on, a 500 problem holds the error detail, class and
+//! trace; off, only its type, title and status (see `symfony-error`).
+//! Panics and unhandled errors become problems in both modes.
 
 use std::{error::Error, future::Future, io, pin::Pin, sync::Arc, time::Duration};
 
@@ -10,6 +18,7 @@ use axum::{
     routing::get,
 };
 use serde_json::{Value, json};
+use symfony_error::ProblemLayer;
 use tokio::{net::TcpListener, task::JoinSet};
 use tower::ServiceExt;
 
@@ -105,6 +114,12 @@ async fn ready(State(checks): State<Checks>) -> (StatusCode, Json<Value>) {
             Json(json!({ "status": "unavailable", "failed": failed })),
         )
     }
+}
+
+/// Renders the errors and panics of `app` as problem responses, with their
+/// detail, class and trace when `debug` is on (Symfony's `kernel.debug`).
+pub fn with_error_handling(app: Router, debug: bool) -> Router {
+    app.layer(ProblemLayer::new(debug))
 }
 
 /// Serves `app` until `shutdown` resolves. The listener is then closed, so

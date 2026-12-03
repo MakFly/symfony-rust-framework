@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = [
+    "crates/symfony",
     "crates/symfony-clock",
     "crates/symfony-config",
     "crates/symfony-config-macros",
@@ -18,7 +19,6 @@ members = [
     "crates/symfony-routing-macros",
     "crates/symfony-server",
     "crates/symfony-stopwatch",
-    "crates/symfony-telemetry",
     "crates/symfony-test",
     "crates/symfony-test-macros",
 ]
