@@ -8,7 +8,7 @@ publish.workspace = true
 links = "symfony"
 
 [features]
-default = ["runtime", "stopwatch"]
+default = ["runtime", "monolog", "stopwatch"]
 # The framework components. The application's build script depends on the
 # facade with `default-features = false, features = ["build"]`: build
 # dependencies do not share features with normal ones, so the build script
@@ -22,14 +22,15 @@ runtime = [
     "dep:symfony-container-console",
     "dep:symfony-error",
     "dep:symfony-http-kernel",
-    "dep:symfony-log",
     "dep:symfony-routing",
     "dep:symfony-server",
     "dep:symfony-test",
     "dep:tokio",
     "dep:tracing",
-    "dep:tracing-subscriber",
 ]
+# Monolog-style logs: `symfony::log`, `Kernel::log_layer`, and the recipe
+# of `APP_ENV` that `run` installs.
+monolog = ["runtime", "dep:symfony-log", "dep:tracing-subscriber"]
 # `symfony::stopwatch`, the `Arc<Stopwatch>` service, and the kernel timing
 # each request with it in debug mode.
 stopwatch = ["runtime", "dep:symfony-stopwatch"]

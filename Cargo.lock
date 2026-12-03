@@ -822,12 +822,14 @@ dependencies = [
 name = "symfony-log"
 version = "0.0.0"
 dependencies = [
+ "http",
  "serde_json",
  "symfony-clock",
  "thiserror",
  "tracing",
  "tracing-appender",
  "tracing-subscriber",
+ "uuid",
 ]
 
 [[package]]

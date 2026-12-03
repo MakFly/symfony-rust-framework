@@ -1,0 +1,14 @@
+# Not part of the root workspace: `symfony-log/tests/fixtures.rs` runs Cargo
+# on these crates. Every member must fail `cargo check` with the
+# `expected.stderr` frozen next to it.
+[workspace]
+resolver = "3"
+members = ["undeclared-channel"]
+
+[workspace.dependencies]
+symfony-container = { path = "../../../symfony-container" }
+symfony-container-codegen = { path = "../../../symfony-container-codegen" }
+symfony-log = { path = "../.." }
+
+[profile.dev]
+debug = false
