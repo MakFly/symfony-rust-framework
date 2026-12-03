@@ -7,7 +7,7 @@
 //!
 //! ```ignore
 //! Application::new("app")
-//!     .register(DebugContainerCommand::new(Container::definitions()))?
+//!     .register(Arc::new(DebugContainerCommand::new(Container::definitions())))?
 //!     .run_from_env()
 //!     .await;
 //! ```
@@ -16,11 +16,13 @@ use clap::{Arg, ArgMatches};
 use symfony_console::{Command, CommandFuture};
 use symfony_container::ServiceDefinition;
 use tokio::io::{AsyncWrite, AsyncWriteExt};
+use tokio::sync::Mutex;
 
 /// `debug:container [--tag=<name>]`.
 pub struct DebugContainerCommand {
     definitions: Vec<ServiceDefinition>,
-    output: Box<dyn AsyncWrite + Send + Sync + Unpin>,
+    /// Commands are shared, so the output is behind a lock.
+    output: Mutex<Box<dyn AsyncWrite + Send + Sync + Unpin>>,
 }
 
 impl DebugContainerCommand {
@@ -36,7 +38,7 @@ impl DebugContainerCommand {
     ) -> Self {
         Self {
             definitions,
-            output: Box::new(output),
+            output: Mutex::new(Box::new(output)),
         }
     }
 }
@@ -53,14 +55,15 @@ impl Command for DebugContainerCommand {
             )
     }
 
-    fn run(mut self: Box<Self>, args: ArgMatches) -> CommandFuture {
+    fn run(&self, args: ArgMatches) -> CommandFuture<'_> {
         let table = render(
             &self.definitions,
             args.get_one::<String>("tag").map(String::as_str),
         );
         Box::pin(async move {
-            self.output.write_all(table.as_bytes()).await?;
-            self.output.flush().await?;
+            let mut output = self.output.lock().await;
+            output.write_all(table.as_bytes()).await?;
+            output.flush().await?;
             Ok(())
         })
     }

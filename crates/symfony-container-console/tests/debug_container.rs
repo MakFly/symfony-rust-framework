@@ -75,10 +75,10 @@ impl AsyncWrite for Output {
 async fn run(args: &[&str]) -> String {
     let output = Output::default();
     Application::new("console")
-        .register(DebugContainerCommand::with_output(
+        .register(Arc::new(DebugContainerCommand::with_output(
             definitions(),
             output.clone(),
-        ))
+        )))
         .unwrap()
         .run(["console"].iter().chain(args))
         .await
