@@ -773,10 +773,27 @@ dependencies = [
 [[package]]
 name = "symfony-test"
 version = "0.0.0"
+dependencies = [
+ "axum",
+ "hyper",
+ "serde",
+ "serde_json",
+ "symfony-http-kernel",
+ "symfony-test-macros",
+ "thiserror",
+ "tokio",
+ "tower",
+ "trybuild",
+]
 
 [[package]]
 name = "symfony-test-macros"
 version = "0.0.0"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
+]
 
 [[package]]
 name = "syn"

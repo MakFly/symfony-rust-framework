@@ -3,3 +3,20 @@ name = "symfony-test"
 version = "0.0.0"
 edition.workspace = true
 publish.workspace = true
+
+[dependencies]
+axum = { version = "0.8", default-features = false }
+serde = "1"
+serde_json = "1"
+symfony-test-macros = { path = "../symfony-test-macros" }
+thiserror.workspace = true
+tokio = { version = "1", features = ["rt"] }
+tower = { version = "0.5", features = ["util"] }
+
+[dev-dependencies]
+axum = { version = "0.8", default-features = false, features = ["json"] }
+hyper = { version = "1", default-features = false }
+serde_json = "1"
+symfony-http-kernel = { path = "../symfony-http-kernel" }
+tokio = { version = "1", features = ["rt", "time"] }
+trybuild.workspace = true

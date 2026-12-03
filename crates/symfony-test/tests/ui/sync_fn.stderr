@@ -1,0 +1,5 @@
+error: #[symfony_test::test] functions must be `async fn`
+ --> tests/ui/sync_fn.rs:6:1
+  |
+6 | fn not_async(client: symfony_test::Client) {}
+  | ^^
