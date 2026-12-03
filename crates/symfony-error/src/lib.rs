@@ -45,6 +45,14 @@
 //!   become reachable from a production response.
 //! - [`empty_errors_as_problem`]: opt-in, renders axum's body-less 404 and
 //!   405 responses as problems.
+//! - [`NotFoundPage`]: the 404 of an unmatched route, an HTML page for a
+//!   browser (`Accept: text/html`) and a problem for any other client. In
+//!   debug mode the page shows the request and links to its profile; it
+//!   never shows the query string.
+
+mod not_found;
+
+pub use not_found::NotFoundPage;
 
 use std::any::{Any, type_name};
 use std::cell::Cell;

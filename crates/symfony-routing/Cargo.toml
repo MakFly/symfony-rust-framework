@@ -9,6 +9,7 @@ axum = "0.8.9"
 regex = "1.13.2"
 symfony-routing-macros = { path = "../symfony-routing-macros" }
 tower = "0.5.3"
+tracing = "0.1.44"
 
 [dev-dependencies]
 tokio = { version = "1.54.1", features = ["macros", "rt"] }

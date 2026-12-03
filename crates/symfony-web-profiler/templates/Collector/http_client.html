@@ -1,0 +1,60 @@
+{# Symfony http_client panel with no collected data, as WebProfilerBundle 8.1.12 renders it. #}
+{% extends "Profiler/layout.html" %}
+
+{% block head %}
+    {{ super() }}
+    <style>
+        .sf-profiler-httpclient-requests thead th {
+            vertical-align: top;
+        }
+        .sf-profiler-httpclient-requests .http-method {
+            border: 1px solid var(--header-status-request-method-color);
+            border-radius: 5px;
+            color: var(--header-status-request-method-color);
+            display: inline-block;
+            font-weight: 500;
+            line-height: 1;
+            margin-right: 6px;
+            padding: 2px 4px;
+            text-align: center;
+            white-space: nowrap;
+        }
+        .sf-profiler-httpclient-requests .status-response-status-code {
+            background: var(--gray-600);
+            border-radius: 4px;
+            color: var(--white);
+            display: inline-block;
+            font-size: 12px;
+            font-weight: bold;
+            margin-bottom: 2px;
+            padding: 1px 3px;
+        }
+        .sf-profiler-httpclient-requests .status-response-status-code.status-success { background: var(--header-success-status-code-background); color: var(--header-success-status-code-color); }
+        .sf-profiler-httpclient-requests .status-response-status-code.status-warning { background: var(--header-warning-status-code-background); color: var(--header-warning-status-code-color); }
+        .sf-profiler-httpclient-requests .status-response-status-code.status-error { background: var(--header-error-status-code-background); color: var(--header-error-status-code-color); }
+    </style>
+{% endblock %}
+
+{% block menu %}{% if p.fragments %}<span class="label disabled">
+    <span class="icon" aria-hidden="true"><svg xmlns="http://www.w3.org/2000/svg" data-icon-name="icon-tabler-affiliate" width="24" height="24" viewBox="0 0 24 24" stroke-width="1.5" stroke="currentColor" fill="none" stroke-linecap="round" stroke-linejoin="round">
+    <path stroke="none" d="M0 0h24v24H0z" fill="none"></path>
+    <path d="M5.931 6.936l1.275 4.249m5.607 5.609l4.251 1.275"></path>
+    <path d="M11.683 12.317l5.759 -5.759"></path>
+    <circle cx="5.5" cy="5.5" r="1.5"></circle>
+    <circle cx="18.5" cy="5.5" r="1.5"></circle>
+    <circle cx="18.5" cy="18.5" r="1.5"></circle>
+    <circle cx="8.5" cy="15.5" r="4.5"></circle>
+</svg>
+</span>
+    <strong>HTTP Client</strong>
+    </span>
+{% endif %}{% endblock %}
+
+{% block panel %}
+
+                            <h2>HTTP Client</h2>
+            <div class="empty empty-panel">
+            <p>No HTTP requests were made.</p>
+        </div>
+        </div>
+{% endblock %}

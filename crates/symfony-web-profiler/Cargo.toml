@@ -1,0 +1,13 @@
+[package]
+name = "symfony-web-profiler"
+version = "0.0.0"
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+askama = "0.16.1"
+axum = { version = "0.8.9", default-features = false, features = ["tokio", "query"] }
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.154"
+symfony-profiler = { path = "../symfony-profiler" }
+tokio = { version = "1.54.1", features = ["rt"] }

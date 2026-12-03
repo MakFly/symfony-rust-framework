@@ -1,0 +1,52 @@
+{# Symfony validator panel with no collected data, as WebProfilerBundle 8.1.12 renders it. #}
+{% extends "Profiler/layout.html" %}
+
+{% block head %}
+    {{ super() }}
+    <style>
+        #collector-content .sf-validator {
+            margin-bottom: 2em;
+        }
+
+        #collector-content .sf-validator .sf-validator-context,
+        #collector-content .sf-validator .trace {
+            border: var(--border);
+            background: var(--base-0);
+            padding: 10px;
+            margin: 0.5em 0;
+            overflow: auto;
+        }
+        #collector-content .sf-validator .trace {
+            font-size: 12px;
+        }
+        #collector-content .sf-validator .trace li {
+            margin-bottom: 0;
+            padding: 0;
+        }
+        #collector-content .sf-validator .trace li.selected {
+            background: var(--highlight-selected-line);
+        }
+    </style>
+{% endblock %}
+
+{% block menu %}{% if p.fragments %}    <span class="label disabled">
+        <span class="icon" aria-hidden="true"><svg xmlns="http://www.w3.org/2000/svg" data-icon-name="icon-tabler-checklist" width="24" height="24" viewBox="0 0 24 24" stroke-width="1.5" stroke="currentColor" fill="none" stroke-linecap="round" stroke-linejoin="round">
+    <path stroke="none" d="M0 0h24v24H0z" fill="none"></path>
+    <path d="M9.615 20h-2.615a2 2 0 0 1 -2 -2v-12a2 2 0 0 1 2 -2h8a2 2 0 0 1 2 2v8"></path>
+    <path d="M14 19l2 2l4 -4"></path>
+    <path d="M9 8h4"></path>
+    <path d="M9 12h2"></path>
+</svg>
+</span>
+        <strong>Validator</strong>
+            </span>
+{% endif %}{% endblock %}
+
+{% block panel %}
+
+                            <h2>Validator calls</h2>
+
+            <div class="empty empty-panel">
+            <p>No calls to the validator were collected.</p>
+        </div>
+{% endblock %}

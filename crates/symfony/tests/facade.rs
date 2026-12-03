@@ -509,3 +509,40 @@ fn serve_waits_for_the_profile_of_the_last_request_before_exiting() {
         .join(&token);
     assert!(profile.is_file(), "no profile {}", profile.display());
 }
+
+/// The web profiler's tests (US-11.8, DEV-SFR-82), in the profiler app's
+/// `tests/web_profiler.rs`: its pages, panels and toolbar on the debug
+/// kernel.
+#[test]
+fn web_profiler_serves_its_pages_panels_and_toolbar() {
+    let output = cargo(
+        &[
+            "test",
+            "-p",
+            "facade-profiler-app",
+            "--test",
+            "web_profiler",
+        ],
+        &[],
+    );
+    let stdout = assert_success(&output, "web_profiler");
+    assert!(
+        stdout.contains("5 passed"),
+        "the web profiler tests did not run:\n{stdout}"
+    );
+    let output = cargo(
+        &[
+            "test",
+            "-p",
+            "facade-profiler-app",
+            "--test",
+            "web_profiler_data",
+        ],
+        &[],
+    );
+    let stdout = assert_success(&output, "web_profiler_data");
+    assert!(
+        stdout.contains("1 passed"),
+        "the panel data test did not run:\n{stdout}"
+    );
+}

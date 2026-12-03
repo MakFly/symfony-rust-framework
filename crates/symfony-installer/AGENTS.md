@@ -34,6 +34,9 @@ cargo run --bin console -- debug:container  # the services
 - `src/security/`: authentication and authorization.
 - `tests/`: integration tests with `#[symfony::test(app = ...)]` and the
   test client.
+- `templates/error404.html` (optional): replaces the framework's 404 page,
+  the HTML a browser gets for a path no route matches. API clients get a
+  `404` problem+json either way.
 
 `config/` is outside `src/`: `src/lib.rs` includes its files with
 `#[path]`. A new file there needs a `#[path]` module in `src/lib.rs`.
@@ -50,7 +53,9 @@ cargo run --bin console -- debug:container  # the services
   or with an injected `Logger` and `symfony::log::info!(self.logger, ...)`.
 - The `profiler` feature of `symfony` is for local development only, never
   in a production build: its profiles (under `var/`, git-ignored) hold
-  full URLs, headers and error messages.
+  full URLs, headers and error messages. With it, `/_profiler/` lists the
+  requests, `/_profiler/<token>` shows one, and HTML pages get the debug
+  toolbar.
 - `.env` holds defaults committed to git, never a secret. Secrets go in
   `.env.local` or the real environment; both `.env.local` and
   `.env.*.local` are git-ignored.

@@ -60,8 +60,14 @@ pub async fn logged() -> &'static str {
     "logged"
 }
 
+/// An HTML page: the debug toolbar is injected before its `</body>`.
+#[route(GET, "/page", name = "page")]
+pub async fn page() -> symfony::axum::response::Html<&'static str> {
+    symfony::axum::response::Html("<!DOCTYPE html><html><body><p>Hello</p></body></html>")
+}
+
 pub fn routes() -> Routes<Arc<Container>> {
-    routes![timed, fail, broken, logged]
+    routes![timed, fail, broken, logged, page]
 }
 
 /// A collector of the application: autoconfigured, the profiler needs no

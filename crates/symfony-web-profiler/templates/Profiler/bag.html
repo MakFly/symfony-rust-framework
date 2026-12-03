@@ -1,0 +1,46 @@
+{# Symfony's `bag.html.twig` and `table.html.twig`: rows whose values are already dumped. #}
+{% macro bag(rows, label_key, label_value, class) %}
+<div class="table-with-search-field">
+<table class="{{ class }}">
+    <thead>
+        <tr>
+            <th scope="col" class="key">{{ label_key }}</th>
+            <th scope="col">{{ label_value }}</th>
+        </tr>
+    </thead>
+    <tbody>
+        {% for row in rows %}
+            <tr>
+                <th>{{ row.key }}</th>
+                <td>{{ row.html|safe }}</td>
+            </tr>
+        {% else %}
+            <tr>
+                <td colspan="2">(no data)</td>
+            </tr>
+        {% endfor %}
+    </tbody>
+</table>
+</div>
+{% endmacro %}
+
+{% macro table(rows, label_key, label_value, class) %}
+<div class="table-with-search-field">
+<table class="{{ class }}">
+    <thead>
+        <tr>
+            <th scope="col" class="key">{{ label_key }}</th>
+            <th scope="col">{{ label_value }}</th>
+        </tr>
+    </thead>
+    <tbody>
+        {% for row in rows %}
+            <tr>
+                <th scope="row">{{ row.key }}</th>
+                <td>{{ row.html|safe }}</td>
+            </tr>
+        {% endfor %}
+    </tbody>
+</table>
+</div>
+{% endmacro %}

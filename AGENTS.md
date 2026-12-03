@@ -7,7 +7,10 @@ and moves their checks from runtime to compile time.
 - Tracker: OpenTrack project SFR (team DEV). The project note
   "PRD : Symfony Rust, backend" is the product spec. Each story's acceptance
   checkboxes and "Dépendances" section are the contract.
-- Backend only: no Twig, Form, AssetMapper or Symfony UX.
+- Backend only: no Twig, Form, AssetMapper or Symfony UX. Two pages are
+  HTML: the web profiler (`framework/symfony-web-profiler`, askama
+  templates ported from the WebProfilerBundle) and the 404 page of
+  `symfony-error`.
 - No real users: no shims, no compatibility code, no migration of old formats.
 
 ## Stack
@@ -60,7 +63,7 @@ cargo test --workspace
 - Crates allowed without asking: tokio, axum, tower, tower-http, hyper, http,
   serde, serde_json, syn, quote, proc-macro2, thiserror, sea-orm,
   sea-orm-migration, clap, dotenvy, regex, tracing, tracing-subscriber,
-  tracing-appender, reqwest, lettre, redis, lapin, aws-sdk-sqs, aws-sdk-sesv2,
+  tracing-appender, askama, reqwest, lettre, redis, lapin, aws-sdk-sqs, aws-sdk-sesv2,
   croner, argon2, password-hash,
   bcrypt, subtle, tower-sessions, uuid, trybuild, linkme or inventory, and one
   date crate. Any other crate needs the owner's approval first.

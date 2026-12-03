@@ -1,0 +1,106 @@
+{% extends "Profiler/layout.html" %}
+
+{% block toolbar %}{% if p.fragments %}
+    {% let name = "config" %}
+    {% let status = "normal" %}
+    {% let link = true %}
+    {% let additional_classes = "sf-toolbar-block-right" %}
+    {% let accessible_label = "Config" %}
+    {% set icon %}
+        <span class="sf-toolbar-label">
+            {{ crate::icons::SYMFONY|safe }}
+        </span>
+        <span class="sf-toolbar-value">{{ c.version }}</span>
+    {% endset %}
+
+    {% set text %}
+        <div class="sf-toolbar-info-group">
+            <div class="sf-toolbar-info-piece">
+                <b>Profiler token</b>
+                <span>
+                        <a href="{{ p.base_url }}/_profiler/{{ p.token }}">{{ p.token }}</a>
+                </span>
+            </div>
+
+                <div class="sf-toolbar-info-piece">
+                    <b>Environment</b>
+                    <span>{{ c.env }}</span>
+                </div>
+
+                <div class="sf-toolbar-info-piece">
+                    <b>Debug</b>
+                    <span class="sf-toolbar-status sf-toolbar-status-{% if c.debug %}green{% else %}red{% endif %}">{% if c.debug %}enabled{% else %}disabled{% endif %}</span>
+                </div>
+        </div>
+
+        <div class="sf-toolbar-info-group">
+            <div class="sf-toolbar-info-piece sf-toolbar-info-php">
+                <b>Rust version</b>
+                <span>
+                    {{ c.rust_version }}
+                </span>
+            </div>
+
+            <div class="sf-toolbar-info-piece">
+                <b>Target</b>
+                <span>{{ c.target() }}</span>
+            </div>
+        </div>
+    {% endset %}
+
+    {% include "Profiler/toolbar_item.html" %}
+{% endif %}{% endblock %}
+
+{% block menu %}{% if p.fragments %}
+    <span class="label label-status-">
+        <span class="icon" aria-hidden="true">{{ crate::icons::CONFIG|safe }}</span>
+        <strong>Configuration</strong>
+    </span>
+{% endif %}{% endblock %}
+
+{% block panel %}
+    <h2>Symfony Configuration</h2>
+
+    <div class="metrics">
+        <div class="metric">
+            <span class="value">
+                {{ c.version }}
+            </span>
+            <span class="label">Symfony Rust version</span>
+        </div>
+
+            <div class="metric">
+                <span class="value">{{ c.env }}</span>
+                <span class="label">Environment</span>
+            </div>
+
+            <div class="metric">
+                <span class="value">{% if c.debug %}enabled{% else %}disabled{% endif %}</span>
+                <span class="label">Debug</span>
+            </div>
+    </div>
+
+    <h2>Rust Configuration</h2>
+
+    <div class="metrics">
+        <div class="metric">
+            <span class="value">{{ c.rust_version }}</span>
+            <span class="label">Rust version</span>
+        </div>
+
+        <div class="metric">
+            <span class="value">{{ c.bits }} <span class="unit">bits</span></span>
+            <span class="label">Architecture</span>
+        </div>
+
+        <div class="metric">
+            <span class="value">{{ c.os }}</span>
+            <span class="label">Operating system</span>
+        </div>
+
+        <div class="metric">
+            <span class="value">UTC</span>
+            <span class="label">Timezone</span>
+        </div>
+    </div>
+{% endblock %}

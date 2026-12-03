@@ -1,0 +1,185 @@
+{% extends "Profiler/layout.html" %}
+
+{% block head %}
+    {% if c.exception.is_some() %}
+        <style>
+            {{ crate::assets::EXCEPTION_CSS|safe }}
+        </style>
+    {% endif %}
+    {{ super() }}
+{% endblock %}
+
+{% block menu %}{% if p.fragments %}
+    <span class="label {% if c.exception.is_some() %}label-status-error{% else %}disabled{% endif %}">
+        <span class="icon" aria-hidden="true">{{ crate::icons::EXCEPTION|safe }}</span>
+        <strong>Exception</strong>
+        {% if c.exception.is_some() %}
+            <span class="count">
+                <span>1</span>
+            </span>
+        {% endif %}
+    </span>
+{% endif %}{% endblock %}
+
+{% block panel %}
+    <style>
+        .tab-navigation li { background: none; border: 0; font-size: 14px; }
+        .tab-navigation li.active { border-radius: 6px; }
+        .tab-navigation li.active .badge { background-color: var(--selected-badge-background); color: var(--selected-badge-color); }
+    </style>
+
+    <h2>Exceptions</h2>
+
+    {% if let Some(e) = c.exception %}
+        <div class="sf-reset">
+            <div class="exception-summary ">
+    <div class="exception-metadata">
+        <div class="container">
+            <h2 class="exception-hierarchy">
+                <a href="#trace-box-1"><abbr title="{{ e.class }}">{{ e.short_class() }}</abbr></a>
+            </h2>
+            <h2 class="exception-http">
+                HTTP {{ e.status_code }} <small>{{ e.status_text }}</small>
+            </h2>
+        </div>
+    </div>
+    <div class="exception-message-wrapper">
+        <div class="container">
+            <h1 class="break-long-words exception-message">{{ e.message }}</h1>
+            <div class="exception-illustration hidden-xs-down">
+                {{ crate::icons::EXCEPTION_ILLUSTRATION|safe }}
+            </div>
+        </div>
+    </div>
+</div>
+<div class="container">
+    <div class="sf-tabs">
+        <div class="tab">
+            <h3 class="tab-title">
+                    Exception
+            </h3>
+            <div class="tab-content">
+                <div class="trace trace-as-html" id="trace-box-1">
+    <div class="trace-details">
+        <div class="trace-head">
+            <div class="sf-toggle" data-toggle-selector="#trace-html-1" data-toggle-initial="display">
+                <span class="icon icon-close">{{ crate::icons::TOGGLE_CLOSE|safe }}</span>
+                <span class="icon icon-open">{{ crate::icons::TOGGLE_OPEN|safe }}</span>
+                    <h3 class="trace-class">
+                        {{ e.short_class() }}
+                    </h3>
+                    {% if !e.message.is_empty() %}
+                    <p class="break-long-words trace-message">{{ e.message }}</p>
+                    {% endif %}
+            </div>
+        </div>
+        <div id="trace-html-1" class="sf-toggle-content">
+            {% for line in e.trace %}
+            <div class="trace-line ">
+                <div class="trace-line-header break-long-words">
+                    <span class="block trace-file-path">
+            {% if let Some((path, number)) = crate::panels::exception::location(line) %}
+            in
+            <a>{{ crate::panels::exception::dir(path) }}<strong>{{ crate::panels::exception::file(path) }}</strong></a>
+            (line {{ number }})
+            {% else %}
+            {{ line }}
+            {% endif %}
+                    </span>
+                </div>
+            </div>
+            {% endfor %}
+        </div>
+    </div>
+</div>
+            </div>
+        </div>
+
+        <div class="tab">
+            <h3 class="tab-title">
+                Logs
+                {% if c.log_errors > 0 %}<span class="badge status-error">{{ c.log_errors }}</span>{% endif %}
+            </h3>
+
+            <div class="tab-content">
+                {% if c.logs.is_empty() %}
+                    <div class="empty">
+                        <p>No log messages</p>
+                    </div>
+                {% else %}
+<table class="logs" data-filter-level="Emergency,Alert,Critical,Error,Warning,Notice,Info,Debug" data-filters>
+    <thead>
+        <tr>
+            <th data-filter="level">Level</th>
+            <th data-filter="channel">Channel</th>
+            <th class="full-width">Message</th>
+        </tr>
+    </thead>
+
+    <tbody>
+    {% for log in c.logs %}
+        <tr class="status-{{ log.status }}" data-filter-level="{{ log.level_lower() }}" data-filter-channel="{{ log.channel }}">
+            <td class="text-small nowrap">
+                <span class="colored text-bold">{{ log.level }}</span>
+                <span class="text-muted newline">{{ log.time }}</span>
+            </td>
+            <td class="text-small text-bold nowrap">
+                {{ log.channel }}
+            </td>
+            <td>
+                {{ log.message }}
+                {% if let Some(context) = log.context %}
+                <pre class="text-muted prewrap m-t-5">{{ context }}</pre>
+                {% endif %}
+            </td>
+        </tr>
+    {% endfor %}
+    </tbody>
+</table>
+                {% endif %}
+            </div>
+        </div>
+
+        <div class="tab">
+            <h3 class="tab-title">
+                    Stack Trace
+            </h3>
+
+            <div class="tab-content">
+<table class="trace trace-as-text">
+    <thead class="trace-head">
+        <tr>
+            <th class="sf-toggle" data-toggle-selector="#trace-text-1" data-toggle-initial="display">
+                <div class="trace-class">
+                    {{ e.short_class() }}
+                    <span class="icon icon-close">{{ crate::icons::TOGGLE_CLOSE|safe }}</span>
+                    <span class="icon icon-open">{{ crate::icons::TOGGLE_OPEN|safe }}</span>
+                </div>
+            </th>
+        </tr>
+    </thead>
+
+    <tbody id="trace-text-1">
+        <tr>
+            <td>
+                <pre class="stacktrace">
+{{ e.class }}:
+{% if !e.message.is_empty() %}{{ e.message }}
+{% endif %}{% for line in e.trace %}
+  at {{ line }}{% endfor %}
+                </pre>
+            </td>
+        </tr>
+    </tbody>
+</table>
+            </div>
+        </div>
+    </div>
+</div>
+        </div>
+    {% else %}
+        <div class="empty empty-panel">
+            <p>No exception was thrown and caught.</p>
+        </div>
+    {% endif %}
+{% endblock %}

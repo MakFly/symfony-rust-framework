@@ -1,0 +1,188 @@
+{# Symfony form panel with no collected data, as WebProfilerBundle 8.1.12 renders it. #}
+{% extends "Profiler/layout.html" %}
+
+{% block head %}
+    {{ super() }}
+    <style>
+        .form-type-class {
+            font-size: var(--font-size-body);
+            display: flex;
+            margin: 0 0 15px;
+        }
+        .form-type-class-label {
+            margin-right: 4px;
+        }
+        .form-type-class pre.sf-dump {
+            font-family: var(--font-family-system) !important;
+            font-size: var(--font-size-body) !important;
+            margin-left: 5px;
+        }
+        .form-type-class .sf-dump .sf-dump-str {
+            color: var(--color-link) !important;
+            text-decoration: underline;
+        }
+        .form-type-class .sf-dump .sf-dump-str:hover {
+            text-decoration: none;
+        }
+
+        .sf-profiler-form-col-property { width: 180px; }
+
+        .tree-wrapper { display: flex; gap: 0; }
+
+        #tree-menu {
+            padding-right: 10px;
+            width: 220px;
+        }
+        #tree-menu ul {
+            list-style: none;
+            margin: 0;
+            padding-left: 0;
+        }
+        #tree-menu li {
+            margin: 0;
+            padding: 0;
+            width: 100%;
+        }
+        #tree-menu .empty {
+            border: 0;
+            box-shadow: none !important;
+            padding: 0;
+        }
+        #tree-details-container {
+            border-left: 1px solid var(--table-border-color);
+            padding-left: 20px;
+            flex: 1;
+            min-width: 0;
+        }
+        .tree-details {
+            padding-bottom: 40px;
+        }
+        .tree-details h3 {
+            font-size: 18px;
+            position: relative;
+        }
+
+        .toggle-icon {
+            display: inline-block;
+        }
+        .closed .toggle-icon, .closed.toggle-icon {
+        }
+
+        .tree .tree-inner {
+            cursor: pointer;
+            padding: 5px 7px 5px 22px;
+            position: relative;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            display: flex;
+            align-items: center;
+        }
+        .tree .toggle-button {
+            width: 16px;
+            height: 16px;
+            margin-left: -18px;
+            display: inline-grid;
+            place-content: center;
+            background: none;
+            border: none;
+            transition: transform 200ms;
+        }
+        .tree .toggle-button.closed svg {
+            transform: rotate(-90deg);
+        }
+        .tree .toggle-button svg {
+            transform: rotate(0deg);
+            width: 16px;
+            height: 16px;
+        }
+        .tree .toggle-icon.empty {
+            width: 5px;
+            height: 5px;
+            position: absolute;
+            top: 50%;
+            margin-top: -2px;
+            margin-left: -13px;
+        }
+        .tree .tree-inner {
+            border-radius: 4px;
+        }
+        .tree ul ul .tree-inner {
+            padding-left: 32px;
+        }
+        .tree ul ul ul .tree-inner {
+            padding-left: 48px;
+        }
+        .tree ul ul ul ul .tree-inner {
+            padding-left: 64px;
+        }
+        .tree ul ul ul ul ul .tree-inner {
+            padding-left: 72px;
+        }
+        .tree .tree-inner:hover {
+            background: var(--gray-200);
+        }
+        .tree .tree-inner.active, .tree .tree-inner.active:hover {
+            background: var(--tree-active-background);
+            font-weight: bold;
+        }
+        .tree-details .toggle-icon {
+            width: 16px;
+            height: 16px;
+            /* vertically center the button */
+            position: absolute;
+            top: 50%;
+            margin-top: -9px;
+            margin-left: 6px;
+        }
+        .badge-error {
+            background: var(--background-error);
+            color: var(--base-0, #FFF);
+            padding: 1px 4px;
+            font-size: 10px;
+            font-weight: bold;
+            vertical-align: middle;
+        }
+        .has-error {
+            color: var(--color-error);
+        }
+        .errors h3 {
+            color: var(--color-error);
+        }
+        .errors th {
+            background: var(--background-error);
+            color: var(--base-0, #FFF);
+        }
+        .errors .toggle-icon {
+            background-color: var(--background-error);
+        }
+        h3 a, h3 a:hover, h3 a:focus {
+            color: inherit;
+            text-decoration: inherit;
+        }
+    </style>
+{% endblock %}
+
+{% block menu %}{% if p.fragments %}    <span class="label label-status- disabled">
+        <span class="icon" aria-hidden="true"><svg xmlns="http://www.w3.org/2000/svg" data-icon-name="icon-tabler-forms" width="24" height="24" viewBox="0 0 24 24" stroke-width="1.5" stroke="currentColor" fill="none" stroke-linecap="round" stroke-linejoin="round" role="img">
+    <title>Cache</title>
+    <path stroke="none" d="M0 0h24v24H0z" fill="none"></path>
+    <path d="M12 3a3 3 0 0 0 -3 3v12a3 3 0 0 0 3 3"></path>
+    <path d="M6 3a3 3 0 0 1 3 3v12a3 3 0 0 1 -3 3"></path>
+    <path d="M13 7h7a1 1 0 0 1 1 1v8a1 1 0 0 1 -1 1h-7"></path>
+    <path d="M5 7h-1a1 1 0 0 0 -1 1v8a1 1 0 0 0 1 1h1"></path>
+    <path d="M17 12h.01"></path>
+    <path d="M13 12h.01"></path>
+</svg>
+</span>
+        <strong>Forms</strong>
+            </span>
+{% endif %}{% endblock %}
+
+{% block panel %}
+
+                            <h2>Forms</h2>
+
+            <div class="empty empty-panel">
+            <p>No forms were submitted.</p>
+        </div>
+{% endblock %}

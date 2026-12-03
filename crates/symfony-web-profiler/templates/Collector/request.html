@@ -1,0 +1,243 @@
+{% extends "Profiler/layout.html" %}
+{% import "Profiler/bag.html" as bags %}
+
+{% block head %}
+    {{ super() }}
+
+    <style>
+        .empty-query-post-files {
+            display: flex;
+            justify-content: space-between;
+        }
+        .empty-query-post-files > div {
+            flex: 1;
+        }
+        .empty-query-post-files > div + div {
+            margin-left: 30px;
+        }
+        .empty-query-post-files h3 {
+            margin-top: 0;
+        }
+        .empty-query-post-files .empty {
+            margin-bottom: 0;
+        }
+        .sf-profiler-request-scrollable {
+            max-height: 500px;
+            overflow-y: auto;
+        }
+    </style>
+{% endblock %}
+
+{% block toolbar %}{% if p.fragments %}
+    {% let name = "request" %}
+    {% let status = "normal" %}
+    {% let link = true %}
+    {% let additional_classes = "" %}
+    {% let accessible_label = "Request" %}
+    {% set icon %}
+        <span class="sf-toolbar-status sf-toolbar-status-{{ c.status_color() }}">{{ c.status_code }}</span>
+        {% if let Some(route) = c.route %}
+            <span class="sf-toolbar-label">{% if c.method != "GET" %}{{ c.method }}{% endif %} @</span>
+            <span class="sf-toolbar-value sf-toolbar-info-piece-additional">{{ route }}</span>
+        {% endif %}
+    {% endset %}
+
+    {% set text %}
+        <div class="sf-toolbar-info-group">
+            <div class="sf-toolbar-info-piece">
+                <b>HTTP status</b>
+                <span>{{ c.status_code }} {{ c.status_text }}</span>
+            </div>
+
+            {% if c.method != "GET" -%}
+                <div class="sf-toolbar-info-piece">
+                    <b>Method</b>
+                    <span>{{ c.method }}</span>
+                </div>
+            {%- endif %}
+
+            <div class="sf-toolbar-info-piece">
+                <b>Controller</b>
+                <span>{{ c.handler_html()|safe }}</span>
+            </div>
+
+            <div class="sf-toolbar-info-piece">
+                <b>Route name</b>
+                <span>{{ c.route.as_deref().unwrap_or("n/a") }}</span>
+            </div>
+
+            <div class="sf-toolbar-info-piece">
+                <b>Has session</b>
+                <span>no</span>
+            </div>
+
+            <div class="sf-toolbar-info-piece">
+                <b>Stateless check</b>
+                <span>no</span>
+            </div>
+        </div>
+    {% endset %}
+
+    {% include "Profiler/toolbar_item.html" %}
+{% endif %}{% endblock %}
+
+{% block menu %}{% if p.fragments %}
+    <span class="label">
+        <span class="icon" aria-hidden="true">{{ crate::icons::REQUEST|safe }}</span>
+        <strong>Request / Response</strong>
+    </span>
+{% endif %}{% endblock %}
+
+{% block panel %}
+    <h2>
+        {% if c.handler.is_some() %}{{ c.handler_html()|safe }}{% else %}Request / Response{% endif %}
+    </h2>
+
+    <div class="sf-tabs">
+        <div class="tab">
+            <h3 class="tab-title">Request</h3>
+
+            <div class="tab-content">
+                {% if c.query.is_empty() %}
+                    <div class="empty-query-post-files">
+                        <div>
+                            <h3>GET Parameters</h3>
+                            <div class="empty"><p>None</p></div>
+                        </div>
+                        <div>
+                            <h3>POST Parameters</h3>
+                            <div class="empty"><p>None</p></div>
+                        </div>
+                        <div>
+                            <h3>Uploaded Files</h3>
+                            <div class="empty"><p>None</p></div>
+                        </div>
+                    </div>
+                {% else %}
+                    <h3>GET Parameters</h3>
+
+                    {% call bags::bag(c.query, "Key", "Value", "") %}{% endcall %}
+
+                    <h3>POST Parameters</h3>
+
+                    <div class="empty">
+                        <p>No POST parameters</p>
+                    </div>
+
+                    <h3>Uploaded Files</h3>
+
+                    <div class="empty">
+                        <p>No uploaded files</p>
+                    </div>
+                {% endif %}
+
+                <h3>Request Attributes</h3>
+
+                {% if c.attributes.is_empty() %}
+                    <div class="empty">
+                        <p>No request attributes</p>
+                    </div>
+                {% else %}
+                    {% call bags::bag(c.attributes, "Key", "Value", "") %}{% endcall %}
+                {% endif %}
+
+                <h3>Request Headers</h3>
+                {% call bags::bag(c.request_headers, "Header", "Value", "") %}{% endcall %}
+
+                <h3>Request Content</h3>
+
+                <div class="empty">
+                    <p>No request content</p>
+                </div>
+            </div>
+        </div>
+
+        <div class="tab">
+            <h3 class="tab-title">Response</h3>
+
+            <div class="tab-content">
+                <h3>Response Headers</h3>
+
+                {% call bags::bag(c.response_headers, "Header", "Value", "") %}{% endcall %}
+            </div>
+        </div>
+
+        <div class="tab disabled">
+            <h3 class="tab-title">Cookies</h3>
+
+            <div class="tab-content">
+                <h3>Request Cookies</h3>
+
+                <div class="empty">
+                    <p>No request cookies</p>
+                </div>
+
+                <h3>Response Cookies</h3>
+
+                <div class="empty">
+                    <p>No response cookies</p>
+                </div>
+            </div>
+        </div>
+
+        <div class="tab disabled">
+            <h3 class="tab-title">Session</h3>
+
+            <div class="tab-content">
+                <h3>Session Metadata</h3>
+
+                <div class="empty">
+                    <p>No session metadata</p>
+                </div>
+
+                <h3>Session Attributes</h3>
+
+                <div class="empty">
+                    <p>No session attributes</p>
+                </div>
+
+                <h3>Session Usage</h3>
+
+                <div class="metrics">
+                    <div class="metric">
+                        <span class="value">0</span>
+                        <span class="label">Usages</span>
+                    </div>
+
+                    <div class="metric">
+                        <span class="value">{{ crate::icons::NO|safe }}</span>
+                        <span class="label">Stateless check enabled</span>
+                    </div>
+                </div>
+
+                <div class="empty">
+                    <p>Session not used.</p>
+                </div>
+            </div>
+        </div>
+
+        <div class="tab disabled">
+            <h3 class="tab-title">Flashes</h3>
+
+            <div class="tab-content">
+                <h3>Flashes</h3>
+
+                <div class="empty">
+                    <p>No flash messages were created.</p>
+                </div>
+            </div>
+        </div>
+
+        <div class="tab">
+            <h3 class="tab-title">Server Parameters</h3>
+            <div class="tab-content">
+                <h3>Server Parameters</h3>
+                <h4>Defined in .env</h4>
+                {% call bags::bag(c.dotenv, "Key", "Value", "") %}{% endcall %}
+
+                <h4>Defined as regular env variables</h4>
+                {% call bags::table(c.server, "Key", "Value", "") %}{% endcall %}
+            </div>
+        </div>
+    </div>
+{% endblock %}

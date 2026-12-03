@@ -349,3 +349,24 @@ async fn the_error_is_recorded_even_when_a_listener_answers_it_first() {
     assert_eq!(exception.message, "disk full");
     assert_eq!(exception.status_code, 503);
 }
+
+/// As Symfony's `Request::getUri()`: the profile's URL is absolute, its host
+/// from the `Host` header.
+#[tokio::test]
+async fn profile_url_is_absolute() {
+    let storage = Arc::new(FileProfilerStorage::new(temp_dir("absolute-url")));
+    let request = Request::builder()
+        .uri("/page?x=1")
+        .header("host", "127.0.0.1:8000")
+        .body(Body::empty())
+        .unwrap();
+    let response = kernel(storage).oneshot(request).await.unwrap();
+    let handle = response
+        .extensions()
+        .get::<ProfileHandle>()
+        .unwrap()
+        .clone();
+    drop(response);
+    let profile = handle.profile().await.unwrap();
+    assert_eq!(profile.url(), "http://127.0.0.1:8000/page?x=1");
+}

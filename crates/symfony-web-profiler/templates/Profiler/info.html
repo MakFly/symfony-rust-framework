@@ -1,0 +1,14 @@
+{% extends "Profiler/layout.html" %}
+
+{% block summary %}
+    <div class="status status-error">
+        <div class="container">
+            <h2>Error</h2>
+        </div>
+    </div>
+{% endblock %}
+
+{% block panel %}
+    <h2>{{ title }}</h2>
+    <p>{{ message }}</p>
+{% endblock %}

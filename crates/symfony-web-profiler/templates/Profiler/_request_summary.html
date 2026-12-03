@@ -1,0 +1,50 @@
+<div class="status {{ summary.css_class() }}">
+    {% if summary.status_code > 399 %}
+        <p class="status-error-details">
+            <span class="icon">{{ crate::icons::ALERT_CIRCLE|safe }}</span>
+            <span class="status-response-status-code">Error {{ summary.status_code }}</span>
+            <span class="status-response-status-text">{{ summary.status_text }}</span>
+        </p>
+    {% endif %}
+
+    <h2>
+        <span class="status-request-method">
+            {{ summary.method }}
+        </span>
+
+        {% if summary.method == "GET" || summary.method == "HEAD" %}
+            <a href="{{ summary.url }}">{{ summary.title() }}</a>
+        {% else %}
+            {{ summary.title() }}
+        {% endif %}
+    </h2>
+
+    <dl class="metadata">
+        {% if summary.status_code < 400 %}
+            <dt>Response</dt>
+            <dd>
+                <span class="status-response-status-code">{{ summary.status_code }}</span>
+                <span class="status-response-status-text">{{ summary.status_text }}</span>
+            </dd>
+        {% endif %}
+
+        {% if let Some(referer) = summary.referer %}
+            <dt>Referer</dt>
+            <dd>
+                <span class="icon icon-referer">{{ crate::icons::REFERRER|safe }}</span>
+                <a href="{{ referer }}" class="referer">Browse referrer URL</a>
+            </dd>
+        {% endif %}
+
+        <dt>IP</dt>
+        <dd>
+            <a href="/_profiler/?limit=10&amp;ip={{ summary.ip }}">{{ summary.ip }}</a>
+        </dd>
+
+        <dt>Profiled on</dt>
+        <dd><time data-convert-to-user-timezone data-render-as-datetime datetime="{{ summary.time.iso8601() }}">{{ summary.time.rfc2822() }}</time></dd>
+
+        <dt>Token</dt>
+        <dd>{{ summary.token }}</dd>
+    </dl>
+</div>

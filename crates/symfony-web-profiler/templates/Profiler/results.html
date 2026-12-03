@@ -1,0 +1,127 @@
+{% extends "Profiler/layout.html" %}
+
+{% block head %}
+    {{ super() }}
+
+    <style>
+        #search-results td {
+            font-family: var(--font-family-system);
+            vertical-align: middle;
+        }
+
+        #search-results .sf-search {
+            visibility: hidden;
+            margin-left: 2px;
+        }
+        #search-results tr:hover .sf-search {
+            visibility: visible;
+        }
+        #search-results .sf-search svg {
+            stroke-width: 3;
+        }
+        #search-results .status-with-indicator {
+            position: relative;
+            display: inline-block;
+            padding-right: 20px;
+        }
+        #search-results .error-indicator {
+            position: absolute;
+            right: -10px;
+            top: 50%;
+            transform: translateY(-50%);
+            display: flex;
+            padding: 3px 4px;
+        }
+        #search-results .error-indicator svg {
+            width: 18px;
+            height: 18px;
+        }
+    </style>
+{% endblock %}
+
+{% block summary %}
+    <div class="status">
+        <h2>Profile Search</h2>
+    </div>
+{% endblock %}
+
+{% block sidebar_shortcuts_links %}
+    {{ super() }}
+    {% include "Profiler/search.html" %}
+{% endblock %}
+
+{% block panel %}
+    <div class="sf-tabs" data-processed="true">
+        <div class="tab-navigation" role="tablist">
+            <button class="tab-control {% if !commands %}active{% endif %}" role="tab" {% if !commands %}aria-selected="true"{% else %}tabindex="-1"{% endif %} >
+                <a href="/_profiler/?limit=10">
+                    HTTP Requests
+                </a>
+            </button>
+            <button class="tab-control {% if commands %}active{% endif %}" role="tab" {% if commands %}aria-selected="true"{% else %}tabindex="-1"{% endif %}>
+                <a href="/_profiler/?limit=10&amp;type=command">
+                    Console Commands
+                </a>
+            </button>
+        </div>
+    </div>
+
+    <h2>{% if results.is_empty() %}No{% else %}{{ results.len() }}{% endif %} results found</h2>
+
+    {% if !results.is_empty() %}
+        <table id="search-results">
+            <thead>
+                <tr>
+                    <th scope="col" class="text-center">
+                            Status
+                    </th>
+                    <th scope="col">
+                            IP
+                    </th>
+                    <th scope="col">
+                            Method
+                    </th>
+                    <th scope="col">
+                            URL
+                    </th>
+                    <th scope="col">Time</th>
+                    <th scope="col">Token</th>
+                </tr>
+            </thead>
+            <tbody>
+                {% for result in results %}
+                    <tr>
+                        <td class="text-center">
+                            <span class="status-with-indicator">
+                                <span class="label {{ result.css_class() }}">{{ result.status_code }}</span>
+                            </span>
+                        </td>
+                        <td>
+                            <span class="nowrap">{{ result.ip }} </span>
+                        </td>
+                        <td>
+                            <span class="nowrap">{{ result.method }} </span>
+                        </td>
+                        <td class="break-long-words">
+                            {{ result.url }}
+                        </td>
+                        <td class="text-small">
+                            <time data-convert-to-user-timezone data-render-as-date datetime="{{ result.time.iso8601() }}">
+                                {{ result.time.day_month_year() }}
+                            </time>
+                            <time class="newline" data-convert-to-user-timezone data-render-as-time datetime="{{ result.time.iso8601() }}">
+                                {{ result.time.time_of_day() }}
+                            </time>
+                        </td>
+                        <td class="nowrap"><a href="/_profiler/{{ result.token }}">{{ result.token }}</a></td>
+                    </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    {% else %}
+        <div class="empty empty-panel">
+            <p>The query returned no result.</p>
+        </div>
+    {% endif %}
+
+{% endblock %}

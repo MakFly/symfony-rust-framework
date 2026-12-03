@@ -6,9 +6,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use axum::Router;
-#[cfg(feature = "monolog")]
 use axum::extract::Request;
-#[cfg(feature = "monolog")]
 use axum::middleware::Next;
 #[cfg(feature = "monolog")]
 use axum::response::Response;
@@ -151,6 +149,20 @@ impl<C: AppContainer> Kernel<C> {
     ) -> Result<Self, ConfigError> {
         let container = Arc::new(C::build_with(&env, overrides)?);
         let route_table = routes.debug_router();
+        // The Routing panel's matching logs list the application's routes.
+        #[cfg(feature = "profiler")]
+        let route_entries: Vec<symfony_web_profiler::RouteEntry> = routes
+            .infos()
+            .map(|info| symfony_web_profiler::RouteEntry {
+                name: info.name.to_owned(),
+                methods: info
+                    .methods
+                    .iter()
+                    .map(|method| (*method).to_owned())
+                    .collect(),
+                path: info.path.to_owned(),
+            })
+            .collect();
         let router = with_error_handling(routes.with_state(Arc::clone(&container)), env.debug());
         #[cfg(feature = "profiler")]
         let profiles = Arc::new(FileProfilerStorage::new(profiler_dir(&env)));
@@ -179,10 +191,51 @@ impl<C: AppContainer> Kernel<C> {
             }
             let kernel = HttpKernel::new(router, dispatcher).with_stopwatch(stopwatch);
             terminations = Some(kernel.terminations());
+            // The profiler's own pages are served outside the kernel, so
+            // they are not profiled (Symfony's controller disables the
+            // profiler).
+            #[cfg(feature = "profiler")]
+            {
+                symfony_web_profiler::WebProfiler::new(profiles.clone())
+                    .with_routes(route_entries)
+                    .with_app(
+                        env.app_env().as_str(),
+                        env.debug(),
+                        env!("CARGO_PKG_VERSION"),
+                    )
+                    .router()
+                    .fallback_service(kernel)
+                    // The debug toolbar in each profiled HTML page.
+                    .layer(axum::middleware::from_fn(
+                        |request: Request, next: Next| async move {
+                            let headers = request.headers().clone();
+                            let response = next.run(request).await;
+                            symfony_web_profiler::WebProfiler::inject_toolbar(&headers, response)
+                                .await
+                        },
+                    ))
+            }
+            #[cfg(not(feature = "profiler"))]
             Router::new().fallback_service(kernel)
         } else {
             router
         };
+        // An unmatched route's bare 404 becomes the 404 page (HTML for a
+        // browser, a problem otherwise), outside the HTTP kernel so the
+        // page can link the request's profile.
+        let not_found = Arc::new(not_found_page(env.debug()));
+        let router = router.layer(axum::middleware::from_fn(
+            move |request: Request, next: Next| {
+                let page = Arc::clone(&not_found);
+                async move {
+                    let method = request.method().clone();
+                    let path = request.uri().path().to_owned();
+                    let headers = request.headers().clone();
+                    let response = next.run(request).await;
+                    page.respond(&method, &path, &headers, response)
+                }
+            },
+        ));
         // Outermost: the request span encloses the whole request, the
         // stopwatch kernel included.
         #[cfg(feature = "monolog")]
@@ -296,6 +349,17 @@ impl<C: AppContainer> Kernel<C> {
             application = application.register(Arc::clone(command))?;
         }
         Ok(application)
+    }
+}
+
+/// The framework's 404 page, or the application's own
+/// `templates/error404.html` when it has one (Symfony's
+/// `templates/bundles/TwigBundle/Exception/error404.html.twig`).
+fn not_found_page(debug: bool) -> symfony_error::NotFoundPage {
+    let page = symfony_error::NotFoundPage::new(debug);
+    match std::fs::read_to_string("templates/error404.html") {
+        Ok(html) => page.with_custom(html),
+        Err(_) => page,
     }
 }
 

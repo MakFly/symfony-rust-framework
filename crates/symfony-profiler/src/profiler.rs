@@ -129,7 +129,7 @@ impl Profiler {
                 .get::<ConnectInfo<SocketAddr>>()
                 .map(|ConnectInfo(address)| address.ip().to_string()),
             method: request.method.to_string(),
-            url: request.uri.to_string(),
+            url: absolute_url(request),
             time: self
                 .clock
                 .now()
@@ -305,5 +305,25 @@ impl Listener for ProfilerListener<KernelTerminate> {
                     .await;
             }
         })
+    }
+}
+
+/// The request's absolute URL, as Symfony's `Request::getUri()`: a server
+/// request's URI is only its path and query, the host comes from `Host`.
+fn absolute_url(request: &request::Parts) -> String {
+    if request.uri.authority().is_some() {
+        return request.uri.to_string();
+    }
+    let host = request
+        .headers
+        .get(axum::http::header::HOST)
+        .and_then(|host| host.to_str().ok());
+    let path = request
+        .uri
+        .path_and_query()
+        .map_or("/", |path| path.as_str());
+    match host {
+        Some(host) => format!("http://{host}{path}"),
+        None => path.to_owned(),
     }
 }

@@ -124,14 +124,18 @@ pub fn with_error_handling(app: Router, debug: bool) -> Router {
 
 /// Serves `app` until `shutdown` resolves. The listener is then closed, so
 /// new connections are refused, and the call returns once every request in
-/// flight has completed.
+/// flight has completed. Each request carries its client's address
+/// (`ConnectInfo<SocketAddr>`), Symfony's `REMOTE_ADDR`.
 pub async fn serve<F>(listener: TcpListener, app: Router, shutdown: F) -> io::Result<()>
 where
     F: Future<Output = ()> + Send + 'static,
 {
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown)
-        .await
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown)
+    .await
 }
 
 /// Registers the SIGTERM and SIGINT (Ctrl-C) handlers now and returns a
