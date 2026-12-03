@@ -384,13 +384,19 @@ pub fn route_prefix(attr: TokenStream, item: TokenStream) -> TokenStream {
     quote!(#module).into()
 }
 
-/// `#[name]` alone, or `#[symfony_routing::name]` for the macro's own names.
-/// Other paths ending in `name` (`#[tokio::main]`) belong to other crates.
+/// `#[name]` alone, `#[symfony_routing::name]`, or `#[symfony::routing::name]`
+/// through the `symfony` facade, for the macro's own names. Other paths
+/// ending in `name` (`#[tokio::main]`) belong to other crates.
 fn is_named(attr: &syn::Attribute, name: &str) -> bool {
-    let segments = &attr.path().segments;
-    match segments.len() {
-        1 => segments[0].ident == name,
-        2 => segments[0].ident == "symfony_routing" && segments[1].ident == name,
+    let segments: Vec<String> = attr
+        .path()
+        .segments
+        .iter()
+        .map(|segment| segment.ident.to_string())
+        .collect();
+    let segments: Vec<&str> = segments.iter().map(String::as_str).collect();
+    match segments.as_slice() {
+        [last] | ["symfony_routing", last] | ["symfony", "routing", last] => *last == name,
         _ => false,
     }
 }
@@ -749,4 +755,37 @@ fn runtime() -> proc_macro2::TokenStream {
     symfony_container_codegen::component_path("symfony-routing")
         .parse()
         .expect("a crate path is a token stream")
+}
+
+#[cfg(test)]
+mod tests {
+    use syn::parse::Parser;
+
+    use super::is_named;
+
+    fn attr(source: &str) -> syn::Attribute {
+        syn::Attribute::parse_outer
+            .parse_str(source)
+            .expect("an attribute")
+            .remove(0)
+    }
+
+    #[test]
+    fn route_attributes_are_recognised_under_every_path_the_crates_give() {
+        for source in [
+            "#[route(GET, \"/\")]",
+            "#[symfony_routing::route(GET, \"/\")]",
+            "#[symfony::routing::route(GET, \"/\")]",
+            "#[::symfony::routing::route(GET, \"/\")]",
+        ] {
+            assert!(is_named(&attr(source), "route"), "{source}");
+        }
+        for source in [
+            "#[other::route]",
+            "#[symfony::route]",
+            "#[symfony::routing::get]",
+        ] {
+            assert!(!is_named(&attr(source), "route"), "{source}");
+        }
+    }
 }

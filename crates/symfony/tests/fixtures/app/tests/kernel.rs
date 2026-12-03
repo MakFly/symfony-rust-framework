@@ -44,6 +44,21 @@ fn dyn_clock_is_the_native_clock_by_default() {
     assert!(drift < Duration::from_secs(60), "{drift:?}");
 }
 
+fn plain_app() -> Router {
+    kernel("1", &Overrides::new()).router()
+}
+
+#[symfony::test(app = plain_app)]
+async fn fully_qualified_route_prefix_applies_to_its_routes(client: Client) {
+    let response = client.request(Method::GET, "/api/ping").await;
+    response.assert_response_is_successful();
+    assert_eq!(response.text(), "pong");
+    client
+        .request(Method::GET, "/ping")
+        .await
+        .assert_response_status_code_same(404);
+}
+
 fn mocked_app() -> Router {
     kernel("1", &mock_clock()).router()
 }

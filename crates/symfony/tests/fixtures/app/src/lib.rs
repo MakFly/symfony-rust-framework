@@ -64,6 +64,15 @@ pub async fn fail() -> Result<String, symfony::error::Error> {
     Err(std::io::Error::other("the database rejected the password").into())
 }
 
+/// Attributes written with their full path through the facade.
+#[symfony::routing::route_prefix("/api")]
+pub mod api {
+    #[symfony::routing::route(GET, "/ping", name = "api_ping")]
+    pub async fn ping() -> &'static str {
+        "pong"
+    }
+}
+
 pub fn routes() -> Routes<Arc<Container>> {
-    routes![now, fail]
+    routes![now, fail, api::ping]
 }
