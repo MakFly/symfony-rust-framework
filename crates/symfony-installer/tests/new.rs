@@ -124,11 +124,17 @@ fn skeleton_follows_the_symfony_layout() {
         "{manifest}"
     );
     assert!(!project.join("src/main.rs").exists() && !project.join("src/bin").exists());
-    // The generator writes the `.env`; the skeleton ships none.
-    assert!(
-        !Path::new(symfony_installer::SKELETON_DIR)
-            .join(".env")
-            .exists()
+    // The application alone: the framework and the repository's own files
+    // stay in the repository.
+    for repository_only in ["framework", "scripts", "CLAUDE.md"] {
+        assert!(
+            !project.join(repository_only).exists(),
+            "{repository_only} was copied"
+        );
+    }
+    assert_eq!(
+        read(&project.join("AGENTS.md")),
+        symfony_installer::PROJECT_AGENTS
     );
     let gitignore = read(&project.join(".gitignore"));
     assert!(
@@ -137,10 +143,11 @@ fn skeleton_follows_the_symfony_layout() {
     );
 }
 
-/// The text of `manifest` from `[profile.dev]` to the end.
+/// The text of `manifest` from `[profile.dev]` to `[workspace]`.
 fn profile_dev(manifest: &str) -> &str {
     let start = manifest.find("[profile.dev]").expect("a [profile.dev]");
-    &manifest[start..]
+    let end = manifest.find("\n[workspace]\n").expect("a [workspace]");
+    &manifest[start..end]
 }
 
 #[test]
@@ -170,6 +177,12 @@ fn generated_project_is_named_and_builds_with_clippy_clean() {
     // `APP_DEBUG` follows `APP_ENV`, so `prod` alone turns debug off.
     assert_eq!(read(&project().join(".env")), "APP_ENV=dev\n");
     assert!(!manifest.contains("name = \"skeleton\""), "{manifest}");
+    // A workspace of its own, without the framework's members.
+    assert!(manifest.ends_with("\n[workspace]\n"), "{manifest}");
+    assert!(
+        !manifest.contains("members") && !manifest.contains("[workspace."),
+        "{manifest}"
+    );
     assert_success(&cargo(&["build"], &[]), "cargo build");
     assert_success(
         &cargo(&["clippy", "--all-targets"], &["-D", "warnings"]),
@@ -193,7 +206,8 @@ fn new_refuses_an_existing_directory() {
     assert_eq!(read(&existing.join("keep.txt")), "mine");
 }
 
-/// A copy of `skeleton/` under `dir`, with local files a developer left.
+/// A project generated under `dir`, used as a skeleton, with local files a
+/// developer left.
 fn skeleton_with_local_files(dir: &Path) -> PathBuf {
     let skeleton = dir.join("skeleton");
     if dir.exists() {

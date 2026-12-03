@@ -13,14 +13,14 @@
 //! - every listed case exists, its source and frozen message are non-empty,
 //!   and a test of its crate runs it;
 //! - at least [`MINIMUM`] guarantees are listed (the PRD indicator);
-//! - every frozen case found under `crates/` is listed exactly once, either
+//! - every frozen case found under `framework/` is listed exactly once, either
 //!   in [`GUARANTEES`] or in [`EXTRAS`], so a new case cannot go unaccounted.
 //!
 //! To add a guarantee (when a story with a "ne compile pas" criterion lands):
 //! 1. freeze the case in its crate, run by a test of that crate: a
 //!    `trybuild::TestCases::compile_fail("tests/ui/...")` glob for a
 //!    `trybuild` case, an `assert_frozen("<fixture>")` call in
-//!    `crates/symfony-container/tests/fixtures.rs` for a build-script fixture;
+//!    `framework/symfony-container/tests/fixtures.rs` for a build-script fixture;
 //! 2. add one [`Guarantee`] below per case, in story order, with the story id,
 //!    the promise, where it is stated ([`Basis`]) and the case path relative
 //!    to the workspace root;
@@ -104,20 +104,20 @@ const SECRET: &str = "commit 224042c (DEV-SFR-3): Secret values are never printe
 const ROUTE_NAME: &str =
     "commit 4018320 (DEV-SFR-6): a duplicate route name in the route table fails to compile";
 const ROUTE_NAME_CRATE: &str =
-    "crates/symfony-routing/src/lib.rs: two routes of the same name in one crate do not compile";
+    "framework/symfony-routing/src/lib.rs: two routes of the same name in one crate do not compile";
 const MALFORMED_ROUTE: &str =
-    "crates/symfony-routing-macros/src/lib.rs: a malformed route does not compile";
+    "framework/symfony-routing-macros/src/lib.rs: a malformed route does not compile";
 const URL_PARAMS: &str =
     "commit b8c37b9 (DEV-SFR-7): a missing or mistyped path! parameter fails to compile";
-const URL_UNKNOWN: &str = "crates/symfony-routing/src/lib.rs: a path! parameter that is not a placeholder does not compile";
+const URL_UNKNOWN: &str = "framework/symfony-routing/src/lib.rs: a path! parameter that is not a placeholder does not compile";
 const NON_EVENT: &str =
     "commit 383f0fe (DEV-SFR-9): a listener on a non-event type fails to compile";
 const GRAPH: &str =
     "commit 9451ac1 (DEV-SFR-13): a missing service, a cycle or a scope widening fails cargo build";
 const GRAPH_DOC: &str =
-    "crates/symfony-container-codegen/src/lib.rs: an invalid graph becomes a compile_error!";
-const NOT_A_SERVICE: &str = "crates/symfony-container-macros/src/lib.rs: a field whose type is not a service fails to compile";
-const PROVIDE: &str = "crates/symfony-container/src/lib.rs: get::<T>() only compiles when T is a service they provide";
+    "framework/symfony-container-codegen/src/lib.rs: an invalid graph becomes a compile_error!";
+const NOT_A_SERVICE: &str = "framework/symfony-container-macros/src/lib.rs: a field whose type is not a service fails to compile";
+const PROVIDE: &str = "framework/symfony-container/src/lib.rs: get::<T>() only compiles when T is a service they provide";
 const AMBIGUOUS_ALIAS: &str = "commit 2bc90d2 (DEV-SFR-14): two implementations of a trait without #[as_alias] fail to compile, listing both";
 const MISSING_DECORATED: &str =
     "commit 1a760bf (DEV-SFR-16): decorating a service that does not exist fails to compile";
@@ -133,151 +133,153 @@ pub const GUARANTEES: &[Guarantee] = &[
         "DEV-SFR-3",
         "A config field whose type cannot be read from the environment does not compile",
         Criterion(CONFIG_DERIVE),
-        Ui("crates/symfony-config/tests/ui/derive_unsupported_type.rs"),
+        Ui("framework/symfony-config/tests/ui/derive_unsupported_type.rs"),
     ),
     guarantee(
         "DEV-SFR-3",
         "A Secret cannot be formatted with Display",
         Criterion(SECRET),
-        Ui("crates/symfony-config/tests/ui/secret_display.rs"),
+        Ui("framework/symfony-config/tests/ui/secret_display.rs"),
     ),
     guarantee(
         "DEV-SFR-3",
         "A Secret cannot be recorded with tracing's % (Display) sigil",
         Criterion(SECRET),
-        Ui("crates/symfony-config/tests/ui/secret_tracing_display.rs"),
+        Ui("framework/symfony-config/tests/ui/secret_tracing_display.rs"),
     ),
     guarantee(
         "DEV-SFR-6",
         "Two routes with the same name in one route table do not compile",
         Criterion(ROUTE_NAME),
-        Ui("crates/symfony-routing/tests/ui/duplicate/same_table.rs"),
+        Ui("framework/symfony-routing/tests/ui/duplicate/same_table.rs"),
     ),
     guarantee(
         "DEV-SFR-6",
         "Two routes with the same name in two route tables of one crate do not compile",
         Contract(ROUTE_NAME_CRATE),
-        Ui("crates/symfony-routing/tests/ui/duplicate/two_tables.rs"),
+        Ui("framework/symfony-routing/tests/ui/duplicate/two_tables.rs"),
     ),
     guarantee(
         "DEV-SFR-6",
         "A path segment written as `:name` or `*name` does not compile",
         Contract(MALFORMED_ROUTE),
-        Ui("crates/symfony-routing/tests/ui/malformed/colon_segment.rs"),
+        Ui("framework/symfony-routing/tests/ui/malformed/colon_segment.rs"),
     ),
     guarantee(
         "DEV-SFR-6",
         "A placeholder requirement that is not a valid regex does not compile",
         Contract(MALFORMED_ROUTE),
-        Ui("crates/symfony-routing/tests/ui/malformed/invalid_requirement.rs"),
+        Ui("framework/symfony-routing/tests/ui/malformed/invalid_requirement.rs"),
     ),
     guarantee(
         "DEV-SFR-6",
         "Two routes naming a placeholder differently on the same path do not compile",
         Contract(MALFORMED_ROUTE),
-        Ui("crates/symfony-routing/tests/ui/malformed/placeholder_name_clash.rs"),
+        Ui("framework/symfony-routing/tests/ui/malformed/placeholder_name_clash.rs"),
     ),
     guarantee(
         "DEV-SFR-6",
         "The same placeholder clash reached through an optional default does not compile",
         Contract(MALFORMED_ROUTE),
-        Ui("crates/symfony-routing/tests/ui/malformed/placeholder_name_clash_through_default.rs"),
+        Ui(
+            "framework/symfony-routing/tests/ui/malformed/placeholder_name_clash_through_default.rs",
+        ),
     ),
     guarantee(
         "DEV-SFR-6",
         "A route path not starting with `/` does not compile",
         Contract(MALFORMED_ROUTE),
-        Ui("crates/symfony-routing/tests/ui/malformed/prefixed_path_without_slash.rs"),
+        Ui("framework/symfony-routing/tests/ui/malformed/prefixed_path_without_slash.rs"),
     ),
     guarantee(
         "DEV-SFR-7",
         "A path! or url! call missing a required route parameter does not compile",
         Criterion(URL_PARAMS),
-        Ui("crates/symfony-routing/tests/ui/url/missing_parameter.rs"),
+        Ui("framework/symfony-routing/tests/ui/url/missing_parameter.rs"),
     ),
     guarantee(
         "DEV-SFR-7",
         "A path! or url! parameter of another type than the handler extracts does not compile",
         Criterion(URL_PARAMS),
-        Ui("crates/symfony-routing/tests/ui/url/wrong_type.rs"),
+        Ui("framework/symfony-routing/tests/ui/url/wrong_type.rs"),
     ),
     guarantee(
         "DEV-SFR-7",
         "A path! or url! parameter that is not a placeholder of the route does not compile",
         Contract(URL_UNKNOWN),
-        Ui("crates/symfony-routing/tests/ui/url/unknown_parameter.rs"),
+        Ui("framework/symfony-routing/tests/ui/url/unknown_parameter.rs"),
     ),
     guarantee(
         "DEV-SFR-9",
         "A listener on a type that is not an event does not compile",
         Criterion(NON_EVENT),
-        Ui("crates/symfony-http-kernel/tests/ui/listener_on_non_event.rs"),
+        Ui("framework/symfony-http-kernel/tests/ui/listener_on_non_event.rs"),
     ),
     guarantee(
         "DEV-SFR-13",
         "A dependency that no service provides fails the build, naming the type and the requesting service",
         Criterion(GRAPH),
-        Fixture("crates/symfony-container/tests/fixtures/missing-dependency"),
+        Fixture("framework/symfony-container/tests/fixtures/missing-dependency"),
     ),
     guarantee(
         "DEV-SFR-13",
         "A dependency cycle fails the build with its path",
         Criterion(GRAPH),
-        Fixture("crates/symfony-container/tests/fixtures/cycle"),
+        Fixture("framework/symfony-container/tests/fixtures/cycle"),
     ),
     guarantee(
         "DEV-SFR-13",
         "A shared service depending on a request-scoped one fails the build",
         Criterion(GRAPH),
-        Fixture("crates/symfony-container/tests/fixtures/scope-widening"),
+        Fixture("framework/symfony-container/tests/fixtures/scope-widening"),
     ),
     guarantee(
         "DEV-SFR-13",
         "Two services with the same type name fail the build",
         Contract(GRAPH_DOC),
-        Fixture("crates/symfony-container/tests/fixtures/name-conflict"),
+        Fixture("framework/symfony-container/tests/fixtures/name-conflict"),
     ),
     guarantee(
         "DEV-SFR-13",
         "A service field whose type is not a service does not compile",
         Contract(NOT_A_SERVICE),
-        Ui("crates/symfony-container/tests/ui/dependency_not_a_service.rs"),
+        Ui("framework/symfony-container/tests/ui/dependency_not_a_service.rs"),
     ),
     guarantee(
         "DEV-SFR-13",
         "Asking the shared container for a request-scoped service does not compile",
         Contract(PROVIDE),
-        Fixture("crates/symfony-container/tests/fixtures/request-service-from-container"),
+        Fixture("framework/symfony-container/tests/fixtures/request-service-from-container"),
     ),
     guarantee(
         "DEV-SFR-14",
         "Two implementations of an injected trait without #[as_alias] fail the build, listing both",
         Criterion(AMBIGUOUS_ALIAS),
-        Fixture("crates/symfony-container/tests/fixtures/ambiguous-alias"),
+        Fixture("framework/symfony-container/tests/fixtures/ambiguous-alias"),
     ),
     guarantee(
         "DEV-SFR-16",
         "Decorating a trait that no service implements fails the build",
         Criterion(MISSING_DECORATED),
-        Fixture("crates/symfony-container/tests/fixtures/decorates-missing"),
+        Fixture("framework/symfony-container/tests/fixtures/decorates-missing"),
     ),
     guarantee(
         "DEV-SFR-17",
         "Injecting a parameter that no #[parameters] struct declares fails the build",
         Criterion(UNKNOWN_PARAMETER),
-        Fixture("crates/symfony-container/tests/fixtures/unknown-parameter"),
+        Fixture("framework/symfony-container/tests/fixtures/unknown-parameter"),
     ),
     guarantee(
         "DEV-SFR-80",
         "Injecting the logger of a channel that no channels! declares fails the build",
         Criterion(UNDECLARED_CHANNEL),
-        Fixture("crates/symfony-log/tests/fixtures/undeclared-channel"),
+        Fixture("framework/symfony-log/tests/fixtures/undeclared-channel"),
     ),
     guarantee(
         "DEV-SFR-81",
         "Without the profiler feature of symfony, symfony::profiler does not exist (also DEV-SFR-78 criterion 2: an optional feature's module does not exist without it)",
         Criterion(NO_PROFILER),
-        Fixture("crates/symfony/tests/fixtures/no-profiler"),
+        Fixture("framework/symfony/tests/fixtures/no-profiler"),
     ),
 ];
 
@@ -291,141 +293,141 @@ pub const EXTRAS: &[Extra] = &[
     extra(
         "DEV-SFR-3",
         MACRO_INPUT,
-        Ui("crates/symfony-config/tests/ui/derive_enum.rs"),
+        Ui("framework/symfony-config/tests/ui/derive_enum.rs"),
     ),
     extra(
         "DEV-SFR-3",
         MACRO_INPUT,
-        Ui("crates/symfony-config/tests/ui/derive_option_default.rs"),
+        Ui("framework/symfony-config/tests/ui/derive_option_default.rs"),
     ),
     extra(
         "DEV-SFR-3",
         MACRO_INPUT,
-        Ui("crates/symfony-config/tests/ui/derive_tuple_struct.rs"),
+        Ui("framework/symfony-config/tests/ui/derive_tuple_struct.rs"),
     ),
     extra(
         "DEV-SFR-3",
         MACRO_INPUT,
-        Ui("crates/symfony-config/tests/ui/derive_unknown_key.rs"),
+        Ui("framework/symfony-config/tests/ui/derive_unknown_key.rs"),
     ),
     extra(
         "DEV-SFR-9",
         MACRO_INPUT,
-        Ui("crates/symfony-http-kernel/tests/ui/listener_event_by_value.rs"),
+        Ui("framework/symfony-http-kernel/tests/ui/listener_event_by_value.rs"),
     ),
     extra(
         "DEV-SFR-9",
         MACRO_INPUT,
-        Ui("crates/symfony-http-kernel/tests/ui/listener_generic.rs"),
+        Ui("framework/symfony-http-kernel/tests/ui/listener_generic.rs"),
     ),
     extra(
         "DEV-SFR-9",
         MACRO_INPUT,
-        Ui("crates/symfony-http-kernel/tests/ui/listener_not_async.rs"),
+        Ui("framework/symfony-http-kernel/tests/ui/listener_not_async.rs"),
     ),
     extra(
         "DEV-SFR-9",
         MACRO_INPUT,
-        Ui("crates/symfony-http-kernel/tests/ui/listener_priority_out_of_range.rs"),
+        Ui("framework/symfony-http-kernel/tests/ui/listener_priority_out_of_range.rs"),
     ),
     extra(
         "DEV-SFR-9",
         MACRO_INPUT,
-        Ui("crates/symfony-http-kernel/tests/ui/listener_returns_value.rs"),
+        Ui("framework/symfony-http-kernel/tests/ui/listener_returns_value.rs"),
     ),
     extra(
         "DEV-SFR-9",
         MACRO_INPUT,
-        Ui("crates/symfony-http-kernel/tests/ui/listener_two_arguments.rs"),
+        Ui("framework/symfony-http-kernel/tests/ui/listener_two_arguments.rs"),
     ),
     extra(
         "DEV-SFR-9",
         MACRO_INPUT,
-        Ui("crates/symfony-http-kernel/tests/ui/listener_unknown_option.rs"),
+        Ui("framework/symfony-http-kernel/tests/ui/listener_unknown_option.rs"),
     ),
     extra(
         "DEV-SFR-13",
         MACRO_INPUT,
-        Ui("crates/symfony-container/tests/ui/generic_service.rs"),
+        Ui("framework/symfony-container/tests/ui/generic_service.rs"),
     ),
     extra(
         "DEV-SFR-13",
         MACRO_INPUT,
-        Ui("crates/symfony-container/tests/ui/invalid_scope.rs"),
+        Ui("framework/symfony-container/tests/ui/invalid_scope.rs"),
     ),
     extra(
         "DEV-SFR-13",
         MACRO_INPUT,
-        Fixture("crates/symfony-container/tests/fixtures/invalid-field"),
+        Fixture("framework/symfony-container/tests/fixtures/invalid-field"),
     ),
     extra(
         "DEV-SFR-13",
         MACRO_INPUT,
-        Fixture("crates/symfony-container/tests/fixtures/tuple-struct"),
+        Fixture("framework/symfony-container/tests/fixtures/tuple-struct"),
     ),
     extra(
         "DEV-SFR-13",
         BUILD_ENV,
-        Fixture("crates/symfony-container/tests/fixtures/cfg-test-alias"),
+        Fixture("framework/symfony-container/tests/fixtures/cfg-test-alias"),
     ),
     extra(
         "DEV-SFR-13",
         BUILD_ENV,
-        Fixture("crates/symfony-container/tests/fixtures/cfg-test-service"),
+        Fixture("framework/symfony-container/tests/fixtures/cfg-test-service"),
     ),
     extra(
         "DEV-SFR-13",
         BUILD_ENV,
-        Fixture("crates/symfony-container/tests/fixtures/renamed-provider"),
+        Fixture("framework/symfony-container/tests/fixtures/renamed-provider"),
     ),
     extra(
         "DEV-SFR-13",
         BUILD_ENV,
-        Fixture("crates/symfony-container/tests/fixtures/renamed-provider-key-package"),
+        Fixture("framework/symfony-container/tests/fixtures/renamed-provider-key-package"),
     ),
     extra(
         "DEV-SFR-13",
         BUILD_ENV,
-        Fixture("crates/symfony-container/tests/fixtures/renamed-runtime"),
+        Fixture("framework/symfony-container/tests/fixtures/renamed-runtime"),
     ),
     extra(
         "DEV-SFR-13",
         BUILD_ENV,
-        Fixture("crates/symfony-container/tests/fixtures/renamed-workspace-provider"),
+        Fixture("framework/symfony-container/tests/fixtures/renamed-workspace-provider"),
     ),
     extra(
         "DEV-SFR-17",
         GRAPH_RULE,
-        Fixture("crates/symfony-container/tests/fixtures/duplicate-parameter"),
+        Fixture("framework/symfony-container/tests/fixtures/duplicate-parameter"),
     ),
     extra(
         "DEV-SFR-57",
         MACRO_INPUT,
-        Ui("crates/symfony-test/tests/ui/duplicate_app.rs"),
+        Ui("framework/symfony-test/tests/ui/duplicate_app.rs"),
     ),
     extra(
         "DEV-SFR-57",
         MACRO_INPUT,
-        Ui("crates/symfony-test/tests/ui/missing_app.rs"),
+        Ui("framework/symfony-test/tests/ui/missing_app.rs"),
     ),
     extra(
         "DEV-SFR-57",
         MACRO_INPUT,
-        Ui("crates/symfony-test/tests/ui/sync_fn.rs"),
+        Ui("framework/symfony-test/tests/ui/sync_fn.rs"),
     ),
     extra(
         "DEV-SFR-57",
         MACRO_INPUT,
-        Ui("crates/symfony-test/tests/ui/unknown_argument.rs"),
+        Ui("framework/symfony-test/tests/ui/unknown_argument.rs"),
     ),
     extra(
         "DEV-SFR-57",
         MACRO_INPUT,
-        Ui("crates/symfony-test/tests/ui/wrong_arity.rs"),
+        Ui("framework/symfony-test/tests/ui/wrong_arity.rs"),
     ),
     extra(
         "DEV-SFR-79",
         "review of DEV-SFR-79: a stopwatch scope cannot be dropped while code runs in it, not a criterion of the story",
-        Ui("crates/symfony-stopwatch/tests/ui/scope_dropped_while_running.rs"),
+        Ui("framework/symfony-stopwatch/tests/ui/scope_dropped_while_running.rs"),
     ),
 ];
