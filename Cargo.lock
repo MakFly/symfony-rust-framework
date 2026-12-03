@@ -731,6 +731,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "symfony-guarantees"
+version = "0.0.0"
+
+[[package]]
 name = "symfony-http-kernel"
 version = "0.0.0"
 dependencies = [
