@@ -107,6 +107,42 @@ pub struct RouteInfo {
     pub placeholder_conflict_error: &'static str,
 }
 
+/// The route that served a request and its parameters: Symfony's `_route`
+/// and `_route_params` attributes. In the request's extensions, so a handler
+/// can extract it with `Extension<MatchedRoute>`, and in the response's.
+#[derive(Debug, Clone)]
+pub struct MatchedRoute {
+    pub info: &'static RouteInfo,
+    /// Each placeholder of the route, in path order, as the handler receives
+    /// it (decoded), or its default when the path left it out.
+    pub params: Vec<(&'static str, String)>,
+}
+
+impl MatchedRoute {
+    /// The route's name.
+    pub fn name(&self) -> &'static str {
+        self.info.name
+    }
+
+    fn new(info: &'static RouteInfo, captured: Option<&RawPathParams>) -> Self {
+        let params = info
+            .segments
+            .iter()
+            .filter_map(|segment| match segment {
+                Segment::Param { name, default, .. } => {
+                    let value = captured
+                        .and_then(|params| params.iter().find(|(n, _)| n == name))
+                        .map(|(_, value)| value.to_owned())
+                        .or_else(|| default.map(str::to_owned))?;
+                    Some((*name, value))
+                }
+                Segment::Static(_) => None,
+            })
+            .collect();
+        Self { info, params }
+    }
+}
+
 /// Implemented by `#[route]` on the companion struct of each handler.
 pub trait Route {
     const INFO: RouteInfo;
@@ -671,7 +707,9 @@ impl tower::Service<Request> for Dispatcher {
                     }
                     continue;
                 }
-                return match &candidate.target {
+                let matched = MatchedRoute::new(candidate.info, params.as_ref());
+                req.extensions_mut().insert(matched.clone());
+                let response = match &candidate.target {
                     Target::Direct(handler) => {
                         tower::Service::call(&mut handler.clone(), req).await
                     }
@@ -690,6 +728,10 @@ impl tower::Service<Request> for Dispatcher {
                         tower::Service::call(&mut router.clone(), req).await
                     }
                 };
+                return response.map(|mut response| {
+                    response.extensions_mut().insert(matched);
+                    response
+                });
             }
             Ok(if allowed.is_empty() {
                 StatusCode::NOT_FOUND.into_response()

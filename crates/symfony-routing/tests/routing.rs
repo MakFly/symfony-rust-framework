@@ -373,3 +373,33 @@ fn distinct_route_names_never_clash() {
     let table: Routes = routes![dotted_name, escaped_looking_name, escaped_looking_name_2];
     assert_eq!(table.infos().count(), 3);
 }
+
+#[route(GET, r"/shop/{category}/{page<\d+>?1}", name = "shop")]
+async fn shop(axum::Extension(route): axum::Extension<symfony_routing::MatchedRoute>) -> String {
+    format!("{} {:?}", route.name(), route.params)
+}
+
+#[tokio::test]
+async fn matched_route_and_its_params_reach_the_handler_and_the_response() {
+    let app = || routes![home, shop].into_router();
+    assert_eq!(
+        send(app(), "GET", "/shop/t%20shirts/3").await.2,
+        r#"shop [("category", "t shirts"), ("page", "3")]"#
+    );
+    // The default fills the omitted placeholder.
+    assert_eq!(
+        send(app(), "GET", "/shop/hats").await.2,
+        r#"shop [("category", "hats"), ("page", "1")]"#
+    );
+    let response = app()
+        .oneshot(Request::get("/").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let matched = response
+        .extensions()
+        .get::<symfony_routing::MatchedRoute>()
+        .expect("the response carries the matched route");
+    assert_eq!(matched.name(), "home");
+    assert_eq!(matched.info.path, "/");
+    assert!(matched.params.is_empty());
+}
