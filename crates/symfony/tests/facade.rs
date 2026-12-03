@@ -429,6 +429,10 @@ fn every_feature_set_of_symfony_passes_clippy() {
 /// DEV-SFR-81 review: SIGTERM right after a debug request, while its
 /// profile is still being collected after the response, must not lose the
 /// profile: `serve` waits for the kernel's pending `kernel.terminate`.
+// An end-to-end outcome check that does not discriminate the fix: Tokio
+// waits for the blocking profile write when the runtime drops, so it also
+// passes without the drain. `serve_waits_for_its_drain_before_returning`
+// in symfony-console is the test that fails without it.
 #[cfg(unix)]
 #[test]
 fn serve_waits_for_the_profile_of_the_last_request_before_exiting() {
