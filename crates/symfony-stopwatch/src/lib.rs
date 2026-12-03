@@ -32,8 +32,15 @@
 //! shared behind an `Arc` by concurrent tasks. A [`StopwatchEvent`] is a
 //! cheap handle to the live event, like the object Symfony returns.
 //!
-//! PHP serves one request per process, so Symfony keeps one stack of open
-//! sections. Here one stopwatch serves concurrent requests:
+//! The crate exports [`Stopwatch`] to the container: a shared service built
+//! from the container's `Arc<dyn Clock>`, so a test's `MockClock` override
+//! reaches it. Applications get it as `Arc<Stopwatch>` through the
+//! `symfony` facade (feature `stopwatch`).
+//!
+//! PHP serves one request per process: Symfony keeps one stack of open
+//! sections, which belongs to the running request, and `kernel.reset`
+//! clears the stopwatch between requests. Here one stopwatch serves
+//! concurrent requests, so the open sections belong to a request scope:
 //! [`Stopwatch::scope`] gives a future its own stack, and the HTTP kernel
 //! runs each request in one, so the section a request opens is never the
 //! current section of another. Stopped sections stay until the process
@@ -46,6 +53,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime};
 
 use symfony_clock::Clock;
+use symfony_container::service;
 
 /// Name of the event that spans a section, recorded inside it.
 pub const SECTION_EVENT: &str = "__section__";
@@ -291,15 +299,17 @@ fn current(stack: &Stack) -> usize {
     *stack.last().expect("the root section is always open")
 }
 
-impl State {
-    fn new() -> Self {
+impl Default for State {
+    fn default() -> Self {
         Self {
             sections: vec![Section::new(None)],
             active: vec![ROOT],
             stopped: Vec::new(),
         }
     }
+}
 
+impl State {
     fn start(
         &mut self,
         stack: &Stack,
@@ -330,16 +340,27 @@ impl State {
 tokio::task_local! {
     /// The section stacks of the stopwatches scoped around the running task,
     /// by stopwatch id.
-    static SCOPES: Vec<(u64, Arc<Mutex<Stack>>)>;
+    static SCOPES: Vec<(Id, Arc<Mutex<Stack>>)>;
 }
 
-/// Gives each [`Stopwatch`] its id in [`SCOPES`].
-static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+/// A [`Stopwatch`]'s key in [`SCOPES`], unique in the process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Id(u64);
+
+impl Default for Id {
+    fn default() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        Self(NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+}
 
 /// Times named events, grouped in sections. See the crate documentation.
+#[service]
 pub struct Stopwatch {
-    id: u64,
     clock: Arc<dyn Clock>,
+    #[autowire(default)]
+    id: Id,
+    #[autowire(default)]
     state: Mutex<State>,
 }
 
@@ -347,9 +368,9 @@ impl Stopwatch {
     /// A stopwatch that reads the time from `clock`.
     pub fn new(clock: Arc<dyn Clock>) -> Self {
         Self {
-            id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             clock,
-            state: Mutex::new(State::new()),
+            id: Id::default(),
+            state: Mutex::default(),
         }
     }
 

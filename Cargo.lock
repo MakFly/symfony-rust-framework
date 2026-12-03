@@ -679,6 +679,7 @@ dependencies = [
  "symfony-log",
  "symfony-routing",
  "symfony-server",
+ "symfony-stopwatch",
  "symfony-test",
  "tokio",
  "tracing",
@@ -870,6 +871,8 @@ name = "symfony-stopwatch"
 version = "0.0.0"
 dependencies = [
  "symfony-clock",
+ "symfony-container",
+ "symfony-container-codegen",
  "thiserror",
  "tokio",
 ]
