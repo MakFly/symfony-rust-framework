@@ -1,13 +1,13 @@
 use std::collections::HashMap;
 use std::io;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, UNIX_EPOCH};
 
 use app::{Container, routes};
 use symfony::Kernel;
 use symfony::axum::Router;
 use symfony::axum::http::Method;
-use symfony::clock::{Clock, MockClock};
+use symfony::clock::{Clock, MockClock, NativeClock};
 use symfony::config::Environment;
 use symfony::container::Overrides;
 use symfony::test::Client;
@@ -36,7 +36,9 @@ fn dyn_clock_is_the_native_clock_by_default() {
         .find(|definition| definition.id == "NativeClock")
         .expect("NativeClock is a service");
     assert_eq!(native.aliases, ["dyn Clock"]);
-    let drift = SystemTime::now()
+    // The injected clock follows the system clock, unlike a mock.
+    let drift = NativeClock
+        .now()
         .duration_since(kernel.container().get::<dyn Clock>().now())
         .unwrap_or_default();
     assert!(drift < Duration::from_secs(60), "{drift:?}");
