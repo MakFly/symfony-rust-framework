@@ -35,15 +35,47 @@ use tracing_subscriber::Layer;
 use tracing_subscriber::layer::SubscriberExt;
 #[cfg(feature = "monolog")]
 use tracing_subscriber::registry::LookupSpan;
+#[cfg(feature = "stopwatch")]
+use {
+    symfony_http_kernel::{EventDispatcher, Kernel as HttpKernel},
+    symfony_stopwatch::Stopwatch,
+};
 
 /// What the kernel needs from the application's generated `Container`.
+#[cfg(not(feature = "stopwatch"))]
 pub trait AppContainer:
     CompiledContainer + Provide<dyn Clock> + Provide<Commands> + Send + Sync + 'static
 {
 }
 
+#[cfg(not(feature = "stopwatch"))]
 impl<C> AppContainer for C where
     C: CompiledContainer + Provide<dyn Clock> + Provide<Commands> + Send + Sync + 'static
+{
+}
+
+/// What the kernel needs from the application's generated `Container`.
+#[cfg(feature = "stopwatch")]
+pub trait AppContainer:
+    CompiledContainer
+    + Provide<dyn Clock>
+    + Provide<Commands>
+    + Provide<Stopwatch>
+    + Send
+    + Sync
+    + 'static
+{
+}
+
+#[cfg(feature = "stopwatch")]
+impl<C> AppContainer for C where
+    C: CompiledContainer
+        + Provide<dyn Clock>
+        + Provide<Commands>
+        + Provide<Stopwatch>
+        + Send
+        + Sync
+        + 'static
 {
 }
 
@@ -73,6 +105,16 @@ impl<C: AppContainer> Kernel<C> {
         let container = Arc::new(C::build_with(&env, overrides)?);
         let route_table = routes.debug_router();
         let router = with_error_handling(routes.with_state(Arc::clone(&container)), env.debug());
+        #[cfg(feature = "stopwatch")]
+        let router = if env.debug() {
+            let stopwatch: Arc<Stopwatch> = Provide::<Stopwatch>::provide(&*container);
+            let kernel = HttpKernel::new(router, EventDispatcher::new()).with_stopwatch(stopwatch);
+            Router::new().fallback_service(kernel)
+        } else {
+            router
+        };
+        // Outermost: the request span encloses the whole request, the
+        // stopwatch kernel included.
         #[cfg(feature = "monolog")]
         let router = router.layer(axum::middleware::from_fn(request_span));
         Ok(Self {
@@ -92,7 +134,9 @@ impl<C: AppContainer> Kernel<C> {
     }
 
     /// The application's routes behind the error handling of the server,
-    /// in debug mode when `APP_DEBUG` is on. The test client drives it.
+    /// in debug mode when `APP_DEBUG` is on. The test client drives it. In
+    /// debug mode with the `stopwatch` feature, the HTTP kernel wraps them
+    /// and times each request with the container's `Stopwatch`.
     pub fn router(&self) -> Router {
         self.router.clone()
     }

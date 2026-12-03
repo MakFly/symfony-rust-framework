@@ -679,6 +679,7 @@ dependencies = [
  "symfony-log",
  "symfony-routing",
  "symfony-server",
+ "symfony-stopwatch",
  "symfony-test",
  "tokio",
  "tracing",
@@ -799,7 +800,9 @@ version = "0.0.0"
 dependencies = [
  "axum",
  "hyper",
+ "symfony-clock",
  "symfony-http-kernel-macros",
+ "symfony-stopwatch",
  "tokio",
  "tower",
  "trybuild",
@@ -870,7 +873,11 @@ name = "symfony-stopwatch"
 version = "0.0.0"
 dependencies = [
  "symfony-clock",
+ "symfony-container",
+ "symfony-container-codegen",
  "thiserror",
+ "tokio",
+ "trybuild",
 ]
 
 [[package]]

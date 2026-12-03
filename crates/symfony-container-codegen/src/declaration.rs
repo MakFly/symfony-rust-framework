@@ -69,6 +69,9 @@ pub enum FieldKind<'a> {
     Env(String),
     /// `#[autowire(param = "name")]`: a field of a `#[parameters]` struct.
     Param(String),
+    /// `#[autowire(default)]`: `Default::default()`, the service's own
+    /// state (a cache, a lock). No dependency.
+    Default,
     /// `#[autowire(channel = "name")]`: the logger of a declared log
     /// channel (Symfony's `#[WithMonologChannel]`), built from the channel
     /// name with `From<&'static str>`.
@@ -93,8 +96,8 @@ pub struct ServiceField<'a> {
 ///
 /// A service has named fields only, no generic parameters, and every field
 /// is `Arc<T>` where `T` is a service, `Arc<dyn Trait>`, `Tagged<dyn Trait>`
-/// or a value marked `#[autowire(env = "NAME")]` or
-/// `#[autowire(param = "name")]`.
+/// a value marked `#[autowire(env = "NAME")]` or
+/// `#[autowire(param = "name")]`, or a field marked `#[autowire(default)]`.
 pub fn service_fields(item: &ItemStruct) -> syn::Result<Vec<ServiceField<'_>>> {
     let name = &item.ident;
     if !item.generics.params.is_empty() {
@@ -130,7 +133,7 @@ pub fn service_fields(item: &ItemStruct) -> syn::Result<Vec<ServiceField<'_>>> {
                 syn::Error::new_spanned(
                     &field.ty,
                     format!(
-                        "fields of `{name}` must be `Arc<T>` where `T` is a service, `Arc<dyn Trait>`, `Tagged<dyn Trait>`, or a value marked `#[autowire(env = \"NAME\")]` or `#[autowire(param = \"name\")]`"
+                        "fields of `{name}` must be `Arc<T>` where `T` is a service, `Arc<dyn Trait>`, `Tagged<dyn Trait>`, a value marked `#[autowire(env = \"NAME\")]`, `#[autowire(param = \"name\")]` or `#[autowire(channel = \"name\")]`, or a field marked `#[autowire(default)]`"
                     ),
                 )
             })?;
@@ -140,16 +143,22 @@ pub fn service_fields(item: &ItemStruct) -> syn::Result<Vec<ServiceField<'_>>> {
 }
 
 /// `#[autowire(env = "NAME")]`, `#[autowire(param = "name")]` or
-/// `#[autowire(channel = "name")]`.
+/// `#[autowire(default)]` or `#[autowire(channel = "name")]`.
 fn parse_autowire(attr: &syn::Attribute) -> syn::Result<FieldKind<'static>> {
-    let expected = "expected `#[autowire(env = \"NAME\")]`, `#[autowire(param = \"name\")]` or `#[autowire(channel = \"name\")]`";
+    let expected = "expected `#[autowire(env = \"NAME\")]`, `#[autowire(param = \"name\")]`, `#[autowire(default)]` or `#[autowire(channel = \"name\")]`";
     let mut kind = None;
     let syn::Meta::List(list) = &attr.meta else {
         return Err(syn::Error::new_spanned(attr, expected));
     };
     let parser = syn::meta::parser(|meta| {
         if kind.is_some() {
-            return Err(meta.error("`#[autowire]` takes one of `env`, `param` or `channel`"));
+            return Err(
+                meta.error("`#[autowire]` takes one of `env`, `param`, `default` or `channel`")
+            );
+        }
+        if meta.path.is_ident("default") {
+            kind = Some(FieldKind::Default);
+            return Ok(());
         }
         let value: syn::LitStr = meta.value()?.parse()?;
         let name = value.value();
@@ -380,6 +389,7 @@ mod tests {
                         FieldKind::Tagged(path) => format!("tagged {}", path_name(path)),
                         FieldKind::Env(name) => format!("env {name}"),
                         FieldKind::Param(name) => format!("param {name}"),
+                        FieldKind::Default => "default".to_owned(),
                         FieldKind::Channel(name) => format!("channel {name}"),
                     })
                     .collect()
@@ -408,6 +418,19 @@ mod tests {
     }
 
     #[test]
+    fn autowire_default_field_is_no_dependency() {
+        let item: ItemStruct =
+            syn::parse_str("struct A { b: Arc<B>, #[autowire(default)] state: Mutex<u8> }")
+                .unwrap();
+        let fields = service_fields(&item).unwrap();
+        assert!(matches!(fields[1].kind, FieldKind::Default));
+        assert!(!fields[1].kind.is_value());
+        let item: ItemStruct =
+            syn::parse_str("struct A { #[autowire(default, env = \"A\")] state: u8 }").unwrap();
+        assert!(service_fields(&item).is_err());
+    }
+
+    #[test]
     fn invalid_declarations_are_rejected() {
         assert_eq!(
             dependencies("struct A(Arc<B>);").unwrap_err(),
@@ -415,7 +438,7 @@ mod tests {
         );
         assert_eq!(
             dependencies("struct A { b: B }").unwrap_err(),
-            "fields of `A` must be `Arc<T>` where `T` is a service, `Arc<dyn Trait>`, `Tagged<dyn Trait>`, or a value marked `#[autowire(env = \"NAME\")]` or `#[autowire(param = \"name\")]`"
+            "fields of `A` must be `Arc<T>` where `T` is a service, `Arc<dyn Trait>`, `Tagged<dyn Trait>`, a value marked `#[autowire(env = \"NAME\")]`, `#[autowire(param = \"name\")]` or `#[autowire(channel = \"name\")]`, or a field marked `#[autowire(default)]`"
         );
         for (field, error) in [
             (
@@ -428,11 +451,11 @@ mod tests {
             ),
             (
                 "#[autowire(service = \"x\")] p: u16",
-                "expected `#[autowire(env = \"NAME\")]`, `#[autowire(param = \"name\")]` or `#[autowire(channel = \"name\")]`",
+                "expected `#[autowire(env = \"NAME\")]`, `#[autowire(param = \"name\")]`, `#[autowire(default)]` or `#[autowire(channel = \"name\")]`",
             ),
             (
                 "#[autowire(env = \"A\", param = \"b\")] p: u16",
-                "`#[autowire]` takes one of `env`, `param` or `channel`",
+                "`#[autowire]` takes one of `env`, `param`, `default` or `channel`",
             ),
             (
                 "#[autowire(channel = \"Mailer\")] l: Logger",

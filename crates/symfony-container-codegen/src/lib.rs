@@ -5,7 +5,9 @@
 //! - a provider crate (framework component, bundle) declares
 //!   `links = "<unique name>"` and calls [`export_services`] from its build
 //!   script. It scans its own sources for `#[service]` structs (and their
-//!   `#[decorates]` and `#[autowire]` fields), `#[parameters]` structs, trait
+//!   `#[decorates]` and `#[autowire]` fields; an `#[autowire(default)]`
+//!   field is the service's own state, built with `Default::default()`, and
+//!   no dependency), `#[parameters]` structs, trait
 //!   declarations (and their `#[autoconfigure_tag]`),
 //!   `impl Trait for Type` blocks (and their `#[as_alias]` and `#[tag]`) and
 //!   `channels!("mailer", ...)` invocations (the log channels it declares,

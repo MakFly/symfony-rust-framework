@@ -10,7 +10,9 @@ use axum::body::{Body, Bytes, HttpBody};
 use hyper::body::{Frame, SizeHint};
 use tokio::sync::Notify;
 
-use crate::{EventDispatcher, KernelTerminate};
+use symfony_stopwatch::{Stopwatch, StopwatchScope};
+
+use crate::{EventDispatcher, KernelTerminate, StopwatchToken};
 
 /// The `KernelTerminate` listeners still running, so that a graceful
 /// shutdown can wait for them.
@@ -60,6 +62,8 @@ pub(crate) struct Termination {
     dispatcher: Arc<EventDispatcher>,
     event: KernelTerminate,
     in_flight: InFlight,
+    /// The stopwatch, the request's scope and its section, in debug mode.
+    timing: Option<(Arc<Stopwatch>, Arc<StopwatchScope>, StopwatchToken)>,
 }
 
 impl Termination {
@@ -67,11 +71,13 @@ impl Termination {
         dispatcher: Arc<EventDispatcher>,
         event: KernelTerminate,
         terminations: &Terminations,
+        timing: Option<(Arc<Stopwatch>, Arc<StopwatchScope>, StopwatchToken)>,
     ) -> Self {
         Self {
             dispatcher,
             event,
             in_flight: terminations.start(),
+            timing,
         }
     }
 
@@ -84,8 +90,29 @@ impl Termination {
                     dispatcher,
                     mut event,
                     in_flight,
+                    timing,
                 } = self;
-                dispatcher.dispatch(&mut event).await;
+                match timing {
+                    // Reopens the request's section, as Symfony does.
+                    Some((stopwatch, scope, token)) => {
+                        scope
+                            .run(async {
+                                let reopened = stopwatch.open_section(Some(token.as_str()));
+                                dispatcher
+                                    .dispatch_timed(
+                                        &mut event,
+                                        "kernel.terminate",
+                                        Some(&stopwatch),
+                                    )
+                                    .await;
+                                if reopened.is_ok() {
+                                    let _ = stopwatch.stop_section(token.as_str());
+                                }
+                            })
+                            .await
+                    }
+                    None => dispatcher.dispatch(&mut event).await,
+                }
                 drop(in_flight);
             });
         }
