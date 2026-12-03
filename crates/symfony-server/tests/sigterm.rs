@@ -1,6 +1,7 @@
 //! The server runs in a child process (this test binary re-executed with
 //! `CHILD_ENV` set) and the parent sends it a real SIGTERM, so an early exit
-//! of the server cannot pass for a clean shutdown.
+//! of the server cannot pass for a clean shutdown. The child prints its
+//! markers on stderr: libtest owns its stdout and may leave a line open.
 #![cfg(unix)]
 
 use std::{io::ErrorKind, net::SocketAddr, process::Stdio, time::Duration};
@@ -41,16 +42,16 @@ async fn sigterm_child_server() {
     let app = Router::new().route(
         "/slow",
         get(move || async move {
-            println!("entered");
+            eprintln!("entered");
             release.notified().await;
             "finished"
         }),
     );
     let shutdown = shutdown_signal().unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    println!("listening={}", listener.local_addr().unwrap());
+    eprintln!("listening={}", listener.local_addr().unwrap());
     serve(listener, app, shutdown).await.unwrap();
-    println!("stopped");
+    eprintln!("stopped");
 }
 
 async fn get_slow(addr: SocketAddr) -> String {
@@ -74,13 +75,17 @@ async fn sigterm_stops_accepting_then_finishes_requests_in_flight() {
             "--nocapture",
         ])
         .env(CHILD_ENV, "1")
+        // A single test thread makes libtest print `test name ... ` with no
+        // newline before the test runs.
+        .env("RUST_TEST_THREADS", "1")
         .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
         .kill_on_drop(true)
         .spawn()
         .unwrap();
     let mut stdin = child.stdin.take().unwrap();
-    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
     let mut next_line = async |prefix: &str| {
         timeout(WAIT, async {
             while let Some(line) = lines.next_line().await.unwrap() {

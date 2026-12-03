@@ -2,9 +2,16 @@
 
 use std::{error::Error, future::Future, io, pin::Pin, sync::Arc, time::Duration};
 
-use axum::{Json, Router, extract::State, http::StatusCode, routing::get};
+use axum::{
+    Json, Router,
+    extract::{Request, State},
+    http::{Method, StatusCode},
+    middleware::{self, Next},
+    routing::get,
+};
 use serde_json::{Value, json};
-use tokio::net::TcpListener;
+use tokio::{net::TcpListener, task::JoinSet};
+use tower::ServiceExt;
 
 /// Future returned by [`ReadinessCheck::check`].
 pub type CheckFuture<'a> =
@@ -28,19 +35,34 @@ struct Checks {
 
 /// Puts the probes in front of `app`: `GET` and `HEAD` on `/health` (200
 /// while the process runs) and `/ready` (200 when every check passes, 503
-/// with the failing check names otherwise) are answered here, every other
-/// request goes to `app` unchanged. An `app` route for `GET /health` or
-/// `GET /ready` is shadowed by the probe. Checks run concurrently and one
-/// that has not answered within `timeout` fails.
+/// with the failing check names otherwise) are answered by a middleware on
+/// `app`, so every other request reaches `app` as if the probes were not
+/// there. An `app` route for `GET /health` or `GET /ready` is shadowed by the
+/// probe. Checks run concurrently, one that has not answered within
+/// `timeout` fails, and they are cancelled with the `/ready` request.
 pub fn with_probes(app: Router, checks: Vec<Arc<dyn ReadinessCheck>>, timeout: Duration) -> Router {
-    Router::new()
-        .route("/health", get(health).fallback_service(app.clone()))
-        .route("/ready", get(ready).fallback_service(app.clone()))
-        .fallback_service(app)
+    let probes = Router::new()
+        .route("/health", get(health))
+        .route("/ready", get(ready))
         .with_state(Checks {
             checks: checks.into(),
             timeout,
-        })
+        });
+    app.layer(middleware::from_fn(move |request: Request, next: Next| {
+        let probes = probes.clone();
+        async move {
+            let probe = matches!(*request.method(), Method::GET | Method::HEAD)
+                && matches!(request.uri().path(), "/health" | "/ready");
+            if probe {
+                probes
+                    .oneshot(request)
+                    .await
+                    .unwrap_or_else(|never| match never {})
+            } else {
+                next.run(request).await
+            }
+        }
+    }))
 }
 
 async fn health() -> Json<Value> {
@@ -48,30 +70,32 @@ async fn health() -> Json<Value> {
 }
 
 async fn ready(State(checks): State<Checks>) -> (StatusCode, Json<Value>) {
-    let running: Vec<_> = checks
-        .checks
-        .iter()
-        .map(|check| {
-            let check = check.clone();
-            let timeout = checks.timeout;
-            tokio::spawn(async move { tokio::time::timeout(timeout, check.check()).await })
-        })
-        .collect();
+    // Dropping the set when the request is cancelled aborts the checks.
+    let mut running = JoinSet::new();
+    for (index, check) in checks.checks.iter().enumerate() {
+        let (check, timeout) = (check.clone(), checks.timeout);
+        running.spawn(async move { (index, tokio::time::timeout(timeout, check.check()).await) });
+    }
+    // A check that panicked never reports and stays `None`: it failed.
+    let mut outcomes: Vec<Option<&str>> = vec![None; checks.checks.len()];
+    while let Some(joined) = running.join_next().await {
+        let Ok((index, outcome)) = joined else {
+            continue;
+        };
+        // The error text can carry connection strings: it is never logged.
+        outcomes[index] = Some(match outcome {
+            Ok(Ok(())) => "passed",
+            Ok(Err(_)) => "failed",
+            Err(_) => "timed out",
+        });
+    }
     let mut failed = Vec::new();
-    for (check, outcome) in checks.checks.iter().zip(running) {
-        let name = check.name();
-        // The error text can carry connection strings: only the debug level
-        // shows it.
-        match outcome.await {
-            Ok(Ok(Ok(()))) => continue,
-            Ok(Ok(Err(error))) => {
-                tracing::warn!(check = name, "readiness check failed");
-                tracing::debug!(check = name, %error, "readiness check error");
-            }
-            Ok(Err(_)) => tracing::warn!(check = name, "readiness check timed out"),
-            Err(_) => tracing::warn!(check = name, "readiness check panicked"),
+    for (check, outcome) in checks.checks.iter().zip(outcomes) {
+        let outcome = outcome.unwrap_or("panicked");
+        if outcome != "passed" {
+            tracing::warn!(check = check.name(), outcome, "readiness check failed");
+            failed.push(check.name().to_owned());
         }
-        failed.push(name.to_owned());
     }
     if failed.is_empty() {
         (StatusCode::OK, Json(json!({ "status": "ready" })))
@@ -113,14 +137,12 @@ pub fn shutdown_signal() -> io::Result<impl Future<Output = ()> + Send + 'static
     })
 }
 
-/// Returns a future that resolves on Ctrl-C, the only shutdown signal
-/// outside Unix.
-#[cfg(not(unix))]
+/// Registers the Ctrl-C handler now, the only shutdown signal on Windows,
+/// and returns a future that resolves on it.
+#[cfg(windows)]
 pub fn shutdown_signal() -> io::Result<impl Future<Output = ()> + Send + 'static> {
-    Ok(async {
-        if let Err(error) = tokio::signal::ctrl_c().await {
-            tracing::error!(%error, "cannot listen for Ctrl-C, serving until killed");
-            std::future::pending::<()>().await;
-        }
+    let mut ctrl_c = tokio::signal::windows::ctrl_c()?;
+    Ok(async move {
+        ctrl_c.recv().await;
     })
 }

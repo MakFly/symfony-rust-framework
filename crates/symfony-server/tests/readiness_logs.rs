@@ -41,10 +41,10 @@ impl std::io::Write for Logs {
 }
 
 #[tokio::test]
-async fn ready_logs_the_failing_check_name_without_its_error_text() {
+async fn ready_never_logs_the_error_text_even_at_trace_level() {
     let logs = Logs::default();
     tracing_subscriber::fmt()
-        .with_max_level(tracing::Level::INFO)
+        .with_max_level(tracing::Level::TRACE)
         .with_ansi(false)
         .with_writer({
             let logs = logs.clone();

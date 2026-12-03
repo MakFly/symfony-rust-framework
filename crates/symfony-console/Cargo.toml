@@ -4,19 +4,18 @@ version = "0.0.0"
 edition.workspace = true
 publish.workspace = true
 
-# Application binary that tests/single_binary.rs runs as a child process.
-[[bin]]
-name = "console-fixture"
-path = "tests/bin/console_fixture.rs"
-test = false
-doc = false
+# Its own `main`: run with SYMFONY_CONSOLE_FIXTURE set, the test binary is
+# the application under test, so no fixture ships as a package binary.
+[[test]]
+name = "single_binary"
+harness = false
 
 [dependencies]
 axum = "0.8.9"
 clap = "4.6.10"
 symfony-server = { path = "../symfony-server" }
 thiserror.workspace = true
-tokio = { version = "1.54.1", features = ["net", "rt"] }
+tokio = { version = "1.54.1", features = ["net"] }
 
 [dev-dependencies]
 tokio = { version = "1.54.1", features = ["io-util", "macros", "process", "rt-multi-thread", "time"] }

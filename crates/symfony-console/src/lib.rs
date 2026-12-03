@@ -7,8 +7,16 @@
 //! [`Command`] and the application registers them the same way.
 
 use std::{
-    error::Error, ffi::OsString, fmt, future::Future, net::SocketAddr, pin::Pin, process::ExitCode,
-    sync::Arc, time::Duration,
+    error::Error,
+    ffi::OsString,
+    fmt,
+    future::Future,
+    io::{self, Write},
+    net::SocketAddr,
+    pin::Pin,
+    process::ExitCode,
+    sync::Arc,
+    time::Duration,
 };
 
 use axum::Router;
@@ -36,9 +44,8 @@ pub trait Command: Send + Sync {
 }
 
 /// A command's error. Its text can carry secrets such as a connection
-/// string, so neither `Display` nor `Debug` of [`ConsoleError`] shows it;
-/// [`Application::run_from_env`] prints it only when `APP_DEBUG` is `1` or
-/// `true`.
+/// string, so the console never prints it and neither `Display` nor `Debug`
+/// of [`ConsoleError`] shows it; an application that wants it reads `.0`.
 pub struct HiddenError(pub CommandError);
 
 impl fmt::Debug for HiddenError {
@@ -53,14 +60,14 @@ pub enum ConsoleError {
     /// The arguments did not parse, or help or the version was asked for.
     #[error(transparent)]
     Usage(#[from] clap::Error),
-    /// Two registered commands have the same name.
+    /// Two registered commands share a name or an alias.
     #[error("a command named \"{0}\" is already registered")]
     DuplicateCommand(String),
     /// Clap matched a name that no registered command has.
     #[error("no registered command is named \"{0}\"")]
     UnknownCommand(String),
     /// The selected command returned an error.
-    #[error("command \"{command}\" failed (set APP_DEBUG=1 to show the error)")]
+    #[error("command \"{command}\" failed")]
     Failed { command: String, error: HiddenError },
 }
 
@@ -78,20 +85,21 @@ impl Application {
         }
     }
 
-    /// Adds a command; its name must not be taken yet.
+    /// Adds a command; none of its names and aliases may be taken yet.
     pub fn register(mut self, command: impl Command + 'static) -> Result<Self, ConsoleError> {
-        let name = command.definition().get_name().to_owned();
-        if self.names().any(|registered| registered == name) {
+        let taken: Vec<String> = self
+            .commands
+            .iter()
+            .flat_map(|registered| names_and_aliases(&registered.definition()))
+            .collect();
+        if let Some(name) = names_and_aliases(&command.definition())
+            .into_iter()
+            .find(|name| taken.contains(name))
+        {
             return Err(ConsoleError::DuplicateCommand(name));
         }
         self.commands.push(Box::new(command));
         Ok(self)
-    }
-
-    fn names(&self) -> impl Iterator<Item = String> {
-        self.commands
-            .iter()
-            .map(|command| command.definition().get_name().to_owned())
     }
 
     /// Parses `args` (the binary name first) and runs the selected command.
@@ -100,7 +108,11 @@ impl Application {
         I: IntoIterator<Item = T>,
         T: Into<OsString> + Clone,
     {
-        let names: Vec<String> = self.names().collect();
+        let names: Vec<String> = self
+            .commands
+            .iter()
+            .map(|command| command.definition().get_name().to_owned())
+            .collect();
         let mut matches = clap::Command::new(self.name)
             .subcommand_required(true)
             .arg_required_else_help(true)
@@ -136,16 +148,17 @@ impl Application {
             }
             Err(error) => {
                 eprintln!("{error}");
-                let debug = std::env::var("APP_DEBUG");
-                if let (Ok("1" | "true"), ConsoleError::Failed { error, .. }) =
-                    (debug.as_deref(), &error)
-                {
-                    eprintln!("{}", error.0);
-                }
                 ExitCode::FAILURE
             }
         }
     }
+}
+
+fn names_and_aliases(definition: &clap::Command) -> Vec<String> {
+    std::iter::once(definition.get_name())
+        .chain(definition.get_all_aliases())
+        .map(str::to_owned)
+        .collect()
 }
 
 /// `serve`: serves the application router with `/health` and `/ready`
@@ -186,7 +199,12 @@ impl Command for ServeCommand {
                 .get_one::<SocketAddr>("listen")
                 .expect("listen has a default");
             let listener = TcpListener::bind(addr).await?;
-            println!("Listening on http://{}", listener.local_addr()?);
+            // A closed stdout must not stop the server: the line is a courtesy.
+            let _ = writeln!(
+                io::stdout(),
+                "Listening on http://{}",
+                listener.local_addr()?
+            );
             serve(listener, self.app, shutdown).await?;
             Ok(())
         })
