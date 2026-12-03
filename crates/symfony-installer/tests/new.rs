@@ -252,8 +252,9 @@ fn new_drops_the_workspace_tables_of_a_crlf_manifest() {
     let dir = tmp().join("crlf");
     let skeleton = skeleton_with_local_files(&dir);
     let root = read(&Path::new(symfony_installer::SKELETON_DIR).join("Cargo.toml"));
-    fs::write(skeleton.join("Cargo.toml"), root.replace('\n', "\r\n"))
-        .expect("write a CRLF manifest");
+    // LF first: the root manifest is already CRLF in such a checkout.
+    let crlf = root.replace("\r\n", "\n").replace('\n', "\r\n");
+    fs::write(skeleton.join("Cargo.toml"), crlf).expect("write a CRLF manifest");
     let project = dir.join("crlf-api");
     symfony_installer::new_project_from(&skeleton, &project).expect("generate");
     let manifest = read(&project.join("Cargo.toml"));
