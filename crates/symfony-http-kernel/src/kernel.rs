@@ -2,6 +2,7 @@ use std::convert::Infallible;
 use std::future::{Future, poll_fn};
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Context, Poll};
 
 use axum::body::Body;
@@ -12,6 +13,7 @@ use axum::http::header::{
 };
 use axum::http::{HeaderValue, StatusCode, request};
 use axum::response::{IntoResponse, Response};
+use symfony_stopwatch::Stopwatch;
 use tower::{Layer, Service};
 
 use crate::terminate::{TerminateOnDrop, Termination, Terminations};
@@ -33,10 +35,41 @@ use crate::{
 /// `KernelTerminate` runs once the server has released the response body
 /// (after its last frame, or when the client went away), so the kernel must
 /// be the outermost service.
+///
+/// With a stopwatch ([`Kernel::with_stopwatch`], debug mode), the kernel
+/// times each request as Symfony's `TraceableEventDispatcher` does: it
+/// opens a section, named by the [`StopwatchToken`] it adds to the
+/// request's extensions, times each event dispatch (`kernel.request`,
+/// `kernel.controller`, `kernel.exception`, `kernel.response`, category
+/// `section`) and each listener (named after its type, category
+/// `event_listener`), and the controller (`controller`, category
+/// `section`, until `kernel.response`). `kernel.terminate` reopens the
+/// section. The request runs in a [`Stopwatch::scope`], so concurrent
+/// requests keep their sections apart. Without a stopwatch, nothing is
+/// timed.
 pub struct Kernel<S> {
     inner: S,
     dispatcher: Arc<EventDispatcher>,
     terminations: Terminations,
+    stopwatch: Option<Arc<Stopwatch>>,
+}
+
+/// Names the stopwatch section of a request, as Symfony's
+/// `_stopwatch_token` request attribute: read the request's events back
+/// with `Stopwatch::section_events(token.as_str())` once it is answered.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StopwatchToken(String);
+
+impl StopwatchToken {
+    /// A token no other request of this process has.
+    fn next() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        Self(format!("{:06x}", NEXT.fetch_add(1, Ordering::Relaxed)))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
 }
 
 impl<S> Kernel<S> {
@@ -45,7 +78,14 @@ impl<S> Kernel<S> {
             inner,
             dispatcher: Arc::new(dispatcher),
             terminations: Terminations::default(),
+            stopwatch: None,
         }
+    }
+
+    /// Times every request with `stopwatch`: the debug mode.
+    pub fn with_stopwatch(mut self, stopwatch: Arc<Stopwatch>) -> Self {
+        self.stopwatch = Some(stopwatch);
+        self
     }
 
     /// The `KernelTerminate` listeners of this kernel and its clones that
@@ -61,6 +101,7 @@ impl<S: Clone> Clone for Kernel<S> {
             inner: self.inner.clone(),
             dispatcher: Arc::clone(&self.dispatcher),
             terminations: self.terminations.clone(),
+            stopwatch: self.stopwatch.clone(),
         }
     }
 }
@@ -83,7 +124,17 @@ where
         let inner = self.inner.clone();
         let dispatcher = Arc::clone(&self.dispatcher);
         let terminations = self.terminations.clone();
-        Box::pin(async move { Ok(handle(dispatcher, terminations, inner, request).await) })
+        let stopwatch = self.stopwatch.clone();
+        Box::pin(async move {
+            let response = match &stopwatch {
+                Some(timer) => {
+                    let handled = handle(dispatcher, terminations, inner, request, Some(timer));
+                    timer.scope(handled).await
+                }
+                None => handle(dispatcher, terminations, inner, request, None).await,
+            };
+            Ok(response)
+        })
     }
 }
 
@@ -91,24 +142,40 @@ async fn handle<S>(
     dispatcher: Arc<EventDispatcher>,
     terminations: Terminations,
     mut inner: S,
-    request: Request,
+    mut request: Request,
+    stopwatch: Option<&Arc<Stopwatch>>,
 ) -> Response
 where
     S: Service<Request, Response = Response>,
     S::Error: IntoKernelError,
 {
+    let timer = stopwatch.map(|stopwatch| &**stopwatch);
+    let token = timer.map(|timer| {
+        let token = StopwatchToken::next();
+        request.extensions_mut().insert(token.clone());
+        // Opening a new section at the scope's root cannot fail.
+        let _ = timer.open_section(None);
+        token
+    });
     let mut event = KernelRequest {
         request,
         response: None,
     };
-    dispatcher.dispatch(&mut event).await;
+    dispatcher
+        .dispatch_timed(&mut event, "kernel.request", timer)
+        .await;
     let KernelRequest { request, response } = event;
 
     let (parts, response) = match response {
         Some(response) => (request.into_parts().0, response),
         None => {
             let mut event = KernelController { request };
-            dispatcher.dispatch(&mut event).await;
+            dispatcher
+                .dispatch_timed(&mut event, "kernel.controller", timer)
+                .await;
+            if let Some(timer) = timer {
+                timer.start("controller", "section");
+            }
             let (parts, body) = event.request.into_parts();
             let request = Request::from_parts(parts.clone(), body);
             let ready = poll_fn(|cx| inner.poll_ready(cx))
@@ -123,24 +190,37 @@ where
             };
             let response = match outcome {
                 Ok(mut response) => match response.extensions_mut().remove::<KernelError>() {
-                    Some(error) => on_exception(&dispatcher, &parts, error, Some(response)).await,
+                    Some(error) => {
+                        on_exception(&dispatcher, &parts, error, Some(response), timer).await
+                    }
                     None => response,
                 },
-                Err(error) => on_exception(&dispatcher, &parts, error, None).await,
+                Err(error) => on_exception(&dispatcher, &parts, error, None, timer).await,
             };
             (parts, response)
         }
     };
 
+    if let Some(timer) = timer {
+        // Started only when the controller ran.
+        let _ = timer.stop("controller");
+    }
     let mut event = KernelResponse {
         request: parts,
         response,
     };
-    dispatcher.dispatch(&mut event).await;
+    dispatcher
+        .dispatch_timed(&mut event, "kernel.response", timer)
+        .await;
     let KernelResponse {
         request: parts,
         response,
     } = event;
+    let timing = stopwatch.zip(token).map(|(stopwatch, token)| {
+        // The section this function opened, still the current one.
+        let _ = stopwatch.stop_section(token.as_str());
+        (Arc::clone(stopwatch), token)
+    });
 
     if !dispatcher.has_listeners::<KernelTerminate>() {
         return response;
@@ -152,7 +232,12 @@ where
     };
     let body = TerminateOnDrop {
         inner: body,
-        termination: Some(Termination::new(dispatcher, terminate, &terminations)),
+        termination: Some(Termination::new(
+            dispatcher,
+            terminate,
+            &terminations,
+            timing,
+        )),
     };
     Response::from_parts(response_parts, Body::new(body))
 }
@@ -162,13 +247,16 @@ async fn on_exception(
     request: &request::Parts,
     error: KernelError,
     failed: Option<Response>,
+    timer: Option<&Stopwatch>,
 ) -> Response {
     let mut event = KernelException {
         request: request.clone(),
         error,
         response: None,
     };
-    dispatcher.dispatch(&mut event).await;
+    dispatcher
+        .dispatch_timed(&mut event, "kernel.exception", timer)
+        .await;
     if let Some(response) = event.response {
         return response;
     }
@@ -205,6 +293,7 @@ async fn on_exception(
 pub struct KernelLayer {
     dispatcher: Arc<EventDispatcher>,
     terminations: Terminations,
+    stopwatch: Option<Arc<Stopwatch>>,
 }
 
 impl KernelLayer {
@@ -212,7 +301,14 @@ impl KernelLayer {
         Self {
             dispatcher: Arc::new(dispatcher),
             terminations: Terminations::default(),
+            stopwatch: None,
         }
+    }
+
+    /// The kernels this layer builds time every request with `stopwatch`.
+    pub fn with_stopwatch(mut self, stopwatch: Arc<Stopwatch>) -> Self {
+        self.stopwatch = Some(stopwatch);
+        self
     }
 
     /// The `KernelTerminate` listeners of every kernel this layer built that
@@ -230,6 +326,7 @@ impl<S> Layer<S> for KernelLayer {
             inner,
             dispatcher: Arc::clone(&self.dispatcher),
             terminations: self.terminations.clone(),
+            stopwatch: self.stopwatch.clone(),
         }
     }
 }

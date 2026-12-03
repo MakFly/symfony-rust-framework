@@ -799,7 +799,9 @@ version = "0.0.0"
 dependencies = [
  "axum",
  "hyper",
+ "symfony-clock",
  "symfony-http-kernel-macros",
+ "symfony-stopwatch",
  "tokio",
  "tower",
  "trybuild",
