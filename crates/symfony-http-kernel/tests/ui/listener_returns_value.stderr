@@ -1,0 +1,5 @@
+error: a listener returns nothing
+ --> tests/ui/listener_returns_value.rs:4:51
+  |
+4 | async fn on_request(event: &mut KernelRequest) -> bool {
+  |                                                   ^^^^
