@@ -1,1 +1,111 @@
 //! The #[listener] attribute (US-2.4, DEV-SFR-9).
+
+use proc_macro::TokenStream;
+use quote::{quote, quote_spanned};
+use syn::spanned::Spanned;
+use syn::{Error, FnArg, ItemFn, LitInt, ReturnType, Type, parse_macro_input};
+
+/// Turns `async fn name(event: &mut E)` into a unit struct `name` that
+/// implements `symfony_http_kernel::Listener` for the event `E`.
+///
+/// `E` must implement `symfony_http_kernel::Event`, otherwise the crate does
+/// not compile. `priority` is optional (default 0); higher runs first.
+#[proc_macro_attribute]
+pub fn listener(attr: TokenStream, item: TokenStream) -> TokenStream {
+    let mut priority: Option<LitInt> = None;
+    let parser = syn::meta::parser(|meta| {
+        if meta.path.is_ident("priority") {
+            priority = Some(meta.value()?.parse()?);
+            Ok(())
+        } else {
+            Err(meta.error("unsupported listener argument, expected `priority = <i32>`"))
+        }
+    });
+    parse_macro_input!(attr with parser);
+    let function = parse_macro_input!(item as ItemFn);
+    expand(priority, function)
+        .unwrap_or_else(Error::into_compile_error)
+        .into()
+}
+
+fn expand(priority: Option<LitInt>, function: ItemFn) -> syn::Result<proc_macro2::TokenStream> {
+    let signature = &function.sig;
+    if signature.asyncness.is_none() {
+        return Err(Error::new(
+            signature.fn_token.span(),
+            "a listener must be an `async fn`",
+        ));
+    }
+    if !signature.generics.params.is_empty() || signature.generics.where_clause.is_some() {
+        return Err(Error::new(
+            signature.generics.span(),
+            "a listener cannot be generic",
+        ));
+    }
+    if let ReturnType::Type(_, ty) = &signature.output {
+        return Err(Error::new(ty.span(), "a listener returns nothing"));
+    }
+    let event = event_type(&function)?;
+    let priority = match priority {
+        Some(literal) => {
+            literal.base10_parse::<i32>()?;
+            quote!(#literal)
+        }
+        None => quote!(0),
+    };
+
+    let name = &signature.ident;
+    let visibility = &function.vis;
+    let docs = function
+        .attrs
+        .iter()
+        .filter(|attribute| attribute.path().is_ident("doc"));
+    let event_binding = quote_spanned!(event.span()=> type Event = #event;);
+
+    Ok(quote! {
+        #(#docs)*
+        #[allow(non_camel_case_types)]
+        #[derive(Clone, Copy, Debug, Default)]
+        #visibility struct #name;
+
+        impl ::symfony_http_kernel::Listener for #name {
+            #event_binding
+            const PRIORITY: i32 = #priority;
+
+            fn handle<'a>(
+                &'a self,
+                event: &'a mut Self::Event,
+            ) -> ::symfony_http_kernel::BoxFuture<'a> {
+                #function
+                ::std::boxed::Box::pin(#name(event))
+            }
+        }
+    })
+}
+
+/// Returns `E` from the single `event: &mut E` argument.
+fn event_type(function: &ItemFn) -> syn::Result<&Type> {
+    let inputs = &function.sig.inputs;
+    let expected =
+        "a listener takes exactly one argument: `event: &mut E` where `E` implements `Event`";
+    let mut arguments = inputs.iter();
+    let (Some(argument), None) = (arguments.next(), arguments.next()) else {
+        let span = if inputs.is_empty() {
+            function.sig.ident.span()
+        } else {
+            inputs.span()
+        };
+        return Err(Error::new(span, expected));
+    };
+    let FnArg::Typed(typed) = argument else {
+        return Err(Error::new(argument.span(), expected));
+    };
+    match &*typed.ty {
+        Type::Reference(reference)
+            if reference.mutability.is_some() && reference.lifetime.is_none() =>
+        {
+            Ok(&reference.elem)
+        }
+        other => Err(Error::new(other.span(), expected)),
+    }
+}
