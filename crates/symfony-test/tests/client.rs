@@ -10,7 +10,9 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use axum::extract::State;
-use axum::http::{HeaderMap, Method, Request, StatusCode, Version, header};
+use axum::http::{
+    HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode, Version, header,
+};
 use axum::response::{IntoResponse, Redirect};
 use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
@@ -71,6 +73,35 @@ fn app() -> Router {
             get(|| async { (StatusCode::NOT_MODIFIED, [(header::LOCATION, "/new")]) }),
         )
         .route("/no-location", get(|| async { StatusCode::FOUND }))
+        .route(
+            "/host-redirect",
+            get(|| async { Redirect::to("https://app.test/new") }),
+        )
+        .route(
+            "/malformed",
+            get(|| async {
+                (
+                    StatusCode::FOUND,
+                    [(header::LOCATION, "/reset?token=SE CRET")],
+                )
+            }),
+        )
+        .route(
+            "/token",
+            get(|| async {
+                let mut key = HeaderValue::from_static("SECRET");
+                key.set_sensitive(true);
+                (
+                    StatusCode::UNAUTHORIZED,
+                    [(HeaderName::from_static("x-api-key"), key)],
+                    Json(json!({
+                        "user": "ada",
+                        "access_token": "SECRET",
+                        "nested": [{ "Password": "SECRET" }],
+                    })),
+                )
+            }),
+        )
         .route("/upload", post(|| async { StatusCode::PAYLOAD_TOO_LARGE }))
         .route(
             "/broken",
@@ -225,10 +256,20 @@ async fn try_send_returns_body_read_errors(client: Client) {
 
 /// Stands in for a facade crate that re-exports `symfony_test` under its own
 /// path and records that the generated code went through it.
+///
+/// Its `Client` is its own type: generated code that built a
+/// `::symfony_test::Client` instead would not compile against
+/// `client: facade::Client`.
 mod facade {
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    pub use symfony_test::Client;
+    pub struct Client(pub symfony_test::Client);
+
+    impl Client {
+        pub fn new(app: axum::Router) -> Self {
+            Self(symfony_test::Client::new(app))
+        }
+    }
 
     pub static USED: AtomicBool = AtomicBool::new(false);
 
@@ -244,9 +285,37 @@ mod facade {
 async fn the_crate_argument_routes_generated_code_through_a_facade(client: facade::Client) {
     assert!(facade::USED.load(Ordering::SeqCst));
     client
+        .0
         .request(Method::GET, "/")
         .await
         .assert_response_is_successful();
+}
+
+#[symfony_test::test(app = app)]
+async fn a_304_is_not_followed(mut client: Client) {
+    client.follow_redirects(true);
+    client
+        .request(Method::GET, "/not-modified")
+        .await
+        .assert_response_status_code_same(304);
+}
+
+#[symfony_test::test(app = app)]
+async fn the_host_header_names_the_current_host(mut client: Client) {
+    client.follow_redirects(true);
+    let request = Request::get("/host-redirect")
+        .header(header::HOST, "app.test")
+        .body(axum::body::Body::empty())
+        .unwrap();
+    assert_eq!(client.send(request).await.text(), "new");
+}
+
+#[symfony_test::test(app = app)]
+async fn a_malformed_location_is_returned_not_followed(mut client: Client) {
+    client.follow_redirects(true);
+    let response = client.request(Method::GET, "/malformed").await;
+    response.assert_response_status_code_same(302);
+    assert!(!format!("{response:?}").contains("SE CRET"));
 }
 
 // Criterion 2: Symfony assertion names, plus assert_json_path. Each one
@@ -365,4 +434,33 @@ async fn failure_messages_and_debug_hide_credentials_and_long_bodies(client: Cli
     assert!(debug.contains("set-cookie: [redacted]"), "{debug}");
     assert!(debug.contains("authorization: [redacted]"), "{debug}");
     assert!(!debug.contains("SECRET"), "{debug}");
+}
+
+#[symfony_test::test(app = app)]
+async fn short_json_bodies_hide_sensitive_keys(client: Client) {
+    let response = client.request(Method::GET, "/token").await;
+    let panic = catch_unwind(AssertUnwindSafe(|| {
+        response.assert_response_is_successful();
+    }))
+    .expect_err("a 401 is not successful");
+    let message = panic.downcast_ref::<String>().unwrap();
+    assert!(message.contains(r#""user":"ada""#), "{message}");
+    assert!(
+        message.contains(r#""access_token":"[redacted]""#),
+        "{message}"
+    );
+    assert!(message.contains(r#""Password":"[redacted]""#), "{message}");
+    assert!(!message.contains("SECRET"), "{message}");
+    let debug = format!("{response:?}");
+    assert!(
+        debug.contains(r#"\"access_token\":\"[redacted]\""#),
+        "{debug}"
+    );
+}
+
+#[symfony_test::test(app = app)]
+async fn debug_hides_headers_marked_sensitive(client: Client) {
+    let response = client.request(Method::GET, "/token").await;
+    let debug = format!("{response:?}");
+    assert!(debug.contains("x-api-key: [redacted]"), "{debug}");
 }

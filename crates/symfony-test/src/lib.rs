@@ -28,6 +28,7 @@ use std::convert::Infallible;
 use std::fmt;
 
 use axum::body::{Body, Bytes, HttpBody};
+use axum::http::uri::Authority;
 use axum::http::{
     HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode, Uri, header,
 };
@@ -120,12 +121,19 @@ impl Client {
         loop {
             let request = Request::from_parts(parts.clone(), Body::from(body.clone()));
             let response = self.call(request).await;
+            let host = parts
+                .headers
+                .get(header::HOST)
+                .and_then(|value| value.to_str().ok());
             let next = response
                 .headers()
                 .get(header::LOCATION)
                 .and_then(|value| value.to_str().ok())
-                .filter(|_| response.status().is_redirection())
-                .and_then(|location| resolve(&parts.uri, location));
+                .filter(|_| {
+                    // Not 300, 304 or 305: those carry no redirect to follow.
+                    matches!(response.status().as_u16(), 301 | 302 | 303 | 307 | 308)
+                })
+                .and_then(|location| resolve(&parts.uri, host, location));
             let Some(next) = next else {
                 return TestResponse::read(response).await;
             };
@@ -181,57 +189,72 @@ pub enum ClientError {
 }
 
 /// Resolves a `Location` header against the URI that produced it, following
-/// RFC 3986 section 5.2 (the fragment is dropped).
+/// RFC 3986 section 5.2 (the fragment is dropped, dot segments are removed).
 ///
-/// Returns `None` when the location names another host than the current one
-/// (`localhost` when the request URI has no host): the client has no network,
-/// so it stops there and hands back the redirect, and the request headers
-/// (`Authorization`, `Cookie`) never leave for that host.
-fn resolve(current: &Uri, location: &str) -> Option<Uri> {
+/// Returns `None`, so the client stops and hands back the redirect, when:
+/// - the location names another host than the current one: the request URI's
+///   host, else the `Host` header, else `localhost`. Hosts compare without
+///   case, and ports compare after filling in the location scheme's default
+///   (80 or 443). The client has no network, and the request headers
+///   (`Authorization`, `Cookie`) never leave for another host.
+/// - the location is not a valid URI reference.
+fn resolve(current: &Uri, host_header: Option<&str>, location: &str) -> Option<Uri> {
     let location = location.split('#').next().unwrap_or_default();
     let absolute = match location.strip_prefix("//") {
         Some(_) => format!("{}:{location}", current.scheme_str().unwrap_or("http")),
         None => location.to_owned(),
     };
-    if let Ok(target) = absolute.parse::<Uri>()
-        && target.scheme().is_some()
+    let (prefix, path, query) = if let Ok(target) = absolute.parse::<Uri>()
+        && let Some(scheme) = target.scheme_str()
     {
+        let authority = target.authority()?;
         let host = current
             .authority()
-            .map_or("localhost", |authority| authority.as_str());
-        if target.authority().map(|authority| authority.as_str()) != Some(host) {
+            .map(Authority::as_str)
+            .or(host_header)
+            .unwrap_or("localhost");
+        if origin(&host.parse().ok()?, scheme) != origin(authority, scheme) {
             return None;
         }
-        let path = target.path_and_query().map_or("/", |path| path.as_str());
-        return Some(if current.authority().is_some() {
-            target
-        } else {
-            path.parse().ok()?
-        });
-    }
-    let (path, query) = match location.split_once('?') {
-        Some((path, query)) => (path, Some(query)),
-        None => (location, None),
-    };
-    let base = current.path();
-    let (path, query) = if path.is_empty() {
-        (base.to_owned(), query.or(current.query()))
-    } else if path.starts_with('/') {
-        (remove_dot_segments(path), query)
+        let prefix = match current.authority() {
+            Some(_) => format!("{scheme}://{authority}"),
+            None => String::new(),
+        };
+        let path = remove_dot_segments(target.path());
+        (prefix, path, target.query().map(str::to_owned))
     } else {
-        let directory = &base[..=base.rfind('/').unwrap_or(0)];
-        (remove_dot_segments(&format!("{directory}{path}")), query)
+        let (path, query) = match location.split_once('?') {
+            Some((path, query)) => (path, Some(query)),
+            None => (location, None),
+        };
+        let base = current.path();
+        let (path, query) = if path.is_empty() {
+            (base.to_owned(), query.or(current.query()))
+        } else if path.starts_with('/') {
+            (remove_dot_segments(path), query)
+        } else {
+            let directory = &base[..=base.rfind('/').unwrap_or(0)];
+            (remove_dot_segments(&format!("{directory}{path}")), query)
+        };
+        let prefix = match (current.scheme_str(), current.authority()) {
+            (Some(scheme), Some(authority)) => format!("{scheme}://{authority}"),
+            _ => String::new(),
+        };
+        (prefix, path, query.map(str::to_owned))
     };
     let query = query.map(|query| format!("?{query}")).unwrap_or_default();
-    let target = match (current.scheme_str(), current.authority()) {
-        (Some(scheme), Some(authority)) => format!("{scheme}://{authority}{path}{query}"),
-        _ => format!("{path}{query}"),
+    format!("{prefix}{path}{query}").parse().ok()
+}
+
+/// Lowercase host and port, the port defaulting to the scheme's.
+fn origin(authority: &Authority, scheme: &str) -> (String, Option<u16>) {
+    let default = match scheme {
+        "http" => Some(80),
+        "https" => Some(443),
+        _ => None,
     };
-    Some(
-        target
-            .parse()
-            .unwrap_or_else(|error| panic!("invalid redirect location {location:?}: {error}")),
-    )
+    let port = authority.port_u16().or(default);
+    (authority.host().to_ascii_lowercase(), port)
 }
 
 /// RFC 3986 section 5.2.4 for an absolute path: drops `.` and `..` segments.
@@ -258,8 +281,9 @@ fn remove_dot_segments(path: &str) -> String {
 ///
 /// Assertions panic with a message naming what was expected and what came
 /// back, and return `&Self` so they chain. Failure messages and `Debug` show
-/// the status, the redacted headers and the first 256 characters
-/// of the body only, so tokens do not end up in CI logs.
+/// the status, the redacted headers and the first 256 characters of the body
+/// only, with the values of sensitive JSON keys (see `SENSITIVE_KEYS`) hidden,
+/// so tokens do not end up in CI logs.
 pub struct TestResponse {
     status: StatusCode,
     headers: HeaderMap,
@@ -387,7 +411,13 @@ impl TestResponse {
     }
 
     fn body_preview(&self) -> String {
-        let text = self.text();
+        let text = match serde_json::from_slice::<Value>(&self.body) {
+            Ok(mut document) => {
+                redact_json(&mut document);
+                document.to_string()
+            }
+            Err(_) => self.text(),
+        };
         match text.char_indices().nth(BODY_PREVIEW) {
             Some((end, _)) => format!("{}... ({} bytes, truncated)", &text[..end], self.body.len()),
             None => text,
@@ -411,15 +441,54 @@ impl fmt::Debug for TestResponse {
     }
 }
 
-/// Hides credentials in a header value: `Authorization`, `Cookie` and
-/// `Set-Cookie` entirely, the query and fragment of a `Location`.
+/// JSON keys whose values are hidden in failure messages and `Debug`, matched
+/// case-insensitively as substrings (`access_token`, `X-Api-Key`...).
+const SENSITIVE_KEYS: [&str; 8] = [
+    "token",
+    "password",
+    "secret",
+    "authorization",
+    "cookie",
+    "api_key",
+    "apikey",
+    "credential",
+];
+
+/// Replaces the value of every sensitive key, at any depth, with
+/// `"[redacted]"`.
+fn redact_json(value: &mut Value) {
+    match value {
+        Value::Object(map) => {
+            for (key, value) in map.iter_mut() {
+                let key = key.to_ascii_lowercase();
+                if SENSITIVE_KEYS
+                    .iter()
+                    .any(|sensitive| key.contains(sensitive))
+                {
+                    *value = Value::String("[redacted]".to_owned());
+                } else {
+                    redact_json(value);
+                }
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(redact_json),
+        _ => {}
+    }
+}
+
+/// Hides credentials in a header value: values marked sensitive and
+/// `Authorization`, `Cookie` and `Set-Cookie` entirely, the query and fragment
+/// of a `Location`.
 fn redact(name: &HeaderName, value: &HeaderValue) -> String {
+    if value.is_sensitive()
+        || [header::AUTHORIZATION, header::COOKIE, header::SET_COOKIE].contains(name)
+    {
+        return "[redacted]".to_owned();
+    }
     let Ok(value) = value.to_str() else {
         return "[non-UTF-8]".to_owned();
     };
-    if [header::AUTHORIZATION, header::COOKIE, header::SET_COOKIE].contains(name) {
-        "[redacted]".to_owned()
-    } else if *name == header::LOCATION
+    if *name == header::LOCATION
         && let Some(end) = value.find(['?', '#'])
     {
         format!("{}{}[redacted]", &value[..end], &value[end..=end])
@@ -474,18 +543,46 @@ mod tests {
         ];
         for (location, expected) in cases {
             assert_eq!(
-                resolve(&base, location).unwrap().to_string(),
+                resolve(&base, None, location).unwrap().to_string(),
                 expected,
                 "{location:?}"
             );
         }
         let base: Uri = "/catalogue/articles".parse().unwrap();
         assert_eq!(
-            resolve(&base, "?page=2").unwrap(),
+            resolve(&base, None, "?page=2").unwrap(),
             "/catalogue/articles?page=2"
         );
-        assert_eq!(resolve(&base, "http://localhost/x").unwrap(), "/x");
-        assert_eq!(resolve(&base, "//other/x"), None);
-        assert_eq!(resolve(&base, "https://idp.example/login"), None);
+        assert_eq!(resolve(&base, None, "http://localhost/x").unwrap(), "/x");
+        assert_eq!(resolve(&base, None, "//other/x"), None);
+        assert_eq!(resolve(&base, None, "https://idp.example/login"), None);
+    }
+
+    #[test]
+    fn resolve_compares_hosts_without_case_and_with_default_ports() {
+        let base: Uri = "https://app.test/start".parse().unwrap();
+        for location in ["https://APP.TEST/new", "https://app.test:443/new"] {
+            assert!(resolve(&base, None, location).is_some(), "{location}");
+        }
+        assert_eq!(resolve(&base, None, "https://app.test:8443/new"), None);
+        let base: Uri = "/start".parse().unwrap();
+        assert_eq!(
+            resolve(&base, Some("app.test:8080"), "http://app.test/new"),
+            None
+        );
+    }
+
+    #[test]
+    fn resolve_removes_dot_segments_from_absolute_locations() {
+        let base: Uri = "/start".parse().unwrap();
+        assert_eq!(
+            resolve(&base, None, "http://localhost/archive/../new").unwrap(),
+            "/new"
+        );
+        let base: Uri = "http://a/start".parse().unwrap();
+        assert_eq!(
+            resolve(&base, None, "http://a/b/./c/../d?q").unwrap(),
+            "http://a/b/d?q"
+        );
     }
 }
