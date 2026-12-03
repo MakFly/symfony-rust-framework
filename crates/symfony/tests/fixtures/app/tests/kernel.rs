@@ -1,15 +1,16 @@
 use std::collections::HashMap;
 use std::io;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, UNIX_EPOCH};
 
-use app::{Container, routes};
+use app::{Container, Timed, routes};
 use symfony::Kernel;
 use symfony::axum::Router;
 use symfony::axum::http::Method;
-use symfony::clock::{Clock, MockClock, NativeClock};
+use symfony::clock::{Clock, MockClock, Modify, NativeClock};
 use symfony::config::Environment;
 use symfony::container::Overrides;
+use symfony::stopwatch::Stopwatch;
 use symfony::test::Client;
 use tracing_subscriber::layer::SubscriberExt;
 
@@ -131,4 +132,67 @@ async fn app_debug_off_hides_the_error_detail(client: Client) {
         !body.contains("detail") && !body.contains("password"),
         "{body}"
     );
+}
+
+#[test]
+fn stopwatch_is_autowired_and_reads_the_container_clock() {
+    let mock = Arc::new(MockClock::new(UNIX_EPOCH + Duration::from_secs(FROZEN)));
+    let clock: Arc<dyn Clock> = mock.clone();
+    let kernel = kernel("0", &Overrides::new().set::<dyn Clock>(clock));
+    let stopwatch = kernel.container().get::<Stopwatch>();
+    let timed = kernel.container().get::<Timed>();
+    assert!(Arc::ptr_eq(timed.stopwatch(), &stopwatch), "one shared stopwatch");
+
+    stopwatch.start("query", "app");
+    mock.modify(Modify::Add(Duration::from_millis(42)));
+    let event = stopwatch.stop("query").unwrap();
+    assert_eq!(event.duration(), Duration::from_millis(42));
+}
+
+/// The container's stopwatch of the app the running test drives.
+fn timed_app(debug: &str, stopwatch: &OnceLock<Arc<Stopwatch>>) -> Router {
+    let kernel = kernel(debug, &mock_clock());
+    assert!(stopwatch.set(kernel.container().get::<Stopwatch>()).is_ok());
+    kernel.router()
+}
+
+static DEBUG_STOPWATCH: OnceLock<Arc<Stopwatch>> = OnceLock::new();
+
+fn debug_timed_app() -> Router {
+    timed_app("1", &DEBUG_STOPWATCH)
+}
+
+#[symfony::test(app = debug_timed_app)]
+async fn debug_request_is_timed_in_a_section(client: Client) {
+    let response = client.request(Method::GET, "/timed").await;
+    response.assert_response_is_successful();
+    let body = response.text();
+    let (token, events) = body.split_once('\n').unwrap();
+
+    // Seen by the handler: its request's section, timed by the mock clock.
+    assert_ne!(token, "none");
+    assert_eq!(
+        events,
+        "__section__:7,kernel.request:0,kernel.controller:0,controller:7,work:7"
+    );
+    // Once the request is over, its section has left the stopwatch.
+    let stopwatch = DEBUG_STOPWATCH.get().unwrap();
+    assert!(stopwatch.is_empty());
+}
+
+static NO_DEBUG_STOPWATCH: OnceLock<Arc<Stopwatch>> = OnceLock::new();
+
+fn no_debug_timed_app() -> Router {
+    timed_app("0", &NO_DEBUG_STOPWATCH)
+}
+
+#[symfony::test(app = no_debug_timed_app)]
+async fn request_outside_debug_is_not_timed(client: Client) {
+    let response = client.request(Method::GET, "/timed").await;
+    response.assert_response_is_successful();
+    // The handler's own event, and nothing from the kernel: no section.
+    assert_eq!(response.text(), "none\nwork:7");
+    let stopwatch = NO_DEBUG_STOPWATCH.get().unwrap();
+    assert!(stopwatch.sections().is_empty());
+    assert!(stopwatch.get_event("__section__.child").is_err());
 }

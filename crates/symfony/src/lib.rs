@@ -4,7 +4,7 @@
 //! of this crate ([`container`], [`routing`], [`http_kernel`], [`config`],
 //! [`console`], [`clock`], [`log`], [`error`], [`server`], and [`test`] for
 //! tests). An optional brick is a Cargo feature whose module does not exist
-//! without it; the first one, `profiler`, comes with DEV-SFR-81.
+//! without it: `stopwatch` (on by default, DEV-SFR-79) adds [`stopwatch`].
 //!
 //! ```toml
 //! [dependencies]
@@ -49,7 +49,12 @@
 //!   [`console::Command`], which is tagged by autoconfiguration;
 //! - `APP_DEBUG` sets the server's debug mode
 //!   ([`server::with_error_handling`]): the detail, class and trace of a 500
-//!   error are shown only in debug mode.
+//!   error are shown only in debug mode;
+//! - with the `stopwatch` feature, `Arc<Stopwatch>` is a service reading
+//!   the container's `Arc<dyn Clock>`, and in debug mode the kernel
+//!   ([`http_kernel::Kernel::with_stopwatch`]) times each request in a
+//!   section of it: the event dispatches, the listeners and the handler.
+//!   Outside debug mode nothing is timed.
 
 #[cfg(feature = "runtime")]
 pub use symfony_clock as clock;
@@ -69,6 +74,8 @@ pub use symfony_log as log;
 pub use symfony_routing as routing;
 #[cfg(feature = "runtime")]
 pub use symfony_server as server;
+#[cfg(feature = "stopwatch")]
+pub use symfony_stopwatch as stopwatch;
 /// The test client and assertions; `#[symfony::test]` is the test attribute.
 #[cfg(feature = "runtime")]
 pub use symfony_test as test;

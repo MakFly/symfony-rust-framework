@@ -3,5 +3,6 @@ fn main() {
     symfony_container_codegen::export_services_reexporting(&[
         ("symfony_clock", "clock"),
         ("symfony_console", "console"),
+        ("symfony_stopwatch", "stopwatch"),
     ]);
 }

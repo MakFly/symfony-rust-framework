@@ -125,6 +125,7 @@ fn application_container_names_framework_services_through_symfony() {
         "::std::sync::Arc<::symfony::clock::NativeClock>",
         "::std::sync::Arc<dyn ::symfony::clock::Clock>",
         "impl ::symfony::container::Provide<::symfony::console::Commands> for Container",
+        "::std::sync::Arc<::symfony::stopwatch::Stopwatch>",
     ] {
         assert!(code.contains(expected), "no `{expected}` in:\n{code}");
     }
@@ -198,4 +199,15 @@ fn symfony_test_attribute_works_with_symfony_in_dev_dependencies_only() {
 fn app_debug_sets_the_server_debug_mode() {
     assert_app_test_passes("app_debug_on_shows_the_error_detail");
     assert_app_test_passes("app_debug_off_hides_the_error_detail");
+}
+
+#[test]
+fn stopwatch_is_autowired_through_symfony() {
+    assert_app_test_passes("stopwatch_is_autowired_and_reads_the_container_clock");
+}
+
+#[test]
+fn debug_kernel_times_each_request_in_a_stopwatch_section() {
+    assert_app_test_passes("debug_request_is_timed_in_a_section");
+    assert_app_test_passes("request_outside_debug_is_not_timed");
 }

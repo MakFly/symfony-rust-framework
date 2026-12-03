@@ -1,13 +1,16 @@
 //! An application that depends on `symfony` alone.
 
 use std::sync::Arc;
-use std::time::UNIX_EPOCH;
+use std::time::{Duration, UNIX_EPOCH};
 
+use symfony::axum::Extension;
 use symfony::axum::extract::State;
 use symfony::clock::Clock;
 use symfony::console::{Command, CommandFuture, clap};
 use symfony::container::service;
+use symfony::http_kernel::StopwatchToken;
 use symfony::routing::{Routes, route, routes};
+use symfony::stopwatch::Stopwatch;
 
 include!(concat!(env!("OUT_DIR"), "/container.rs"));
 
@@ -15,7 +18,7 @@ include!(concat!(env!("OUT_DIR"), "/container.rs"));
 #[allow(unused_imports)]
 use symfony::{
     clock as _, config as _, console as _, container as _, error as _, http_kernel as _, log as _,
-    routing as _, server as _, test as _,
+    routing as _, server as _, stopwatch as _, test as _,
 };
 
 /// Tells the time through the framework's clock.
@@ -59,6 +62,43 @@ pub async fn now(State(container): State<Arc<Container>>) -> String {
     container.get::<Greeter>().seconds().to_string()
 }
 
+/// Times its work with the framework's stopwatch.
+#[service]
+pub struct Timed {
+    stopwatch: Arc<Stopwatch>,
+    clock: Arc<dyn Clock>,
+}
+
+impl Timed {
+    pub fn stopwatch(&self) -> &Arc<Stopwatch> {
+        &self.stopwatch
+    }
+}
+
+/// Works 7 ms of the container's clock under the stopwatch event `work`.
+/// Answers the request's stopwatch token (`none` outside debug mode), then
+/// the events of the current section as `name:milliseconds`.
+#[route(GET, "/timed", name = "timed")]
+pub async fn timed(
+    State(container): State<Arc<Container>>,
+    token: Option<Extension<StopwatchToken>>,
+) -> String {
+    let timed = container.get::<Timed>();
+    timed.stopwatch.start("work", "app");
+    timed.clock.sleep(Duration::from_millis(7)).await;
+    timed.stopwatch.stop("work").expect("started above");
+    let token = token.map_or_else(|| "none".to_owned(), |Extension(token)| token.as_str().to_owned());
+    let names = ["__section__", "kernel.request", "kernel.controller", "controller", "work"];
+    let events: Vec<_> = names
+        .into_iter()
+        .filter_map(|name| {
+            let event = timed.stopwatch.get_event(name).ok()?;
+            Some(format!("{name}:{}", event.duration().as_millis()))
+        })
+        .collect();
+    format!("{token}\n{}", events.join(","))
+}
+
 #[route(GET, "/fail", name = "fail")]
 pub async fn fail() -> Result<String, symfony::error::Error> {
     Err(std::io::Error::other("the database rejected the password").into())
@@ -74,5 +114,5 @@ pub mod api {
 }
 
 pub fn routes() -> Routes<Arc<Container>> {
-    routes![now, fail, api::ping]
+    routes![now, timed, fail, api::ping]
 }

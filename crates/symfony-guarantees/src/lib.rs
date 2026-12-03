@@ -408,4 +408,9 @@ pub const EXTRAS: &[Extra] = &[
         MACRO_INPUT,
         Ui("crates/symfony-test/tests/ui/wrong_arity.rs"),
     ),
+    extra(
+        "DEV-SFR-79",
+        "review of DEV-SFR-79: a stopwatch scope cannot be dropped while code runs in it, not a criterion of the story",
+        Ui("crates/symfony-stopwatch/tests/ui/scope_dropped_while_running.rs"),
+    ),
 ];

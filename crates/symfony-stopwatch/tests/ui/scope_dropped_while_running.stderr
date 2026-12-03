@@ -1,0 +1,12 @@
+error[E0505]: cannot move out of `scope` because it is borrowed
+  --> tests/ui/scope_dropped_while_running.rs:12:10
+   |
+ 8 |     let scope = stopwatch.open_scope();
+   |         ----- binding `scope` declared here
+ 9 |     let running = scope.run(async {
+   |                   ----- borrow of `scope` occurs here
+...
+12 |     drop(scope);
+   |          ^^^^^ move out of `scope` occurs here
+13 |     running.await;
+   |     ------- borrow later used here

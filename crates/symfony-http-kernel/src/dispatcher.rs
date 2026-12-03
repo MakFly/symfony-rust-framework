@@ -3,6 +3,8 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
 
+use symfony_stopwatch::Stopwatch;
+
 /// The future a listener returns.
 pub type BoxFuture<'a> = Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
 
@@ -42,6 +44,8 @@ impl<L: Listener> Handler<L::Event> for L {
 
 struct Registered<E> {
     priority: i32,
+    /// The listener's type, the event name its stopwatch timing gets.
+    name: &'static str,
     handler: Box<dyn Handler<E>>,
 }
 
@@ -69,6 +73,7 @@ impl EventDispatcher {
             position,
             Registered {
                 priority: L::PRIORITY,
+                name: std::any::type_name::<L>(),
                 handler: Box::new(listener),
             },
         );
@@ -88,6 +93,32 @@ impl EventDispatcher {
             }
             entry.handler.call(event).await;
         }
+    }
+
+    /// [`EventDispatcher::dispatch`] timed by `stopwatch`, as Symfony's
+    /// `TraceableEventDispatcher`: the dispatch is the event `name`
+    /// (category `section`), each listener an event named after its type
+    /// (category `event_listener`).
+    pub(crate) async fn dispatch_timed<E: Event>(
+        &self,
+        event: &mut E,
+        name: &str,
+        stopwatch: Option<&Stopwatch>,
+    ) {
+        let Some(stopwatch) = stopwatch else {
+            return self.dispatch(event).await;
+        };
+        let dispatch = stopwatch.start(name, "section");
+        for entry in self.registered::<E>() {
+            if event.is_propagation_stopped() {
+                break;
+            }
+            let listener = stopwatch.start(entry.name, "event_listener");
+            entry.handler.call(event).await;
+            // Started just above: stopping cannot fail.
+            let _ = listener.stop();
+        }
+        let _ = dispatch.stop();
     }
 
     fn registered<E: Event>(&self) -> &[Registered<E>] {
