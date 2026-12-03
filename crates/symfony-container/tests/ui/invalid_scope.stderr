@@ -1,0 +1,5 @@
+error: `scope` must be "request"; a service is shared by default
+ --> tests/ui/invalid_scope.rs:3:19
+  |
+3 | #[service(scope = "session")]
+  |                   ^^^^^^^^^

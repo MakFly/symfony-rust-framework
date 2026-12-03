@@ -1,0 +1,2 @@
+error: symfony-container-fixture-tuple-struct@0.0.0: symfony-container-fixture-tuple-struct/src/lib.rs:9: `Reporter` must have named fields
+error: build script logged errors

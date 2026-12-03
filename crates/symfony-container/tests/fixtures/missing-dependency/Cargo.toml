@@ -1,0 +1,12 @@
+[package]
+name = "symfony-container-fixture-missing-dependency"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+symfony-container.workspace = true
+symfony-container-fixture-unexported = { path = "../unexported" }
+
+[build-dependencies]
+symfony-container-codegen.workspace = true

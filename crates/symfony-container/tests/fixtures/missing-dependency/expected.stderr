@@ -1,0 +1,7 @@
+error: service `crate::reports::Reporter` (symfony-container-fixture-missing-dependency/src/reports.rs:7) depends on `Mailer`, which no service provides; services come from this crate and from its direct dependencies that export them
+ --> $OUT_DIR/container.rs:1:1
+  |
+1 | compile_error!("service `crate::reports::Reporter` (symfony-container-fixture-missing-dependency/src/reports.rs:7) depends on `Mailer`, which no service provides; services come from this crate and from its direct dependencies that export them");
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: could not compile `symfony-container-fixture-missing-dependency` (lib) due to 1 previous error

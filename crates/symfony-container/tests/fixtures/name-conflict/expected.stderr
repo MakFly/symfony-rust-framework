@@ -1,0 +1,7 @@
+error: services `crate::Greeter` (symfony-container-fixture-name-conflict/src/lib.rs:7) and `bundle::greeting::Greeter` (symfony-container-fixture-bundle/src/lib.rs:14) are both named `Greeter`; dependencies are matched by type name, so rename one
+ --> $OUT_DIR/container.rs:1:1
+  |
+1 | compile_error!("services `crate::Greeter` (symfony-container-fixture-name-conflict/src/lib.rs:7) and `bundle::greeting::Greeter` (symfony-container-fixture-bundle/src/lib.rs:14) are both named `Greeter`; dependencies are matched by type name, so rename one");
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: could not compile `symfony-container-fixture-name-conflict` (lib) due to 1 previous error

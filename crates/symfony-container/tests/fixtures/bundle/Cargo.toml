@@ -1,0 +1,15 @@
+[package]
+name = "symfony-container-fixture-bundle"
+version = "0.0.0"
+edition = "2024"
+publish = false
+links = "symfony_container_fixture_bundle"
+
+[lib]
+name = "bundle"
+
+[dependencies]
+symfony-container.workspace = true
+
+[build-dependencies]
+symfony-container-codegen.workspace = true

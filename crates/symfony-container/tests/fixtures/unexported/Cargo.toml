@@ -1,0 +1,8 @@
+[package]
+name = "symfony-container-fixture-unexported"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+symfony-container.workspace = true

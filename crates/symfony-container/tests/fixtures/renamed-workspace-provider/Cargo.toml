@@ -1,0 +1,12 @@
+[package]
+name = "symfony-container-fixture-renamed-workspace-provider"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+symfony-container.workspace = true
+mailer.workspace = true
+
+[build-dependencies]
+symfony-container-codegen.workspace = true
