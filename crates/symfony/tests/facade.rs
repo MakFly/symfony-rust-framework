@@ -26,6 +26,11 @@ fn target_dir() -> PathBuf {
 /// `OUT_DIR` lives) are both set on the command line, which wins over the
 /// environment and any `.cargo/config.toml`. `rest` goes after `--`.
 fn cargo(args: &[&str], rest: &[&str]) -> Output {
+    cargo_with_env(args, rest, &[])
+}
+
+/// [`cargo`] with `vars` set in the environment of Cargo and what it runs.
+fn cargo_with_env(args: &[&str], rest: &[&str], vars: &[(&str, &Path)]) -> Output {
     let _lock = CARGO
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -41,7 +46,8 @@ fn cargo(args: &[&str], rest: &[&str]) -> Output {
         .args(["--quiet", "--color", "never", "--manifest-path"])
         .arg(fixtures().join("Cargo.toml"))
         .arg("--target-dir")
-        .arg(&target_dir);
+        .arg(&target_dir)
+        .envs(vars.iter().copied());
     if !rest.is_empty() {
         command.arg("--").args(rest);
     }
@@ -210,4 +216,159 @@ fn stopwatch_is_autowired_through_symfony() {
 fn debug_kernel_times_each_request_in_a_stopwatch_section() {
     assert_app_test_passes("debug_request_is_timed_in_a_section");
     assert_app_test_passes("request_outside_debug_is_not_timed");
+}
+
+/// Runs one test of the profiler app's `tests/profiler.rs`.
+fn assert_profiler_app_test_passes(test: &str) {
+    let output = cargo(
+        &["test", "-p", "facade-profiler-app", "--test", "profiler"],
+        &["--exact", test],
+    );
+    let stdout = assert_success(&output, test);
+    assert!(
+        stdout.contains("1 passed"),
+        "`{test}` did not run:\n{stdout}"
+    );
+}
+
+/// Replaces this crate's directory with `$SYMFONY`, and the line and column
+/// numbers rustc shows (`lib.rs:87:29`, the `87 |` gutter) with `LL` and
+/// `CC`, so editing `src/lib.rs` does not change the frozen message.
+fn normalize(stderr: &str) -> String {
+    let stderr = stderr.replace(env!("CARGO_MANIFEST_DIR"), "$SYMFONY");
+    stderr
+        .lines()
+        .map(|line| {
+            let trimmed = line.trim_start();
+            let digits = trimmed.len()
+                - trimmed
+                    .trim_start_matches(|c: char| c.is_ascii_digit())
+                    .len();
+            let line = if digits > 0 && trimmed[digits..].starts_with(" |") {
+                format!("LL{}", &trimmed[digits..])
+            } else if trimmed.starts_with('|') {
+                format!("   {trimmed}")
+            } else if trimmed.starts_with("-->") {
+                format!("  {trimmed}")
+            } else {
+                line.to_owned()
+            };
+            match line.find(".rs:") {
+                Some(at) if line.trim_start().starts_with("-->") => {
+                    format!("{}.rs:LL:CC\n", &line[..at])
+                }
+                _ => line + "\n",
+            }
+        })
+        .collect()
+}
+
+/// Checks a fixture that must not compile against its `expected.stderr`;
+/// with `SYMFONY_FIXTURES_BLESS=1` (exactly), writes it instead.
+fn assert_frozen(fixture: &str) {
+    let output = cargo(&["check", "-p", &format!("facade-{fixture}")], &[]);
+    assert!(
+        !output.status.success(),
+        "fixture `{fixture}` must not compile"
+    );
+    let actual = normalize(&String::from_utf8_lossy(&output.stderr));
+    let path = fixtures().join(fixture).join("expected.stderr");
+    if std::env::var_os("SYMFONY_FIXTURES_BLESS").is_some_and(|value| value == "1") {
+        fs::write(&path, actual).expect("write expected.stderr");
+        return;
+    }
+    assert_eq!(actual, read(&path));
+}
+
+/// DEV-SFR-81 criterion 1, DEV-SFR-78 criterion 2: `profiler` is an
+/// optional feature, off by default, and without it `symfony::profiler`
+/// does not exist.
+#[test]
+fn without_the_profiler_feature_symfony_profiler_does_not_exist() {
+    assert_frozen("no-profiler");
+}
+
+#[test]
+fn debug_response_carries_a_debug_token_and_its_profile_is_stored() {
+    assert_profiler_app_test_passes("debug_response_carries_a_token_and_its_profile_is_stored");
+}
+
+#[test]
+fn outside_debug_nothing_is_profiled() {
+    assert_profiler_app_test_passes("outside_debug_nothing_is_profiled");
+}
+
+#[test]
+fn base_collectors_and_an_application_collector_fill_the_profile() {
+    assert_profiler_app_test_passes(
+        "base_collectors_and_an_application_collector_fill_the_profile",
+    );
+}
+
+#[test]
+fn test_client_enables_the_profiler_and_reads_typed_collectors() {
+    assert_profiler_app_test_passes("test_client_enables_the_profiler_and_reads_typed_collectors");
+}
+
+/// DEV-SFR-81 criterion 4: `bin/console debug:profiler` lists the latest
+/// profiles, newest first, and shows one by its token.
+#[test]
+fn console_lists_the_latest_profiles_and_shows_one_by_token() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("facade-profiler-console");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("create the cache dir");
+    let output = cargo_with_env(
+        &["test", "-p", "facade-profiler-app", "--test", "profiler"],
+        &[
+            "--exact",
+            "profiles_two_requests_for_the_console",
+            "--nocapture",
+        ],
+        &[("PROFILER_CACHE_DIR", &dir)],
+    );
+    let stdout = assert_success(&output, "profiling two requests");
+    let tokens: Vec<&str> = stdout
+        .lines()
+        .filter_map(|line| line.strip_prefix("token "))
+        .collect();
+    let [first, second] = tokens[..] else {
+        panic!("two profiled requests expected:\n{stdout}");
+    };
+    let console = |args: &[&str]| {
+        let output = cargo_with_env(
+            &["run", "-p", "facade-profiler-app"],
+            args,
+            &[("APP_CACHE_DIR", &dir)],
+        );
+        assert_success(&output, &format!("`console {}`", args.join(" ")))
+    };
+
+    let list = console(&["debug:profiler"]);
+    let rows: Vec<&str> = list.lines().collect();
+    assert!(rows[0].starts_with("Token "), "{list}");
+    assert!(
+        rows[1].starts_with(&second.replace(' ', "  500     unknown  GET     ")),
+        "{list}"
+    );
+    assert!(
+        rows[2].starts_with(&first.replace(' ', "  200     unknown  GET     ")),
+        "{list}"
+    );
+    assert_eq!(rows.len(), 3, "{list}");
+
+    let token = second.split(' ').next().unwrap();
+    let shown = console(&["debug:profiler", token]);
+    assert!(
+        shown.starts_with(&format!("Token: {token}\nURL: GET /fail\nStatus: 500\n")),
+        "{shown}"
+    );
+    for section in [
+        "[exception]",
+        "[request]",
+        "[router]",
+        "[time]",
+        "\"the payment was rejected\"",
+    ] {
+        assert!(shown.contains(section), "no {section} in:\n{shown}");
+    }
 }

@@ -1,0 +1,9 @@
+[package]
+name = "facade-no-profiler"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+# `symfony` with its default features: no `profiler`.
+[dependencies]
+symfony = { path = "../../.." }

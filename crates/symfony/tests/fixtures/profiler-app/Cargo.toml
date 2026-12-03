@@ -1,0 +1,16 @@
+[package]
+name = "facade-profiler-app"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[lib]
+name = "profiler_app"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+symfony = { path = "../../..", features = ["profiler"] }
+
+[build-dependencies]
+symfony = { path = "../../..", default-features = false, features = ["build"] }
