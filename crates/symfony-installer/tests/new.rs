@@ -85,6 +85,8 @@ fn cargo(args: &[&str], rest: &[&str]) -> Output {
         .expect("run cargo on the generated project")
 }
 
+/// Criterion 1 except its last part: the skills of `.agents/skills/` come
+/// with US-12.1 (DEV-SFR-68), so this test does not check them.
 #[test]
 fn skeleton_follows_the_symfony_layout() {
     let project = project();
@@ -106,7 +108,6 @@ fn skeleton_follows_the_symfony_layout() {
         "tests",
         ".env",
         "AGENTS.md",
-        ".agents/skills",
     ] {
         assert!(project.join(path).exists(), "no {path} in the project");
     }
@@ -124,7 +125,8 @@ fn skeleton_follows_the_symfony_layout() {
         "{manifest}"
     );
     assert!(!project.join("src/main.rs").exists() && !project.join("src/bin").exists());
-    assert_eq!(read(&project.join(".env")), "APP_ENV=dev\nAPP_DEBUG=1\n");
+    // `APP_DEBUG` follows `APP_ENV`, so `prod` alone turns debug off.
+    assert_eq!(read(&project.join(".env")), "APP_ENV=dev\n");
     let gitignore = read(&project.join(".gitignore"));
     assert!(
         gitignore.lines().any(|line| line == ".env.local"),
@@ -184,6 +186,75 @@ fn new_refuses_an_existing_directory() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("already exists"), "{stderr}");
     assert_eq!(read(&existing.join("keep.txt")), "mine");
+}
+
+/// A copy of `skeleton/` under `dir`, with local files a developer left.
+fn skeleton_with_local_files(dir: &Path) -> PathBuf {
+    let skeleton = dir.join("skeleton");
+    if dir.exists() {
+        fs::remove_dir_all(dir).expect("remove the previous copy");
+    }
+    fs::create_dir_all(dir).expect("create the temp dir");
+    symfony_installer::new_project(&skeleton).expect("copy the skeleton");
+    for local in [".env.local", ".env.dev.local", "config/.env.local"] {
+        fs::write(skeleton.join(local), "DATABASE_PASSWORD=hunter2\n").expect("write a local file");
+    }
+    fs::create_dir(skeleton.join("target")).expect("create target/");
+    fs::write(skeleton.join("target/junk"), "").expect("write a build file");
+    skeleton
+}
+
+#[test]
+fn new_does_not_copy_local_files() {
+    let dir = tmp().join("local-files");
+    let skeleton = skeleton_with_local_files(&dir);
+    let project = dir.join("copy");
+    symfony_installer::new_project_from(&skeleton, &project).expect("generate");
+    for local in [
+        ".env.local",
+        ".env.dev.local",
+        "config/.env.local",
+        "target",
+    ] {
+        assert!(!project.join(local).exists(), "{local} was copied");
+    }
+    assert!(project.join(".env").exists());
+}
+
+/// Sixteen runs race on one path, fifty times: the check and the creation
+/// of the directory must be one step, or a loser removes the winner's
+/// project (it did in every run before the fix).
+#[test]
+fn concurrent_new_on_one_path_keeps_the_winner() {
+    let dir = tmp().join("concurrent");
+    if dir.exists() {
+        fs::remove_dir_all(&dir).expect("remove the previous run");
+    }
+    fs::create_dir_all(&dir).expect("create the temp dir");
+    for round in 0..50 {
+        let project = dir.join(format!("race{round}"));
+        let results: Vec<_> = std::thread::scope(|scope| {
+            let runs: Vec<_> = (0..16)
+                .map(|_| {
+                    let project = &project;
+                    scope.spawn(|| symfony_installer::new_project(project))
+                })
+                .collect();
+            runs.into_iter().map(|run| run.join().unwrap()).collect()
+        });
+        assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 1);
+        for result in &results {
+            if let Err(error) = result {
+                assert!(
+                    matches!(error, symfony_installer::InstallError::Exists(_)),
+                    "{error}"
+                );
+            }
+        }
+        // The losers left the winner's project whole.
+        assert!(read(&project.join("Cargo.toml")).contains(&format!("name = \"race{round}\"")));
+        assert!(project.join("src/lib.rs").exists());
+    }
 }
 
 /// Kills the console when the test ends, passed or failed.
