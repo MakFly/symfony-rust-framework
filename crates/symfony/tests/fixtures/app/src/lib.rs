@@ -75,8 +75,9 @@ impl Timed {
     }
 }
 
-/// Works 7 ms of the container's clock under the stopwatch event `work`;
-/// answers the request's stopwatch section, `none` outside debug mode.
+/// Works 7 ms of the container's clock under the stopwatch event `work`.
+/// Answers the request's stopwatch token (`none` outside debug mode), then
+/// the events of the current section as `name:milliseconds`.
 #[route(GET, "/timed", name = "timed")]
 pub async fn timed(
     State(container): State<Arc<Container>>,
@@ -86,7 +87,16 @@ pub async fn timed(
     timed.stopwatch.start("work", "app");
     timed.clock.sleep(Duration::from_millis(7)).await;
     timed.stopwatch.stop("work").expect("started above");
-    token.map_or_else(|| "none".to_owned(), |Extension(token)| token.as_str().to_owned())
+    let token = token.map_or_else(|| "none".to_owned(), |Extension(token)| token.as_str().to_owned());
+    let names = ["__section__", "kernel.request", "kernel.controller", "controller", "work"];
+    let events: Vec<_> = names
+        .into_iter()
+        .filter_map(|name| {
+            let event = timed.stopwatch.get_event(name).ok()?;
+            Some(format!("{name}:{}", event.duration().as_millis()))
+        })
+        .collect();
+    format!("{token}\n{}", events.join(","))
 }
 
 #[route(GET, "/fail", name = "fail")]

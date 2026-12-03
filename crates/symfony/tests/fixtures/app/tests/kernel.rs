@@ -166,25 +166,19 @@ fn debug_timed_app() -> Router {
 async fn debug_request_is_timed_in_a_section(client: Client) {
     let response = client.request(Method::GET, "/timed").await;
     response.assert_response_is_successful();
-    let token = response.text();
+    let body = response.text();
+    let (token, events) = body.split_once('\n').unwrap();
 
+    // Seen by the handler: its request's section, timed by the mock clock.
+    assert_ne!(token, "none");
+    assert_eq!(
+        events,
+        "__section__:7,kernel.request:0,kernel.controller:0,controller:7,work:7"
+    );
+    // Once the request is over, its section has left the stopwatch.
     let stopwatch = DEBUG_STOPWATCH.get().unwrap();
-    let events: Vec<_> = stopwatch
-        .section_events(&token)
-        .iter()
-        .map(|event| (event.name().to_owned(), event.duration()))
-        .collect();
-    let seven = Duration::from_millis(7);
-    let expected = [
-        ("__section__", seven),
-        ("kernel.request", Duration::ZERO),
-        ("kernel.controller", Duration::ZERO),
-        ("controller", seven),
-        ("work", seven),
-        ("kernel.response", Duration::ZERO),
-    ]
-    .map(|(name, duration)| (name.to_owned(), duration));
-    assert_eq!(events, expected);
+    assert!(stopwatch.sections().is_empty());
+    assert!(stopwatch.section_events(token).is_empty());
 }
 
 static NO_DEBUG_STOPWATCH: OnceLock<Arc<Stopwatch>> = OnceLock::new();
@@ -197,12 +191,9 @@ fn no_debug_timed_app() -> Router {
 async fn request_outside_debug_is_not_timed(client: Client) {
     let response = client.request(Method::GET, "/timed").await;
     response.assert_response_is_successful();
-    assert_eq!(response.text(), "none");
-
     // The handler's own event, and nothing from the kernel: no section.
+    assert_eq!(response.text(), "none\nwork:7");
     let stopwatch = NO_DEBUG_STOPWATCH.get().unwrap();
-    assert!(stopwatch.get_event("work").is_ok());
-    for kernel_event in ["__section__.child", "kernel.request", "controller"] {
-        assert!(stopwatch.get_event(kernel_event).is_err(), "{kernel_event}");
-    }
+    assert!(stopwatch.sections().is_empty());
+    assert!(stopwatch.get_event("__section__.child").is_err());
 }
