@@ -1,0 +1,5 @@
+error: a listener priority must fit in an `i32`
+ --> tests/ui/listener_priority_out_of_range.rs:3:23
+  |
+3 | #[listener(priority = 3000000000)]
+  |                       ^^^^^^^^^^

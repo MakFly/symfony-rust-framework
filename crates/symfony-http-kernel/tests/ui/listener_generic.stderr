@@ -1,0 +1,5 @@
+error: a listener cannot be generic
+ --> tests/ui/listener_generic.rs:4:20
+  |
+4 | async fn on_request<T>(event: &mut KernelRequest) {
+  |                    ^

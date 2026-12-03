@@ -1,0 +1,5 @@
+error: unsupported listener argument, expected `priority = <i32>`
+ --> tests/ui/listener_unknown_option.rs:3:12
+  |
+3 | #[listener(order = 1)]
+  |            ^^^^^
