@@ -30,6 +30,7 @@
 //! assert!(!format!("{config:?}").contains("hunter2"));
 //! ```
 
+mod dotenv;
 mod environment;
 mod secret;
 mod value;

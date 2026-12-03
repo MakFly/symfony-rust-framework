@@ -1,10 +1,11 @@
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::fmt;
-use std::fs::File;
+use std::fs;
 use std::io::ErrorKind;
 use std::path::Path;
 
-use crate::{ConfigError, EnvValue, FromEnvironment};
+use crate::{ConfigError, EnvValue, FromEnvironment, dotenv};
 
 /// The application environment chosen with `APP_ENV`. Defaults to `dev`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -46,19 +47,27 @@ pub struct Environment {
 
 impl Environment {
     /// Loads the process environment and the `.env` files of `dir`.
-    /// Variables whose name or value is not UTF-8 are ignored.
+    ///
+    /// A real variable whose value is not UTF-8 is an error naming it: it
+    /// must not fall back to a lower-priority value. Variables whose name is
+    /// not UTF-8 cannot be configured and are ignored.
     pub fn load(dir: impl AsRef<Path>) -> Result<Self, ConfigError> {
-        let real = std::env::vars_os()
-            .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
-            .collect();
-        Self::load_from(real, dir)
+        Self::load_from(real_from_os(std::env::vars_os())?, dir)
     }
 
     /// Loads `real` (the variables that are really set) and the `.env` files
     /// of `dir`, with the precedence of Symfony's `Dotenv::loadEnv`, highest
     /// first: real variable, `.env.{APP_ENV}.local`, `.env.{APP_ENV}`,
     /// `.env.local` (skipped when `APP_ENV` is `test`), `.env`. A missing file
-    /// is skipped.
+    /// is skipped. `$NAME` in a file resolves against the real variables,
+    /// then the files and lines read before it.
+    ///
+    /// `APP_ENV` is read from the real variables or `.env`, then `.env.local`
+    /// may change it. When `.env.local` chooses `test`, its other variables
+    /// are dropped, so a test run never sees them (Symfony would keep them).
+    /// As in Symfony, `.env.{APP_ENV}` and `.env.{APP_ENV}.local` may still
+    /// set `APP_ENV`: the final value is the environment and picks the
+    /// `APP_DEBUG` default, even though the files of the first one were read.
     ///
     /// `APP_DEBUG` defaults to `0` in `prod` and `1` elsewhere, as in
     /// Symfony's `bootEnv`. The resolved `APP_ENV` and `APP_DEBUG` (`0` or
@@ -69,35 +78,41 @@ impl Environment {
     ) -> Result<Self, ConfigError> {
         let dir = dir.as_ref();
         let mut files = HashMap::new();
-        read_dotenv(&dir.join(".env"), &mut files)?;
+        read_dotenv(&dir.join(".env"), &real, &mut files)?;
 
         let lookup = |files: &HashMap<String, String>, name: &str| {
             real.get(name).or_else(|| files.get(name)).cloned()
         };
         let mut env_name = lookup(&files, "APP_ENV").unwrap_or_else(|| "dev".to_owned());
         if env_name != "test" {
-            read_dotenv(&dir.join(".env.local"), &mut files)?;
-            // `.env.local` may choose the environment, as in Symfony.
-            env_name = lookup(&files, "APP_ENV").unwrap_or(env_name);
+            let mut with_local = files.clone();
+            read_dotenv(&dir.join(".env.local"), &real, &mut with_local)?;
+            env_name = lookup(&with_local, "APP_ENV").unwrap_or(env_name);
+            if env_name == "test" {
+                files.insert("APP_ENV".to_owned(), env_name.clone());
+            } else {
+                files = with_local;
+            }
         }
         // Validated before it becomes part of a file name.
-        let app_env = AppEnv::parse_env(&env_name).map_err(|reason| ConfigError::Invalid {
-            name: "APP_ENV".to_owned(),
-            reason,
-        })?;
-        read_dotenv(&dir.join(format!(".env.{env_name}")), &mut files)?;
-        read_dotenv(&dir.join(format!(".env.{env_name}.local")), &mut files)?;
+        parse_var::<AppEnv>("APP_ENV", &env_name)?;
+        read_dotenv(&dir.join(format!(".env.{env_name}")), &real, &mut files)?;
+        read_dotenv(
+            &dir.join(format!(".env.{env_name}.local")),
+            &real,
+            &mut files,
+        )?;
 
         let mut vars = files;
         vars.extend(real);
+        let app_env = parse_var::<AppEnv>(
+            "APP_ENV",
+            vars.entry("APP_ENV".to_owned()).or_insert(env_name),
+        )?;
         let debug = match vars.get("APP_DEBUG") {
-            Some(raw) => bool::parse_env(raw).map_err(|reason| ConfigError::Invalid {
-                name: "APP_DEBUG".to_owned(),
-                reason,
-            })?,
+            Some(raw) => parse_var::<bool>("APP_DEBUG", raw)?,
             None => app_env != AppEnv::Prod,
         };
-        vars.insert("APP_ENV".to_owned(), app_env.as_str().to_owned());
         vars.insert(
             "APP_DEBUG".to_owned(),
             if debug { "1" } else { "0" }.to_owned(),
@@ -128,6 +143,16 @@ impl Environment {
         C::from_environment(self)
     }
 
+    /// The startup gate: fills the configuration, then runs `start` with it.
+    /// When a variable is missing or invalid, `start` never runs (nothing
+    /// binds or listens) and the error names the variable.
+    pub fn boot<C: FromEnvironment, R>(
+        &self,
+        start: impl FnOnce(C) -> R,
+    ) -> Result<R, ConfigError> {
+        self.config().map(start)
+    }
+
     /// Parses a variable that must be set.
     pub fn required<T: EnvValue>(&self, name: &str) -> Result<T, ConfigError> {
         self.optional(name)?.ok_or_else(|| ConfigError::Missing {
@@ -137,12 +162,12 @@ impl Environment {
 
     /// Parses a variable that may be absent.
     pub fn optional<T: EnvValue>(&self, name: &str) -> Result<Option<T>, ConfigError> {
-        self.get(name).map(|raw| parse(name, raw)).transpose()
+        self.get(name).map(|raw| parse_var(name, raw)).transpose()
     }
 
     /// Parses a variable, or `default` when it is absent.
     pub fn with_default<T: EnvValue>(&self, name: &str, default: &str) -> Result<T, ConfigError> {
-        parse(name, self.get(name).unwrap_or(default))
+        parse_var(name, self.get(name).unwrap_or(default))
     }
 }
 
@@ -158,35 +183,69 @@ impl fmt::Debug for Environment {
     }
 }
 
-fn parse<T: EnvValue>(name: &str, raw: &str) -> Result<T, ConfigError> {
+fn parse_var<T: EnvValue>(name: &str, raw: &str) -> Result<T, ConfigError> {
     T::parse_env(raw).map_err(|reason| ConfigError::Invalid {
         name: name.to_owned(),
         reason,
     })
 }
 
+fn real_from_os(
+    vars: impl IntoIterator<Item = (OsString, OsString)>,
+) -> Result<HashMap<String, String>, ConfigError> {
+    let mut real = HashMap::new();
+    for (name, value) in vars {
+        let Ok(name) = name.into_string() else {
+            continue;
+        };
+        let value = value.into_string().map_err(|_| ConfigError::Invalid {
+            name: name.clone(),
+            reason: "the value is not valid UTF-8".to_owned(),
+        })?;
+        real.insert(name, value);
+    }
+    Ok(real)
+}
+
 /// Merges the entries of one dotenv file into `into`, later files winning.
 /// Error reasons never quote the file's content, which may hold secrets.
-fn read_dotenv(path: &Path, into: &mut HashMap<String, String>) -> Result<(), ConfigError> {
+fn read_dotenv(
+    path: &Path,
+    real: &HashMap<String, String>,
+    into: &mut HashMap<String, String>,
+) -> Result<(), ConfigError> {
     let file_error = |reason: String| ConfigError::File {
         path: path.to_owned(),
         reason,
     };
-    let file = match File::open(path) {
-        Ok(file) => file,
+    let content = match fs::read_to_string(path) {
+        Ok(content) => content,
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
         Err(err) => return Err(file_error(err.to_string())),
     };
-    for (entry, item) in dotenvy::from_read_iter(file).enumerate() {
-        let (key, value) = item.map_err(|err| {
-            file_error(match err {
-                dotenvy::Error::LineParse(_, index) => {
-                    format!("syntax error at character {index} of the line after entry {entry}")
-                }
-                other => other.to_string(),
-            })
-        })?;
-        into.insert(key, value);
+    dotenv::parse(&content, real, into)
+        .map_err(|line| file_error(format!("syntax error on line {line}")))
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+
+    use super::*;
+
+    #[test]
+    fn non_utf8_real_value_is_an_error_naming_it() {
+        let vars = [(
+            OsString::from("DATA_DIR"),
+            OsString::from_vec(b"/srv/\xff".to_vec()),
+        )];
+
+        let err = real_from_os(vars).unwrap_err();
+
+        assert_eq!(
+            err.to_string(),
+            "environment variable DATA_DIR is invalid: the value is not valid UTF-8"
+        );
     }
-    Ok(())
 }

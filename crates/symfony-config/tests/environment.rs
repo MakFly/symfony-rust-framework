@@ -66,19 +66,101 @@ struct DatabaseConfig {
     database_url: String,
 }
 
-/// US-1.2: a missing required variable stops startup and names the variable.
+/// US-1.2: a missing required variable stops startup before anything
+/// listens, and the error names the variable.
 #[test]
-fn missing_required_variable_names_it() {
+fn missing_required_variable_stops_startup_and_names_it() {
     let dir = dir("missing", &[(".env", "OTHER=1\n")]);
     let env = Environment::load_from(HashMap::new(), &dir).unwrap();
+    let mut started = false;
 
-    let err = env.config::<DatabaseConfig>().unwrap_err();
+    let err = env
+        .boot(|_config: DatabaseConfig| {
+            started = true;
+            std::net::TcpListener::bind("127.0.0.1:0").unwrap()
+        })
+        .unwrap_err();
 
+    assert!(!started);
     assert!(matches!(&err, ConfigError::Missing { name } if name == "DATABASE_URL"));
     assert_eq!(
         err.to_string(),
         "required environment variable DATABASE_URL is not set"
     );
+}
+
+/// `$NAME` resolves against the real variables first, then earlier files
+/// and lines, as in Symfony; single quotes stay literal.
+#[test]
+fn expansion_uses_real_variables_and_earlier_files() {
+    let dir = dir(
+        "expansion",
+        &[
+            (".env", "DB_HOST=db\nDB_USER=app\n"),
+            (
+                ".env.prod",
+                "DATABASE_URL=\"postgres://${DB_USER}@${DB_HOST}/$DB_NAME\"\nRAW='$DB_HOST'\n",
+            ),
+        ],
+    );
+    let env =
+        Environment::load_from(real(&[("APP_ENV", "prod"), ("DB_NAME", "shop")]), &dir).unwrap();
+
+    assert_eq!(env.get("DATABASE_URL"), Some("postgres://app@db/shop"));
+    assert_eq!(env.get("RAW"), Some("$DB_HOST"));
+}
+
+/// When `.env.local` chooses `test`, its other variables never reach the
+/// test environment.
+#[test]
+fn env_local_choosing_test_does_not_leak_its_variables() {
+    let dir = dir(
+        "local_chooses_test",
+        &[
+            (".env", "DATABASE_URL=env\n"),
+            (".env.local", "APP_ENV=test\nDATABASE_URL=dev-db\n"),
+            (".env.test", "FROM_TEST=1\n"),
+        ],
+    );
+    let env = Environment::load_from(HashMap::new(), &dir).unwrap();
+
+    assert_eq!(env.app_env(), AppEnv::Test);
+    assert_eq!(env.get("FROM_TEST"), Some("1"));
+    assert_eq!(env.get("DATABASE_URL"), Some("env"));
+}
+
+/// As in Symfony, an APP_ENV set by `.env.{APP_ENV}.local` is the final
+/// environment, and picks the APP_DEBUG default; it is not overwritten.
+#[test]
+fn app_env_set_by_a_later_file_is_the_final_environment() {
+    let dir = dir(
+        "later_app_env",
+        &[
+            (".env", "APP_ENV=dev\n"),
+            (".env.dev.local", "APP_ENV=prod\n"),
+        ],
+    );
+    let env = Environment::load_from(HashMap::new(), &dir).unwrap();
+
+    assert_eq!(env.app_env(), AppEnv::Prod);
+    assert_eq!(env.get("APP_ENV"), Some("prod"));
+    assert!(!env.debug());
+}
+
+#[derive(Config, Debug)]
+struct RawConfig {
+    r#type: String,
+}
+
+/// A raw identifier field reads the variable without the `r#` prefix.
+#[test]
+fn raw_identifier_field_reads_the_unprefixed_name() {
+    let dir = dir("raw_ident", &[(".env", "TYPE=worker\n")]);
+    let env = Environment::load_from(HashMap::new(), &dir).unwrap();
+
+    let config: RawConfig = env.config().unwrap();
+
+    assert_eq!(config.r#type, "worker");
 }
 
 /// US-1.3: in `test`, `.env.test` is loaded and `.env.local` is ignored.

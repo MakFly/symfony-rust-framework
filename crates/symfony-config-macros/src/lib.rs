@@ -3,6 +3,7 @@
 use proc_macro::TokenStream;
 use proc_macro2::TokenStream as TokenStream2;
 use quote::quote;
+use syn::ext::IdentExt;
 use syn::{Data, DeriveInput, Fields, GenericArgument, LitStr, PathArguments, Type};
 
 /// Implements `symfony_config::FromEnvironment` for a struct with named fields.
@@ -41,7 +42,7 @@ fn expand(input: &DeriveInput) -> syn::Result<TokenStream2> {
     let mut inits = Vec::new();
     for field in fields {
         let ident = field.ident.as_ref().expect("named field");
-        let mut name = LitStr::new(&ident.to_string().to_uppercase(), ident.span());
+        let mut name = LitStr::new(&ident.unraw().to_string().to_uppercase(), ident.span());
         let mut default: Option<LitStr> = None;
 
         for attr in field.attrs.iter().filter(|a| a.path().is_ident("env")) {

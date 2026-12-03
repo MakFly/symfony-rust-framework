@@ -5,7 +5,6 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
-dotenvy = "0.15.7"
 symfony-config-macros = { path = "../symfony-config-macros" }
 thiserror.workspace = true
 
