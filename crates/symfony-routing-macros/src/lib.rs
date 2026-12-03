@@ -320,15 +320,22 @@ fn expand_route(args: RouteArgs, func: ItemFn) -> syn::Result<TokenStream2> {
     })
 }
 
-/// `route_name_used_twice__` plus the route name, readable in rustc's
-/// "defined multiple times" error. Bytes that cannot appear in an identifier
-/// become `_xHH_` (so `post.show` and `post_x2e_show` would clash).
+/// An identifier per route name, readable in rustc's "defined multiple
+/// times" error and injective. A name made of identifier bytes is kept as is
+/// after `route_name_used_twice__`; any other name goes after
+/// `route_name_used_twice_x_` with `_` written `__` and every other non
+/// alphanumeric byte written `_xHH`. The two prefixes differ, and inside the
+/// second form `_` is always followed by `_` or `x`, so it decodes one way.
 fn name_marker(name: &str) -> String {
-    let mut marker = String::from("route_name_used_twice__");
+    if name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+        return format!("route_name_used_twice__{name}");
+    }
+    let mut marker = String::from("route_name_used_twice_x_");
     for byte in name.bytes() {
         match byte {
-            b if b.is_ascii_alphanumeric() || b == b'_' => marker.push(b as char),
-            b => marker.push_str(&format!("_x{b:02x}_")),
+            b'_' => marker.push_str("__"),
+            b if b.is_ascii_alphanumeric() => marker.push(b as char),
+            b => marker.push_str(&format!("_x{b:02x}")),
         }
     }
     marker

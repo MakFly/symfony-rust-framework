@@ -341,3 +341,35 @@ fn prefix_leaves_other_crates_attributes_alone() {
     assert_eq!(table.infos().next().unwrap().path, "/tasks/");
     assert_eq!(tasks::run(), "ran");
 }
+
+#[route(GET, "/edits/{id}/edit", name = "edit")]
+async fn edit(Path(id): Path<String>) -> String {
+    format!("edit {id}")
+}
+
+#[route(GET, "/edits/{slug}/preview", name = "preview")]
+async fn preview(Path(slug): Path<String>) -> String {
+    format!("preview {slug}")
+}
+
+#[tokio::test]
+async fn placeholders_named_differently_on_different_paths_coexist() {
+    let app = || routes![edit, preview].into_router();
+    assert_eq!(send(app(), "GET", "/edits/1/edit").await.2, "edit 1");
+    assert_eq!(send(app(), "GET", "/edits/a/preview").await.2, "preview a");
+}
+
+#[route(GET, "/names/dot", name = "post.show")]
+async fn dotted_name() {}
+
+#[route(GET, "/names/escaped", name = "post_x2e_show")]
+async fn escaped_looking_name() {}
+
+#[route(GET, "/names/escaped2", name = "post_x2eshow")]
+async fn escaped_looking_name_2() {}
+
+#[test]
+fn distinct_route_names_never_clash() {
+    let table: Routes = routes![dotted_name, escaped_looking_name, escaped_looking_name_2];
+    assert_eq!(table.infos().count(), 3);
+}

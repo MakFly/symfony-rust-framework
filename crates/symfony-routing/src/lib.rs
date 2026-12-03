@@ -108,21 +108,57 @@ pub mod __private {
         true
     }
 
-    /// axum refuses two paths that reach the same position with placeholders
-    /// of different names (`/p/{id}` and `/p/{slug}`).
-    const fn placeholder_names_clash(a: &[Segment], b: &[Segment]) -> bool {
+    /// Segments before the first placeholder with a default: the shortest
+    /// path registered for the route.
+    const fn required(segments: &[Segment]) -> usize {
         let mut i = 0;
-        while i < a.len() && i < b.len() {
+        while i < segments.len() {
+            if let Segment::Param {
+                default: Some(_), ..
+            } = segments[i]
+            {
+                return i;
+            }
+            i += 1;
+        }
+        i
+    }
+
+    /// Same structure (length, static text, placeholder positions) with a
+    /// placeholder named differently somewhere: axum refuses to register both
+    /// (`/p/{id}/edit` and `/p/{slug}/edit`), while `/p/{id}/edit` and
+    /// `/p/{slug}/preview` are fine.
+    const fn same_shape_other_names(a: &[Segment], b: &[Segment], len: usize) -> bool {
+        let mut names_differ = false;
+        let mut i = 0;
+        while i < len {
             match (&a[i], &b[i]) {
-                (Segment::Static(x), Segment::Static(y)) if same(x, y) => {}
+                (Segment::Static(x), Segment::Static(y)) => {
+                    if !same(x, y) {
+                        return false;
+                    }
+                }
                 (Segment::Param { name: x, .. }, Segment::Param { name: y, .. }) => {
                     if !same(x, y) {
-                        return true;
+                        names_differ = true;
                     }
                 }
                 _ => return false,
             }
             i += 1;
+        }
+        names_differ
+    }
+
+    /// Compares every path each route registers: the full one and each
+    /// shorter one left when trailing defaults are omitted.
+    const fn placeholder_names_clash(a: &[Segment], b: &[Segment]) -> bool {
+        let mut len = required(a);
+        while len <= a.len() {
+            if len >= required(b) && len <= b.len() && same_shape_other_names(a, b, len) {
+                return true;
+            }
+            len += 1;
         }
         false
     }
