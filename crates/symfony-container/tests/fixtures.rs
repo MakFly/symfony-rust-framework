@@ -109,12 +109,14 @@ fn normalize(target: &str, stderr: &str) -> String {
 }
 
 /// Compares the fixture's stderr with its `expected.stderr`; with
-/// `SYMFONY_FIXTURES_BLESS=1`, writes the stderr there instead.
+/// `SYMFONY_FIXTURES_BLESS=1` (exactly), writes the stderr there instead.
+/// Any other value compares, so `SYMFONY_FIXTURES_BLESS=0` cannot accept a
+/// wrong diagnostic.
 fn assert_frozen(fixture: &str) {
     let _lock = lock();
     let path = fixtures().join(fixture).join("expected.stderr");
     let actual = check_fails(SHARED, fixture);
-    if std::env::var_os("SYMFONY_FIXTURES_BLESS").is_some() {
+    if std::env::var_os("SYMFONY_FIXTURES_BLESS").is_some_and(|value| value == "1") {
         fs::write(&path, actual).expect("write expected.stderr");
         return;
     }
