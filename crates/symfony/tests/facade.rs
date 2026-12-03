@@ -387,3 +387,41 @@ fn console_lists_the_latest_profiles_and_shows_one_by_token() {
         assert!(shown.contains(section), "no {section} in:\n{shown}");
     }
 }
+
+/// Feature sets of `symfony` that must each compile without a warning:
+/// every optional brick alone on `runtime`, `profiler` without `monolog`,
+/// all of them, and the build script's `build`.
+const FEATURE_SETS: &[&str] = &[
+    "runtime",
+    "runtime,monolog",
+    "runtime,stopwatch",
+    "profiler",
+    "runtime,monolog,stopwatch,profiler",
+    "build",
+];
+
+#[test]
+fn every_feature_set_of_symfony_passes_clippy() {
+    let _lock = CARGO
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let target_dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("facade-feature-sets");
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+    for features in FEATURE_SETS {
+        let output = Command::new(std::env::var("CARGO").expect("cargo test sets CARGO"))
+            .args(["clippy", "--locked", "--quiet", "--color", "never", "--lib"])
+            .args(["--no-default-features", "--features", features])
+            .arg("--manifest-path")
+            .arg(&manifest)
+            .arg("--target-dir")
+            .arg(&target_dir)
+            .args(["--", "-D", "warnings"])
+            .output()
+            .expect("run cargo clippy");
+        assert!(
+            output.status.success(),
+            "features `{features}`:\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}

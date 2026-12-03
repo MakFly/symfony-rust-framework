@@ -13,7 +13,7 @@ use axum::middleware::Next;
 #[cfg(feature = "monolog")]
 use axum::response::Response;
 use symfony_clock::Clock;
-#[cfg(feature = "monolog")]
+#[cfg(any(feature = "monolog", feature = "profiler"))]
 use symfony_config::AppEnv;
 use symfony_config::{ConfigError, Environment};
 use symfony_console::clap::{self, ArgMatches};
@@ -22,6 +22,8 @@ use symfony_container::{CompiledContainer, Overrides, Provide};
 use symfony_container_console::DebugContainerCommand;
 #[cfg(feature = "monolog")]
 use symfony_log::{LogError, LogGuard, Monolog, Stream};
+#[cfg(all(feature = "profiler", feature = "monolog"))]
+use symfony_profiler::DebugLogLayer;
 use symfony_routing::Routes;
 use symfony_server::with_error_handling;
 use tokio::io::AsyncWriteExt;
@@ -38,9 +40,7 @@ use tracing_subscriber::registry::LookupSpan;
 #[cfg(feature = "profiler")]
 use {
     std::path::PathBuf,
-    symfony_profiler::{
-        DataCollectors, DebugLogLayer, DebugProfilerCommand, FileProfilerStorage, Profiler,
-    },
+    symfony_profiler::{DataCollectors, DebugProfilerCommand, FileProfilerStorage, Profiler},
 };
 #[cfg(feature = "stopwatch")]
 use {
