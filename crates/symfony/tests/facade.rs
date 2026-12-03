@@ -425,3 +425,83 @@ fn every_feature_set_of_symfony_passes_clippy() {
         );
     }
 }
+
+/// DEV-SFR-81 review: SIGTERM right after a debug request, while its
+/// profile is still being collected after the response, must not lose the
+/// profile: `serve` waits for the kernel's pending `kernel.terminate`.
+#[cfg(unix)]
+#[test]
+fn serve_waits_for_the_profile_of_the_last_request_before_exiting() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpStream;
+    use std::process::Stdio;
+    use std::time::Duration;
+
+    assert_success(
+        &cargo(&["build", "-p", "facade-profiler-app"], &[]),
+        "building the profiler app",
+    );
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("facade-profiler-sigterm");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("create the cache dir");
+    let mut server = Command::new(target_dir().join("debug/facade-profiler-app"))
+        .args(["serve", "--listen", "127.0.0.1:0"])
+        .current_dir(&dir)
+        .env("APP_ENV", "dev")
+        .env("APP_DEBUG", "1")
+        .env("APP_CACHE_DIR", &dir)
+        .env("PROFILER_SLOW_COLLECT_MS", "1000")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("start the server");
+    let mut stdout = BufReader::new(server.stdout.take().unwrap());
+    let mut line = String::new();
+    stdout
+        .read_line(&mut line)
+        .expect("read the listening line");
+    let addr = line
+        .trim()
+        .strip_prefix("Listening on http://")
+        .unwrap_or_else(|| panic!("unexpected first line {line:?}"))
+        .to_owned();
+
+    let mut stream = TcpStream::connect(&addr).expect("connect");
+    stream
+        .write_all(b"GET /timed/1 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).unwrap();
+    let token = response
+        .lines()
+        .find_map(|line| line.strip_prefix("x-debug-token: "))
+        .unwrap_or_else(|| panic!("no X-Debug-Token in:\n{response}"))
+        .trim()
+        .to_owned();
+    // The profile is now being collected, for a second.
+    let kill = Command::new("kill")
+        .args(["-TERM", &server.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(kill.success());
+    // At most 30 s, in 20 ms steps.
+    let mut status = None;
+    for _ in 0..1500 {
+        status = server.try_wait().unwrap();
+        if status.is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let Some(status) = status else {
+        let _ = server.kill();
+        panic!("the server did not stop");
+    };
+    assert!(status.success(), "{status:?}");
+    let profile = dir
+        .join("dev/profiler")
+        .join(&token[4..])
+        .join(&token[2..4])
+        .join(&token);
+    assert!(profile.is_file(), "no profile {}", profile.display());
+}

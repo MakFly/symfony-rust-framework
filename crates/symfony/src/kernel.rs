@@ -44,7 +44,7 @@ use {
 };
 #[cfg(feature = "stopwatch")]
 use {
-    symfony_http_kernel::{EventDispatcher, Kernel as HttpKernel},
+    symfony_http_kernel::{EventDispatcher, Kernel as HttpKernel, Terminations},
     symfony_stopwatch::Stopwatch,
 };
 
@@ -122,6 +122,10 @@ pub struct Kernel<C> {
     container: Arc<C>,
     router: Router,
     route_table: String,
+    /// The debug HTTP kernel's pending `kernel.terminate` listeners, which
+    /// `serve` waits for before returning.
+    #[cfg(feature = "stopwatch")]
+    terminations: Option<Terminations>,
     /// Where profiles are stored, read by `debug:profiler`.
     #[cfg(feature = "profiler")]
     profiles: Arc<FileProfilerStorage>,
@@ -153,6 +157,8 @@ impl<C: AppContainer> Kernel<C> {
         #[cfg(feature = "profiler")]
         let mut profiler = None;
         #[cfg(feature = "stopwatch")]
+        let mut terminations = None;
+        #[cfg(feature = "stopwatch")]
         let router = if env.debug() {
             let stopwatch: Arc<Stopwatch> = Provide::<Stopwatch>::provide(&*container);
             #[cfg_attr(not(feature = "profiler"), allow(unused_mut))]
@@ -172,6 +178,7 @@ impl<C: AppContainer> Kernel<C> {
                 profiler = Some(enabled);
             }
             let kernel = HttpKernel::new(router, dispatcher).with_stopwatch(stopwatch);
+            terminations = Some(kernel.terminations());
             Router::new().fallback_service(kernel)
         } else {
             router
@@ -185,6 +192,8 @@ impl<C: AppContainer> Kernel<C> {
             container,
             router,
             route_table,
+            #[cfg(feature = "stopwatch")]
+            terminations,
             #[cfg(feature = "profiler")]
             profiles,
             #[cfg(feature = "profiler")]
@@ -256,12 +265,26 @@ impl<C: AppContainer> Kernel<C> {
         monolog.layer(filter, clock)
     }
 
+    /// `serve`, waiting for the debug kernel's `kernel.terminate`
+    /// listeners (profile writes) before it returns.
+    fn serve_command(&self) -> ServeCommand {
+        let serve = ServeCommand::new(self.router(), Vec::new());
+        #[cfg(feature = "stopwatch")]
+        if let Some(terminations) = self.terminations.clone() {
+            return serve.with_drain(move || {
+                let terminations = terminations.clone();
+                Box::pin(async move { terminations.wait().await })
+            });
+        }
+        serve
+    }
+
     /// The console: `serve`, `debug:container`, `debug:router` and every
     /// service tagged `Command`.
     pub fn console(&self) -> Result<Application, ConsoleError> {
         let commands: Arc<Commands> = Provide::<Commands>::provide(&*self.container);
         let mut application = Application::new("console")
-            .register(Arc::new(ServeCommand::new(self.router(), Vec::new())))?
+            .register(Arc::new(self.serve_command()))?
             .register(Arc::new(DebugContainerCommand::new(C::definitions())))?
             .register(Arc::new(DebugRouterCommand::new(self.route_table.clone())))?;
         #[cfg(feature = "profiler")]

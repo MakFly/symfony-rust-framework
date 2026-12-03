@@ -95,6 +95,14 @@ impl DataCollector for CountingCollector {
     }
 
     fn collect(&self, _: &Collect<'_>) -> serde_json::Result<Value> {
+        // `symfony/tests/facade.rs` slows the collection down to stop the
+        // server while a profile is still being collected.
+        if let Some(millis) = std::env::var("PROFILER_SLOW_COLLECT_MS")
+            .ok()
+            .and_then(|millis| millis.parse().ok())
+        {
+            std::thread::sleep(Duration::from_millis(millis));
+        }
         let call = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
         serde_json::to_value(CountingData { call })
     }

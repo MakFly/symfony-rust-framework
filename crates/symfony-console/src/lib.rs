@@ -3,7 +3,9 @@
 //!
 //! The application's `main` builds an [`Application`], registers its
 //! commands and calls [`Application::run_from_env`]. `serve` comes from
-//! [`ServeCommand`]; crates that own other commands (for example
+//! [`ServeCommand`], which can wait for work still running after the last
+//! response ([`ServeCommand::with_drain`], at most [`DRAIN_TIMEOUT`]); crates
+//! that own other commands (for example
 //! `messenger:consume` or `doctrine:migrations:migrate`) implement
 //! [`Command`] and the application registers them the same way.
 //!
@@ -31,6 +33,13 @@ use clap::{Arg, ArgMatches, value_parser};
 use symfony_container::{Tagged, autoconfigure_tag, service};
 use symfony_server::{ReadinessCheck, serve, shutdown_signal, with_probes};
 use tokio::net::TcpListener;
+
+/// Time [`ServeCommand::with_drain`]'s work gets once the server stopped
+/// serving, before `serve` returns anyway.
+pub const DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// What [`ServeCommand::with_drain`] waits for.
+pub type DrainFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
 
 /// Time each readiness check gets before `/ready` counts it as failed.
 pub const READINESS_TIMEOUT: Duration = Duration::from_secs(3);
@@ -186,6 +195,7 @@ fn names_and_aliases(definition: &clap::Command) -> Vec<String> {
 /// until SIGTERM or Ctrl-C, then finishes the requests in flight.
 pub struct ServeCommand {
     app: Router,
+    drain: Option<Box<dyn Fn() -> DrainFuture + Send + Sync>>,
 }
 
 impl ServeCommand {
@@ -195,7 +205,18 @@ impl ServeCommand {
     pub fn new(app: Router, checks: Vec<Arc<dyn ReadinessCheck>>) -> Self {
         Self {
             app: with_probes(app, checks, READINESS_TIMEOUT),
+            drain: None,
         }
+    }
+
+    /// Once the server has stopped and every request in flight is
+    /// answered, waits for `drain` (the HTTP kernel's pending
+    /// `kernel.terminate` listeners, for example) at most
+    /// [`DRAIN_TIMEOUT`] before returning: the runtime would cancel that
+    /// work when the command returns.
+    pub fn with_drain(mut self, drain: impl Fn() -> DrainFuture + Send + Sync + 'static) -> Self {
+        self.drain = Some(Box::new(drain));
+        self
     }
 }
 
@@ -227,6 +248,15 @@ impl Command for ServeCommand {
                 listener.local_addr()?
             );
             serve(listener, self.app.clone(), shutdown).await?;
+            if let Some(drain) = &self.drain
+                && tokio::time::timeout(DRAIN_TIMEOUT, drain()).await.is_err()
+            {
+                let _ = writeln!(
+                    io::stderr(),
+                    "shutdown: work still running after {}s was cancelled",
+                    DRAIN_TIMEOUT.as_secs()
+                );
+            }
             Ok(())
         })
     }
