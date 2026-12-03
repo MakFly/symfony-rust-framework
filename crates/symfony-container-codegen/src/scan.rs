@@ -7,10 +7,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use syn::ext::IdentExt;
-use syn::{Attribute, Item, ItemStruct, Meta, Type, UseTree};
+use syn::{Attribute, Item, ItemImpl, ItemStruct, Meta, Path as SynPath, Type, UseTree};
 
 use crate::cfg::{self, Cfg, Presence};
-use crate::declaration::{Scope, parse_service_args, service_dependencies, type_name};
+use crate::declaration::{FieldKind, Scope, parse_service_args, path_name, service_fields};
 
 /// One `#[service]` struct.
 #[derive(Debug, Clone, PartialEq)]
@@ -21,20 +21,67 @@ pub(crate) struct ServiceInfo {
     /// Declaration site: `<package>/src/log.rs:<line>`.
     pub location: String,
     pub scope: Scope,
-    /// Last path segment of each `Arc<T>` field type.
-    pub dependencies: Vec<String>,
+    /// What each field receives, in declaration order.
+    pub dependencies: Vec<Dependency>,
 }
 
 impl ServiceInfo {
     /// The type name dependencies are matched on.
     pub(crate) fn name(&self) -> &str {
-        self.path.rsplit("::").next().unwrap_or(&self.path)
+        last_segment(&self.path)
     }
 }
 
+/// What a field of a service asks for, by the last segment of its name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Dependency {
+    /// `Arc<Logger>`.
+    Service(String),
+    /// `Arc<dyn Mailer>`.
+    Trait(String),
+}
+
+/// A trait declaration, which `Arc<dyn Trait>` fields and aliases name.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct TraitInfo {
+    /// Path from the crate that declares it: `crate::mail::Mailer`.
+    pub path: String,
+    pub location: String,
+}
+
+impl TraitInfo {
+    pub(crate) fn name(&self) -> &str {
+        last_segment(&self.path)
+    }
+}
+
+/// An `impl Trait for Type` block, by the last segment of both names.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ImplInfo {
+    pub trait_name: String,
+    pub self_name: String,
+    pub location: String,
+    /// Marked `#[as_alias]`: the implementation `Arc<dyn Trait>` receives.
+    pub alias: bool,
+}
+
+/// Everything the container is built from: the services, traits and trait
+/// implementations of a crate or of several.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub(crate) struct Declarations {
+    pub services: Vec<ServiceInfo>,
+    pub traits: Vec<TraitInfo>,
+    pub impls: Vec<ImplInfo>,
+}
+
+fn last_segment(path: &str) -> &str {
+    path.rsplit("::").next().unwrap_or(path)
+}
+
 /// Scans the crate rooted at `root` (a `src/lib.rs` or `src/main.rs`).
-/// `crate_path` prefixes every service path; items whose `#[cfg]` is false
-/// for `cfg` are skipped. A service whose presence depends on `cfg(test)` is
+/// `crate_path` prefixes every service and trait path; items whose `#[cfg]`
+/// is false for `cfg` are skipped, and so are traits and impls missing from
+/// the library build. A service whose presence depends on `cfg(test)` is
 /// an error: the library and its unit tests share one build-script run, so
 /// one container cannot match both. Returns the services and every file
 /// read, as written and with `..` and symlinks resolved.
@@ -44,18 +91,18 @@ pub(crate) fn scan_crate(
     root: &Path,
     crate_path: &str,
     cfg: Cfg,
-) -> Result<(Vec<ServiceInfo>, Vec<PathBuf>), String> {
+) -> Result<(Declarations, Vec<PathBuf>), String> {
     let mut walker = Walker {
         manifest_dir,
         package,
         cfg,
         presence: Presence::ALWAYS,
-        services: Vec::new(),
+        found: Declarations::default(),
         files: Vec::new(),
     };
     let dir = root.parent().unwrap_or(manifest_dir).to_path_buf();
     walker.file(root, crate_path, dir)?;
-    Ok((walker.services, walker.files))
+    Ok((walker.found, walker.files))
 }
 
 struct Walker<'a> {
@@ -64,7 +111,7 @@ struct Walker<'a> {
     cfg: Cfg<'a>,
     /// Builds the items being scanned exist in, from the enclosing `#[cfg]`s.
     presence: Presence,
-    services: Vec<ServiceInfo>,
+    found: Declarations,
     files: Vec<PathBuf>,
 }
 
@@ -123,12 +170,12 @@ impl Walker<'_> {
         if presence.never() {
             return Ok(());
         }
-        let (outer, before) = (self.presence, self.services.len());
+        let (outer, before) = (self.presence, self.found.services.len());
         self.presence = presence;
         let result = scan(self);
         self.presence = outer;
         result?;
-        match self.services.get(before) {
+        match self.found.services.get(before) {
             Some(service) if presence.depends_on_test() => Err(format!(
                 "{}: service `{}` sits under a `#[cfg]` that depends on `test`; the library and its unit tests share one generated container, so declare it outside that `#[cfg]`",
                 service.location, service.path
@@ -142,7 +189,7 @@ impl Walker<'_> {
         for item in items {
             match item {
                 Item::Struct(item) => {
-                    let Some((attr, through)) = service_attr(&item.attrs, &renames) else {
+                    let Some((attr, through)) = named_attr(&item.attrs, &renames, "service") else {
                         continue;
                     };
                     // A struct named a service through a conditional alias
@@ -151,9 +198,28 @@ impl Walker<'_> {
                     self.guarded(presence, |walker| {
                         let service = service(item, attr, &renames, context)
                             .map_err(|error| located(context.label, &error))?;
-                        walker.services.push(service);
+                        walker.found.services.push(service);
                         Ok(())
                     })?;
+                }
+                Item::Trait(item) => {
+                    if self.in_library(&item.attrs, context)? {
+                        self.found.traits.push(TraitInfo {
+                            path: format!("{}::{}", context.module, item.ident),
+                            location: format!(
+                                "{}:{}",
+                                context.label,
+                                item.ident.span().start().line
+                            ),
+                        });
+                    }
+                }
+                Item::Impl(item) => {
+                    if self.in_library(&item.attrs, context)?
+                        && let Some(found) = trait_impl(item, &renames, context)
+                    {
+                        self.found.impls.push(found);
+                    }
                 }
                 Item::Mod(item) => {
                     let presence = self.presence(&item.attrs, context)?;
@@ -206,6 +272,12 @@ impl Walker<'_> {
             self.file(&file, &module, child_dir)?;
         }
         Ok(())
+    }
+
+    /// Whether an item is in the library build, the one the generated
+    /// container is checked against.
+    fn in_library(&self, attrs: &[Attribute], context: &Context) -> Result<bool, String> {
+        Ok(self.presence.and(self.presence(attrs, context)?).library)
     }
 
     /// The builds the `#[cfg]` attributes of an item keep it in.
@@ -332,19 +404,14 @@ fn service(
             ));
         }
     };
-    let dependencies = service_dependencies(item)?
+    let dependencies = service_fields(item)?
         .into_iter()
-        .map(|(_, ty)| match ty {
-            // Aliases are names of this module: only a bare name can be one.
-            Type::Path(path) if path.qself.is_none() && path.path.segments.len() == 1 => {
-                let name = type_name(ty);
-                if name == "Self" {
-                    item.ident.to_string()
-                } else {
-                    resolve(name, renames, true).0
-                }
+        .map(|field| match field.kind {
+            FieldKind::Service(ty) if ty.qself.is_none() => {
+                Dependency::Service(local_name(&ty.path, renames, Some(&item.ident)))
             }
-            _ => type_name(ty),
+            FieldKind::Service(ty) => Dependency::Service(path_name(&ty.path)),
+            FieldKind::Trait(path) => Dependency::Trait(local_name(path, renames, None)),
         })
         .collect();
     Ok(ServiceInfo {
@@ -355,19 +422,56 @@ fn service(
     })
 }
 
-/// The `#[service]` attribute, whatever path or alias it is imported under,
-/// with the builds the alias it goes through is present in.
-fn service_attr<'a>(
+/// The name a type or trait path stands for in its module: a bare name
+/// follows `use ... as` aliases (only a bare name can be one) and `Self`
+/// is `self_type`; a longer path is matched by its last segment.
+fn local_name(path: &SynPath, renames: &Renames, self_type: Option<&syn::Ident>) -> String {
+    let name = path_name(path);
+    if path.leading_colon.is_some() || path.segments.len() != 1 {
+        return name;
+    }
+    match self_type {
+        Some(self_type) if name == "Self" => self_type.to_string(),
+        _ => resolve(name, renames, true).0,
+    }
+}
+
+/// `impl Trait for Type`, by the names both stand for.
+fn trait_impl(item: &ItemImpl, renames: &Renames, context: &Context) -> Option<ImplInfo> {
+    let (trait_path, _) = item.trait_.as_ref()?;
+    let Type::Path(self_type) = &*item.self_ty else {
+        return None;
+    };
+    let trait_name = local_name(trait_path, renames, None);
+    Some(ImplInfo {
+        location: format!(
+            "{}:{}",
+            context.label,
+            trait_path
+                .segments
+                .last()
+                .map_or(0, |segment| segment.ident.span().start().line)
+        ),
+        self_name: local_name(&self_type.path, renames, None),
+        alias: named_attr(&item.attrs, renames, "as_alias").is_some(),
+        trait_name,
+    })
+}
+
+/// The attribute `name` (`service`, `as_alias`), whatever path or alias it
+/// is imported under, with the builds the alias it goes through is present in.
+fn named_attr<'a>(
     attrs: &'a [Attribute],
     renames: &Renames,
+    name: &str,
 ) -> Option<(&'a Attribute, Presence)> {
     attrs.iter().find_map(|attr| {
         let path = attr.path();
-        let (name, presence) = match path.segments.len() {
+        let (found, presence) = match path.segments.len() {
             1 => resolve(path.segments[0].ident.to_string(), renames, false),
             _ => (path.segments.last()?.ident.to_string(), Presence::ALWAYS),
         };
-        (name == "service").then_some((attr, presence))
+        (found == name).then_some((attr, presence))
     })
 }
 
@@ -412,12 +516,12 @@ mod tests {
         matches!((name, value), ("unix", None) | ("feature", Some("on")))
     }
 
-    fn scan_files(dir: &Path) -> Result<(Vec<ServiceInfo>, Vec<PathBuf>), String> {
+    fn scan_files(dir: &Path) -> Result<(Declarations, Vec<PathBuf>), String> {
         scan_crate(dir, "app", &dir.join("src/lib.rs"), "crate", &cfg)
     }
 
     fn scan(dir: &Path) -> Result<Vec<ServiceInfo>, String> {
-        scan_files(dir).map(|(services, _)| services)
+        scan_files(dir).map(|(found, _)| found.services)
     }
 
     fn found(path: &str, location: &str, scope: Scope, deps: &[&str]) -> ServiceInfo {
@@ -425,7 +529,10 @@ mod tests {
             path: path.to_owned(),
             location: location.to_owned(),
             scope,
-            dependencies: deps.iter().map(|d| (*d).to_owned()).collect(),
+            dependencies: deps
+                .iter()
+                .map(|d| Dependency::Service((*d).to_owned()))
+                .collect(),
         }
     }
 
@@ -495,7 +602,7 @@ mod tests {
         );
         assert_eq!(
             scan(&dir).unwrap_err(),
-            "app/src/reports.rs:4: fields of `Reporter` must be `Arc<T>` where `T` is a service"
+            "app/src/reports.rs:4: fields of `Reporter` must be `Arc<T>` where `T` is a service, or `Arc<dyn Trait>`"
         );
     }
 
@@ -639,7 +746,7 @@ mod tests {
         );
         assert_eq!(
             scan(&dir).unwrap()[0].dependencies,
-            ["Journal", "Logger", "Mailer"]
+            ["Journal", "Logger", "Mailer"].map(|name| Dependency::Service(name.to_owned()))
         );
     }
 
@@ -661,6 +768,50 @@ mod tests {
                 Scope::Shared,
                 &["Mailer", "Logger", "Reporter"]
             )]
+        );
+    }
+
+    #[test]
+    fn traits_and_trait_impls_are_found_with_aliases() {
+        let dir = write_crate(
+            "traits",
+            &[(
+                "src/lib.rs",
+                "pub mod mail {\n    pub trait Mailer {}\n}\nuse mail::Mailer as Outbound;\n\
+                 use symfony_container::as_alias as chosen;\n#[service]\npub struct Smtp;\n\
+                 #[chosen]\nimpl Outbound for Smtp {}\nimpl std::fmt::Debug for Smtp {}\n\
+                 #[cfg(windows)]\nimpl Outbound for Win {}\n\
+                 #[service]\npub struct Notifier { mailer: Arc<dyn Outbound> }\n",
+            )],
+        );
+        let (found, _) = scan_files(&dir).unwrap();
+        assert_eq!(
+            found.traits,
+            [TraitInfo {
+                path: "crate::mail::Mailer".to_owned(),
+                location: "app/src/lib.rs:2".to_owned(),
+            }]
+        );
+        assert_eq!(
+            found.impls,
+            [
+                ImplInfo {
+                    trait_name: "Mailer".to_owned(),
+                    self_name: "Smtp".to_owned(),
+                    location: "app/src/lib.rs:9".to_owned(),
+                    alias: true,
+                },
+                ImplInfo {
+                    trait_name: "Debug".to_owned(),
+                    self_name: "Smtp".to_owned(),
+                    location: "app/src/lib.rs:10".to_owned(),
+                    alias: false,
+                },
+            ]
+        );
+        assert_eq!(
+            found.services[1].dependencies,
+            [Dependency::Trait("Mailer".to_owned())]
         );
     }
 

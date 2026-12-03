@@ -1,3 +1,4 @@
+pub mod mail;
 pub mod request;
 
 use std::sync::Arc;

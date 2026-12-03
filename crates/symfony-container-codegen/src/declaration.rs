@@ -2,7 +2,9 @@
 //! the build-script scanner so both accept and reject the same structs.
 
 use proc_macro2::TokenStream;
-use syn::{Fields, GenericArgument, Ident, ItemStruct, PathArguments, Type};
+use syn::{
+    Fields, GenericArgument, Ident, ItemStruct, Path, PathArguments, Type, TypeParamBound, TypePath,
+};
 
 /// How many instances of a service exist.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -54,11 +56,27 @@ pub fn parse_service_args(args: TokenStream) -> syn::Result<Scope> {
     Ok(scope.unwrap_or(Scope::Shared))
 }
 
-/// Each field of a `#[service]` struct with the `T` of its `Arc<T>` type.
+/// What the container injects into a field of a `#[service]` struct.
+#[derive(Clone, Copy)]
+pub enum FieldKind<'a> {
+    /// `Arc<T>`: the service `T`.
+    Service(&'a TypePath),
+    /// `Arc<dyn Trait>`: the implementation chosen for `Trait`.
+    Trait(&'a Path),
+}
+
+/// One field of a `#[service]` struct.
+#[derive(Clone, Copy)]
+pub struct ServiceField<'a> {
+    pub ident: &'a Ident,
+    pub kind: FieldKind<'a>,
+}
+
+/// The fields of a `#[service]` struct and what each one receives.
 ///
 /// A service has named fields only, no generic parameters, and every field
-/// is an `Arc` of the service it depends on.
-pub fn service_dependencies(item: &ItemStruct) -> syn::Result<Vec<(&Ident, &Type)>> {
+/// is `Arc<T>` where `T` is a service, or `Arc<dyn Trait>`.
+pub fn service_fields(item: &ItemStruct) -> syn::Result<Vec<ServiceField<'_>>> {
     let name = &item.ident;
     if !item.generics.params.is_empty() {
         return Err(syn::Error::new_spanned(
@@ -78,46 +96,83 @@ pub fn service_dependencies(item: &ItemStruct) -> syn::Result<Vec<(&Ident, &Type
         .iter()
         .map(|field| {
             let ident = field.ident.as_ref().expect("named or unit fields");
-            let inner = arc_inner(&field.ty).ok_or_else(|| {
+            let kind = field_kind(&field.ty).ok_or_else(|| {
                 syn::Error::new_spanned(
                     &field.ty,
-                    format!("fields of `{name}` must be `Arc<T>` where `T` is a service"),
+                    format!(
+                        "fields of `{name}` must be `Arc<T>` where `T` is a service, or `Arc<dyn Trait>`"
+                    ),
                 )
             })?;
-            Ok((ident, inner))
+            Ok(ServiceField { ident, kind })
         })
         .collect()
 }
 
-/// `T` for a type written `Arc<T>` (any path ending in `Arc`).
-fn arc_inner(ty: &Type) -> Option<&Type> {
+fn field_kind(ty: &Type) -> Option<FieldKind<'_>> {
+    match generic_inner(ty, "Arc")? {
+        Type::Path(inner) => Some(FieldKind::Service(inner)),
+        inner => dyn_trait(inner).map(FieldKind::Trait),
+    }
+}
+
+/// `T` for a type written `<wrapper><T>` (any path ending in `wrapper`).
+fn generic_inner<'a>(ty: &'a Type, wrapper: &str) -> Option<&'a Type> {
     let Type::Path(path) = ty else {
         return None;
     };
     let last = path.path.segments.last()?;
-    if last.ident != "Arc" {
+    if last.ident != wrapper {
         return None;
     }
     let PathArguments::AngleBracketed(args) = &last.arguments else {
         return None;
     };
     match args.args.first()? {
-        GenericArgument::Type(inner @ Type::Path(_)) if args.args.len() == 1 => Some(inner),
+        GenericArgument::Type(inner) if args.args.len() == 1 => Some(inner),
         _ => None,
     }
 }
 
-/// The last path segment of a dependency type: `Logger` for `crate::log::Logger`.
-pub(crate) fn type_name(ty: &Type) -> String {
-    match ty {
-        Type::Path(path) => path
-            .path
-            .segments
-            .last()
-            .map(|segment| segment.ident.to_string())
-            .unwrap_or_default(),
-        _ => String::new(),
+/// The trait of `dyn Trait`: one trait bound, no generic arguments.
+pub(crate) fn dyn_trait(ty: &Type) -> Option<&Path> {
+    let Type::TraitObject(object) = ty else {
+        return None;
+    };
+    object.dyn_token?;
+    match object.bounds.iter().collect::<Vec<_>>().as_slice() {
+        [TypeParamBound::Trait(bound)]
+            if bound.lifetimes.is_none()
+                && bound.maybe.is_none()
+                && bound
+                    .path
+                    .segments
+                    .iter()
+                    .all(|segment| segment.arguments.is_none()) =>
+        {
+            Some(&bound.path)
+        }
+        _ => None,
     }
+}
+
+/// The arguments of `#[as_alias]`: none.
+pub fn parse_as_alias_args(args: TokenStream) -> syn::Result<()> {
+    if let Some(token) = args.into_iter().next() {
+        return Err(syn::Error::new(
+            token.span(),
+            "`#[as_alias]` takes no arguments; put it on the `impl Trait for Service` block to inject",
+        ));
+    }
+    Ok(())
+}
+
+/// The last segment of a path: `Logger` for `crate::log::Logger`.
+pub(crate) fn path_name(path: &Path) -> String {
+    path.segments
+        .last()
+        .map(|segment| segment.ident.to_string())
+        .unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -126,16 +181,27 @@ mod tests {
 
     fn dependencies(source: &str) -> Result<Vec<String>, String> {
         let item: ItemStruct = syn::parse_str(source).unwrap();
-        service_dependencies(&item)
-            .map(|deps| deps.iter().map(|(_, ty)| type_name(ty)).collect())
+        service_fields(&item)
+            .map(|fields| {
+                fields
+                    .iter()
+                    .map(|field| match field.kind {
+                        FieldKind::Service(ty) => path_name(&ty.path),
+                        FieldKind::Trait(path) => format!("dyn {}", path_name(path)),
+                    })
+                    .collect()
+            })
             .map_err(|error| error.to_string())
     }
 
     #[test]
     fn named_arc_fields_are_dependencies() {
         assert_eq!(
-            dependencies("struct A { b: Arc<crate::b::B>, c: std::sync::Arc<C> }").unwrap(),
-            ["B", "C"]
+            dependencies(
+                "struct A { b: Arc<crate::b::B>, c: std::sync::Arc<C>, d: Arc<dyn mail::Mailer> }"
+            )
+            .unwrap(),
+            ["B", "C", "dyn Mailer"]
         );
         assert_eq!(dependencies("struct A;").unwrap(), Vec::<String>::new());
     }
@@ -148,8 +214,14 @@ mod tests {
         );
         assert_eq!(
             dependencies("struct A { b: B }").unwrap_err(),
-            "fields of `A` must be `Arc<T>` where `T` is a service"
+            "fields of `A` must be `Arc<T>` where `T` is a service, or `Arc<dyn Trait>`"
         );
+        for field in ["Arc<dyn Mailer + Send>", "Arc<dyn Repo<User>>", "Arc<[u8]>"] {
+            assert!(
+                dependencies(&format!("struct A {{ b: {field} }}")).is_err(),
+                "{field}"
+            );
+        }
         assert_eq!(
             dependencies("struct A<T> { b: Arc<T> }").unwrap_err(),
             "`A` cannot have generic parameters, the container builds one concrete type per service"

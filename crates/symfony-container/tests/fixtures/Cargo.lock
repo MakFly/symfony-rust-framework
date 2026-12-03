@@ -36,6 +36,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "symfony-container-fixture-ambiguous-alias"
+version = "0.0.0"
+dependencies = [
+ "symfony-container",
+ "symfony-container-codegen",
+]
+
+[[package]]
 name = "symfony-container-fixture-app"
 version = "0.0.0"
 dependencies = [

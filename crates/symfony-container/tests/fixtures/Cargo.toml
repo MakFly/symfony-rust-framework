@@ -6,6 +6,7 @@
 [workspace]
 resolver = "3"
 members = [
+    "ambiguous-alias",
     "app",
     "bundle",
     "cfg-test-alias",

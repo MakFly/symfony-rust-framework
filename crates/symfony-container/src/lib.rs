@@ -1,4 +1,4 @@
-//! Compiled service container runtime: shared and request-scoped services resolved by type (US-3.1, DEV-SFR-13).
+//! Compiled service container runtime: shared and request-scoped services resolved by type, trait aliases (US-3.1 and US-3.2, DEV-SFR-13 and DEV-SFR-14).
 //!
 //! Declare services with [`service`]; the application's build script
 //! (`symfony_container_codegen::generate_container`) generates a `Container`
@@ -12,10 +12,29 @@
 //! let scope = container.request_scope();
 //! let session = scope.get::<Session>(); // request: one instance per scope
 //! ```
+//!
+//! A field `Arc<dyn Trait>` receives the service whose `impl Trait for ...`
+//! block is marked [`as_alias`], or the only service implementing `Trait`;
+//! `get::<dyn Trait>()` returns the same instance. The trait must be
+//! declared in the crate or in a direct dependency that exports services,
+//! and reachable from that crate's root like a service:
+//!
+//! ```ignore
+//! pub trait Mailer: Send + Sync {}
+//!
+//! #[as_alias]
+//! impl Mailer for SmtpMailer {}
+//! impl Mailer for NullMailer {}
+//!
+//! #[service]
+//! pub struct Notifier {
+//!     mailer: Arc<dyn Mailer>, // the `SmtpMailer`
+//! }
+//! ```
 
 use std::sync::Arc;
 
-pub use symfony_container_macros::service;
+pub use symfony_container_macros::{as_alias, service};
 
 /// Implemented by `#[service]`: how the container builds the service from
 /// its dependencies.

@@ -1,23 +1,30 @@
 //! Checks the service graph and writes the container code.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write as _;
 
 use crate::declaration::Scope;
-use crate::scan::ServiceInfo;
+use crate::scan::{Declarations, Dependency, ServiceInfo};
 
 /// The container code, or a `compile_error!` naming what is wrong.
-pub(crate) fn render(services: &[ServiceInfo]) -> String {
-    match plan(services) {
-        Ok(order) => emit(services, &order),
+pub(crate) fn render(found: &Declarations) -> String {
+    match plan(found) {
+        Ok(plan) => emit(found, &plan),
         Err(message) => format!("compile_error!({message:?});\n"),
     }
 }
 
-/// Build order: each entry is a service index and the indices of its dependencies.
-type Plan = Vec<(usize, Vec<usize>)>;
+struct Plan {
+    /// Build order: each entry is a service index and the indices of the
+    /// services its fields receive.
+    order: Vec<(usize, Vec<usize>)>,
+    /// Each trait served as `dyn Trait` (a trait index) and the service
+    /// that answers it.
+    aliases: Vec<(usize, usize)>,
+}
 
-fn plan(services: &[ServiceInfo]) -> Result<Plan, String> {
+fn plan(found: &Declarations) -> Result<Plan, String> {
+    let services = &found.services;
     let mut by_name: HashMap<&str, usize> = HashMap::new();
     for (index, service) in services.iter().enumerate() {
         if let Some(&other) = by_name.get(service.name()) {
@@ -33,12 +40,20 @@ fn plan(services: &[ServiceInfo]) -> Result<Plan, String> {
         }
         by_name.insert(service.name(), index);
     }
+    let mut traits: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (index, declared) in found.traits.iter().enumerate() {
+        traits.entry(declared.name()).or_default().push(index);
+    }
+    let index = Index {
+        found,
+        by_name,
+        traits,
+    };
     // Sorted roots keep the order, and so the first error, stable.
     let mut roots: Vec<usize> = (0..services.len()).collect();
     roots.sort_by_key(|&index| &services[index].path);
     let mut walk = Walk {
-        services,
-        by_name,
+        index: &index,
         done: vec![false; services.len()],
         path: Vec::new(),
         order: Vec::new(),
@@ -46,16 +61,137 @@ fn plan(services: &[ServiceInfo]) -> Result<Plan, String> {
     for root in roots {
         walk.visit(root)?;
     }
-    Ok(walk.order)
+    // `dyn Trait` is served for every trait with an `#[as_alias]`
+    // implementation and every trait a field asks for.
+    let served: BTreeSet<&str> = found
+        .impls
+        .iter()
+        .filter(|found| found.alias && index.by_name.contains_key(found.self_name.as_str()))
+        .map(|found| found.trait_name.as_str())
+        .chain(services.iter().flat_map(|service| {
+            service
+                .dependencies
+                .iter()
+                .filter_map(|dependency| match dependency {
+                    Dependency::Trait(name) => Some(name.as_str()),
+                    Dependency::Service(_) => None,
+                })
+        }))
+        .collect();
+    let mut aliases = Vec::new();
+    for name in served {
+        aliases.push((
+            index.trait_index(name, None)?,
+            index.implementation(name, None)?,
+        ));
+    }
+    aliases.sort_by_key(|&(trait_index, _)| &found.traits[trait_index].path);
+    Ok(Plan {
+        order: walk.order,
+        aliases,
+    })
+}
+
+/// Services and traits by the name dependencies use.
+struct Index<'a> {
+    found: &'a Declarations,
+    by_name: HashMap<&'a str, usize>,
+    traits: HashMap<&'a str, Vec<usize>>,
+}
+
+impl Index<'_> {
+    /// `service `X` (location) depends on `what``, the start of an error.
+    fn requested(&self, requester: Option<usize>, what: &str) -> String {
+        match requester {
+            Some(index) => {
+                let service = &self.found.services[index];
+                format!(
+                    "service `{}` ({}) depends on `{what}`",
+                    service.path, service.location
+                )
+            }
+            None => format!("`{what}` is served by the container"),
+        }
+    }
+
+    /// The declared trait named `name`.
+    fn trait_index(&self, name: &str, requester: Option<usize>) -> Result<usize, String> {
+        match self.traits.get(name).map(Vec::as_slice) {
+            Some([index]) => Ok(*index),
+            Some(several) => Err(format!(
+                "traits {} are all named `{name}`; trait objects are matched by trait name, so rename all but one",
+                listed(several.iter().map(|&i| {
+                    let declared = &self.found.traits[i];
+                    (declared.path.as_str(), declared.location.as_str())
+                }))
+            )),
+            None => Err(format!(
+                "{}, but no trait named `{name}` is declared in this crate or in its direct dependencies that export services",
+                self.requested(requester, &format!("dyn {name}"))
+            )),
+        }
+    }
+
+    /// The service `Arc<dyn name>` receives: the implementation marked
+    /// `#[as_alias]`, else the only one.
+    fn implementation(&self, name: &str, requester: Option<usize>) -> Result<usize, String> {
+        self.trait_index(name, requester)?;
+        let mut implementations: Vec<(usize, bool)> = Vec::new();
+        for found in self.found.impls.iter().filter(|i| i.trait_name == name) {
+            let Some(&service) = self.by_name.get(found.self_name.as_str()) else {
+                continue;
+            };
+            match implementations.iter_mut().find(|(s, _)| *s == service) {
+                Some((_, alias)) => *alias |= found.alias,
+                None => implementations.push((service, found.alias)),
+            }
+        }
+        implementations.sort_by_key(|&(service, _)| &self.found.services[service].path);
+        let aliased: Vec<usize> = implementations
+            .iter()
+            .filter(|(_, alias)| *alias)
+            .map(|&(service, _)| service)
+            .collect();
+        let all: Vec<usize> = implementations.iter().map(|&(s, _)| s).collect();
+        let services = |list: &[usize]| {
+            listed(list.iter().map(|&i| {
+                let service = &self.found.services[i];
+                (service.path.as_str(), service.location.as_str())
+            }))
+        };
+        match (aliased.as_slice(), all.as_slice()) {
+            ([one], _) | ([], [one]) => Ok(*one),
+            ([], []) => Err(format!(
+                "{}, which no service implements",
+                self.requested(requester, &format!("dyn {name}"))
+            )),
+            ([], several) => Err(format!(
+                "{}, which several services implement: {}; mark the one to inject with `#[as_alias]` on its `impl {name} for ...` block",
+                self.requested(requester, &format!("dyn {name}")),
+                services(several)
+            )),
+            (several, _) => Err(format!(
+                "`dyn {name}` has several `#[as_alias]` implementations: {}; keep one",
+                services(several)
+            )),
+        }
+    }
+}
+
+/// `` `a` (location), `b` (location) ``.
+fn listed<'a>(items: impl Iterator<Item = (&'a str, &'a str)>) -> String {
+    items
+        .map(|(path, location)| format!("`{path}` ({location})"))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 struct Walk<'a> {
-    services: &'a [ServiceInfo],
-    by_name: HashMap<&'a str, usize>,
+    index: &'a Index<'a>,
     done: Vec<bool>,
     /// Services being visited, outermost first.
     path: Vec<usize>,
-    order: Plan,
+    order: Vec<(usize, Vec<usize>)>,
 }
 
 impl Walk<'_> {
@@ -63,7 +199,7 @@ impl Walk<'_> {
         if self.done[index] {
             return Ok(());
         }
-        let services = self.services;
+        let services = &self.index.found.services;
         if let Some(start) = self.path.iter().position(|&seen| seen == index) {
             let cycle: Vec<&str> = self.path[start..]
                 .iter()
@@ -76,23 +212,18 @@ impl Walk<'_> {
         self.path.push(index);
         let mut providers = Vec::new();
         for dependency in &service.dependencies {
-            let &provider = self.by_name.get(dependency.as_str()).ok_or_else(|| {
-                format!(
-                    "service `{}` ({}) depends on `{dependency}`, which no service provides; services come from this crate and from its direct dependencies that export them",
-                    service.path, service.location
-                )
-            })?;
+            let provider = match dependency {
+                Dependency::Service(name) => *self.index.by_name.get(name.as_str()).ok_or_else(|| {
+                    format!(
+                        "service `{}` ({}) depends on `{name}`, which no service provides; services come from this crate and from its direct dependencies that export them",
+                        service.path, service.location
+                    )
+                })?,
+                Dependency::Trait(name) => self.index.implementation(name, Some(index))?,
+            };
             // Visited first, so a cycle through both scopes shows its path.
             self.visit(provider)?;
-            if service.scope == Scope::Shared && services[provider].scope == Scope::Request {
-                return Err(format!(
-                    "shared service `{}` ({}) depends on request-scoped `{}` ({}); a shared service is built once and cannot hold a per-request instance",
-                    service.path,
-                    service.location,
-                    services[provider].path,
-                    services[provider].location
-                ));
-            }
+            check_scope(service, &services[provider])?;
             providers.push(provider);
         }
         self.path.pop();
@@ -102,16 +233,28 @@ impl Walk<'_> {
     }
 }
 
+fn check_scope(service: &ServiceInfo, provider: &ServiceInfo) -> Result<(), String> {
+    if service.scope == Scope::Shared && provider.scope == Scope::Request {
+        return Err(format!(
+            "shared service `{}` ({}) depends on request-scoped `{}` ({}); a shared service is built once and cannot hold a per-request instance",
+            service.path, service.location, provider.path, provider.location
+        ));
+    }
+    Ok(())
+}
+
 /// The path used in generated code: providers get a leading `::`.
-fn rust_path(service: &ServiceInfo) -> String {
-    if service.path.starts_with("crate::") {
-        service.path.clone()
+fn rust_path(path: &str) -> String {
+    if path.starts_with("crate::") {
+        path.to_owned()
     } else {
-        format!("::{}", service.path)
+        format!("::{path}")
     }
 }
 
-fn emit(services: &[ServiceInfo], order: &Plan) -> String {
+fn emit(found: &Declarations, plan: &Plan) -> String {
+    let services = &found.services;
+    let order = &plan.order;
     let shared: Vec<&(usize, Vec<usize>)> = order
         .iter()
         .filter(|(index, _)| services[*index].scope == Scope::Shared)
@@ -120,7 +263,7 @@ fn emit(services: &[ServiceInfo], order: &Plan) -> String {
         .iter()
         .filter(|(index, _)| services[*index].scope == Scope::Request)
         .collect();
-    let path = |index: usize| rust_path(&services[index]);
+    let path = |index: usize| rust_path(&services[index].path);
     let mut code = String::from(
         "// Generated by symfony-container-codegen from the build script. Do not edit.\n\n\
          /// The shared services of this crate and of its direct dependencies, each built once.\n\
@@ -205,7 +348,7 @@ fn emit(services: &[ServiceInfo], order: &Plan) -> String {
             .map(|&p| {
                 format!(
                     "<Self as ::symfony_container::Provide<{}>>::provide(self), ",
-                    rust_path(&services[p])
+                    rust_path(&services[p].path)
                 )
             })
             .collect();
@@ -214,41 +357,132 @@ fn emit(services: &[ServiceInfo], order: &Plan) -> String {
             "\nimpl ::symfony_container::Provide<{path}> for RequestScope {{\n    fn provide(&self) -> ::std::sync::Arc<{path}> {{\n        ::std::sync::Arc::clone(self.r{index}.get_or_init(|| {{\n            ::std::sync::Arc::new(<{path} as ::symfony_container::Service>::build(({args})))\n        }}))\n    }}\n}}"
         );
     }
+    for &(trait_index, target) in &plan.aliases {
+        let object = format!("dyn {}", rust_path(&found.traits[trait_index].path));
+        let target_path = path(target);
+        if services[target].scope == Scope::Shared {
+            let _ = writeln!(
+                code,
+                "\nimpl ::symfony_container::Provide<{object}> for Container {{\n    fn provide(&self) -> ::std::sync::Arc<{object}> {{\n        ::std::sync::Arc::clone(&self.s{target}) as ::std::sync::Arc<{object}>\n    }}\n}}"
+            );
+        }
+        let _ = writeln!(
+            code,
+            "\nimpl ::symfony_container::Provide<{object}> for RequestScope {{\n    fn provide(&self) -> ::std::sync::Arc<{object}> {{\n        <Self as ::symfony_container::Provide<{target_path}>>::provide(self) as ::std::sync::Arc<{object}>\n    }}\n}}"
+        );
+    }
     code
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::scan::{ImplInfo, TraitInfo};
 
+    /// A service; a dependency written `dyn X` asks for the trait `X`.
     fn service(path: &str, scope: Scope, dependencies: &[&str]) -> ServiceInfo {
         ServiceInfo {
             path: path.to_owned(),
             location: format!("app/src/lib.rs:{}", path.len()),
             scope,
-            dependencies: dependencies.iter().map(|d| (*d).to_owned()).collect(),
+            dependencies: dependencies
+                .iter()
+                .map(|d| match d.strip_prefix("dyn ") {
+                    Some(name) => Dependency::Trait(name.to_owned()),
+                    None => Dependency::Service((*d).to_owned()),
+                })
+                .collect(),
+        }
+    }
+
+    fn services(services: Vec<ServiceInfo>) -> Declarations {
+        Declarations {
+            services,
+            ..Declarations::default()
+        }
+    }
+
+    fn implementation(trait_name: &str, self_name: &str, alias: bool) -> ImplInfo {
+        ImplInfo {
+            trait_name: trait_name.to_owned(),
+            self_name: self_name.to_owned(),
+            location: "app/src/lib.rs:1".to_owned(),
+            alias,
+        }
+    }
+
+    /// `Notifier` asks for `dyn Mailer`, implemented by `Smtp` and `Null`.
+    fn mailers(smtp_alias: bool, null_alias: bool) -> Declarations {
+        Declarations {
+            services: vec![
+                service("crate::Notifier", Scope::Shared, &["dyn Mailer"]),
+                service("crate::Smtp", Scope::Shared, &[]),
+                service("crate::Null", Scope::Shared, &[]),
+            ],
+            traits: vec![TraitInfo {
+                path: "crate::mail::Mailer".to_owned(),
+                location: "app/src/mail.rs:1".to_owned(),
+            }],
+            impls: vec![
+                implementation("Mailer", "Smtp", smtp_alias),
+                implementation("Mailer", "Null", null_alias),
+                implementation("Debug", "Smtp", false),
+            ],
         }
     }
 
     #[test]
+    fn trait_field_receives_the_alias() {
+        let found = mailers(true, false);
+        let plan = plan(&found).unwrap();
+        assert!(plan.order.contains(&(0, vec![1])), "{:?}", plan.order);
+        assert_eq!(plan.aliases, [(0, 1)]);
+        let code = emit(&found, &plan);
+        assert!(
+            code.contains(
+                "impl ::symfony_container::Provide<dyn crate::mail::Mailer> for Container"
+            ),
+            "{code}"
+        );
+    }
+
+    #[test]
+    fn trait_without_alias_needs_a_single_implementation() {
+        assert_eq!(
+            plan(&mailers(false, false)).err().unwrap(),
+            "service `crate::Notifier` (app/src/lib.rs:15) depends on `dyn Mailer`, which several services implement: `crate::Null` (app/src/lib.rs:11), `crate::Smtp` (app/src/lib.rs:11); mark the one to inject with `#[as_alias]` on its `impl Mailer for ...` block"
+        );
+        assert_eq!(
+            plan(&mailers(true, true)).err().unwrap(),
+            "`dyn Mailer` has several `#[as_alias]` implementations: `crate::Null` (app/src/lib.rs:11), `crate::Smtp` (app/src/lib.rs:11); keep one"
+        );
+        let mut unknown = mailers(true, false);
+        unknown.traits.clear();
+        assert_eq!(
+            plan(&unknown).err().unwrap(),
+            "service `crate::Notifier` (app/src/lib.rs:15) depends on `dyn Mailer`, but no trait named `Mailer` is declared in this crate or in its direct dependencies that export services"
+        );
+    }
+
+    #[test]
     fn shared_service_cannot_depend_on_a_request_service() {
-        let services = [
+        let services = services(vec![
             service("crate::Session", Scope::Request, &[]),
             service("crate::Cart", Scope::Shared, &["Session"]),
-        ];
+        ]);
         assert_eq!(
-            plan(&services).unwrap_err(),
+            plan(&services).err().unwrap(),
             "shared service `crate::Cart` (app/src/lib.rs:11) depends on request-scoped `crate::Session` (app/src/lib.rs:14); a shared service is built once and cannot hold a per-request instance"
         );
     }
 
     #[test]
     fn request_service_can_depend_on_both_scopes() {
-        let services = [
+        let services = services(vec![
             service("crate::Handler", Scope::Request, &["Session", "Logger"]),
             service("crate::Session", Scope::Request, &[]),
             service("bundle::Logger", Scope::Shared, &[]),
-        ];
+        ]);
         let code = render(&services);
         assert!(code.contains("pub struct RequestScope"), "{code}");
         assert!(
@@ -260,21 +494,21 @@ mod tests {
 
     #[test]
     fn cycle_across_scopes_shows_its_path() {
-        let services = [
+        let services = services(vec![
             service("crate::A", Scope::Shared, &["B"]),
             service("crate::B", Scope::Request, &["A"]),
-        ];
+        ]);
         assert_eq!(
-            plan(&services).unwrap_err(),
+            plan(&services).err().unwrap(),
             "circular dependency: crate::A -> crate::B -> crate::A"
         );
     }
 
     #[test]
     fn service_depending_on_itself_is_a_cycle() {
-        let services = [service("crate::A", Scope::Shared, &["A"])];
+        let services = services(vec![service("crate::A", Scope::Shared, &["A"])]);
         assert_eq!(
-            plan(&services).unwrap_err(),
+            plan(&services).err().unwrap(),
             "circular dependency: crate::A -> crate::A"
         );
     }

@@ -108,15 +108,23 @@ fn normalize(target: &str, stderr: &str) -> String {
         .collect()
 }
 
+/// Compares the fixture's stderr with its `expected.stderr`; with
+/// `SYMFONY_FIXTURES_BLESS=1`, writes the stderr there instead.
 fn assert_frozen(fixture: &str) {
     let _lock = lock();
-    let expected = fs::read_to_string(fixtures().join(fixture).join("expected.stderr"))
-        .expect("read expected.stderr");
-    assert_eq!(check_fails(SHARED, fixture), expected);
+    let path = fixtures().join(fixture).join("expected.stderr");
+    let actual = check_fails(SHARED, fixture);
+    if std::env::var_os("SYMFONY_FIXTURES_BLESS").is_some() {
+        fs::write(&path, actual).expect("write expected.stderr");
+        return;
+    }
+    let expected = fs::read_to_string(path).expect("read expected.stderr");
+    assert_eq!(actual, expected);
 }
 
-/// Runs one test of the fixture app, which builds a real container.
-fn assert_app_test_passes(test: &str) {
+/// Runs one test of the fixture app's test target `file`, which builds a
+/// real container.
+fn assert_app_test_passes(file: &str, test: &str) {
     let _lock = lock();
     let output = cargo(
         SHARED,
@@ -125,7 +133,7 @@ fn assert_app_test_passes(test: &str) {
             "-p",
             "symfony-container-fixture-app",
             "--test",
-            "scopes",
+            file,
         ],
         &["--exact", test],
     );
@@ -149,17 +157,30 @@ fn cycle_fails_with_its_path() {
 
 #[test]
 fn services_are_shared_by_default() {
-    assert_app_test_passes("services_are_shared_by_default");
+    assert_app_test_passes("scopes", "services_are_shared_by_default");
 }
 
 #[test]
 fn request_scoped_service_is_built_once_per_scope() {
-    assert_app_test_passes("request_scoped_service_is_built_once_per_scope");
+    assert_app_test_passes("scopes", "request_scoped_service_is_built_once_per_scope");
 }
 
 #[test]
 fn trait_object_is_resolved_by_get() {
-    assert_app_test_passes("trait_object_is_resolved_by_get");
+    assert_app_test_passes("scopes", "trait_object_is_resolved_by_get");
+}
+
+#[test]
+fn trait_argument_receives_the_as_alias_implementation() {
+    assert_app_test_passes(
+        "aliases",
+        "trait_argument_receives_the_as_alias_implementation",
+    );
+}
+
+#[test]
+fn two_implementations_without_as_alias_fail_and_list_both() {
+    assert_frozen("ambiguous-alias");
 }
 
 #[test]
