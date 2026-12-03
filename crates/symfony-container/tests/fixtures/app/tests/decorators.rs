@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use symfony_container_fixture_app::Container;
+use symfony_container_fixture_app::{Container, environment};
 use symfony_container_fixture_app::services::transport::{
     LoggingTransport, Newsletter, RetryingTransport, SmtpTransport, Transport,
 };
@@ -13,7 +13,7 @@ fn address<T: ?Sized>(service: &Arc<T>) -> *const () {
 
 #[test]
 fn decorator_receives_the_original_and_replaces_it_everywhere() {
-    let container = Arc::new(Container::build());
+    let container = Arc::new(Container::build(&environment()).unwrap());
     let logging = container.get::<LoggingTransport>();
 
     assert_eq!(address(&logging.inner), address(&container.get::<SmtpTransport>()));
@@ -26,7 +26,7 @@ fn decorator_receives_the_original_and_replaces_it_everywhere() {
 
 #[test]
 fn decorators_stack_by_priority() {
-    let container = Container::build();
+    let container = Container::build(&environment()).unwrap();
     let retrying = container.get::<RetryingTransport>();
 
     assert_eq!(

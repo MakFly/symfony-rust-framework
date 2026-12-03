@@ -215,6 +215,24 @@ fn decorating_a_missing_service_fails() {
 }
 
 #[test]
+fn values_are_converted_to_the_argument_type() {
+    assert_app_test_passes("autowire", "values_are_converted_to_the_argument_type");
+}
+
+#[test]
+fn impossible_conversion_stops_startup_and_names_the_variable() {
+    assert_app_test_passes(
+        "autowire",
+        "impossible_conversion_stops_startup_and_names_the_variable",
+    );
+}
+
+#[test]
+fn unknown_parameter_fails() {
+    assert_frozen("unknown-parameter");
+}
+
+#[test]
 fn request_service_is_not_provided_by_the_container() {
     assert_frozen("request-service-from-container");
 }

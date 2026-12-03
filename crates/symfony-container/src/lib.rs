@@ -1,4 +1,4 @@
-//! Compiled service container runtime: shared and request-scoped services resolved by type, trait aliases, tagged services, decorators (US-3.1 to US-3.4, DEV-SFR-13 to DEV-SFR-16).
+//! Compiled service container runtime: shared and request-scoped services resolved by type, trait aliases, tagged services, decorators, environment variables and parameters (US-3.1 to US-3.5, DEV-SFR-13 to DEV-SFR-17).
 //!
 //! Declare services with [`service`]; the application's build script
 //! (`symfony_container_codegen::generate_container`) generates a `Container`
@@ -7,7 +7,8 @@
 //! which only compiles when `T` is a service they provide ([`Provide`]).
 //!
 //! ```ignore
-//! let container = std::sync::Arc::new(Container::build());
+//! let env = symfony_config::Environment::load(".")?;
+//! let container = std::sync::Arc::new(Container::build(&env)?);
 //! let mailer = container.get::<Mailer>(); // shared: the same instance every time
 //! let scope = container.request_scope();
 //! let session = scope.get::<Session>(); // request: one instance per scope
@@ -64,18 +65,94 @@
 //!     inner: Arc<dyn Mailer>, // the `SmtpMailer`
 //! }
 //! ```
+//!
+//! A field marked `#[autowire(env = "NAME")]` receives the environment
+//! variable converted to the field's type ([`symfony_config::EnvValue`]:
+//! integers, `bool`, `String`, [`Url`]...); `#[autowire(param = "name")]`
+//! receives a parameter, the field `name` of a [`parameters`] struct, which
+//! the container fills from the environment with
+//! [`symfony_config::FromEnvironment`] (usually `#[derive(Config)]`).
+//! `Container::build` reads every value first: a variable that is missing or
+//! cannot be converted stops the startup with a [`symfony_config::ConfigError`]
+//! naming it. A parameter no `#[parameters]` struct declares does not compile.
+//!
+//! ```ignore
+//! #[parameters]
+//! #[derive(Config)]
+//! pub struct Parameters {
+//!     #[env("MAILER_SENDER", default = "noreply@example.com")]
+//!     pub sender: String,
+//! }
+//!
+//! #[service]
+//! pub struct SmtpMailer {
+//!     #[autowire(env = "SMTP_PORT")]
+//!     port: u16,
+//!     #[autowire(param = "sender")]
+//!     sender: String,
+//! }
+//! ```
 
 use std::sync::Arc;
 
-pub use symfony_container_macros::{as_alias, autoconfigure_tag, decorates, service, tag};
+pub use symfony_container_macros::{
+    as_alias, autoconfigure_tag, decorates, parameters, service, tag,
+};
 
 /// Implemented by `#[service]`: how the container builds the service from
-/// its dependencies.
+/// its dependencies and values.
 pub trait Service: Send + Sync + 'static {
-    /// The field types, in declaration order.
+    /// The types of the fields that receive services, in declaration order.
     type Deps;
+    /// The types of the `#[autowire]` fields, in declaration order. The
+    /// container reads them at startup, and clones them for each new
+    /// instance of a request-scoped service.
+    type Values;
 
-    fn build(deps: Self::Deps) -> Self;
+    fn build(deps: Self::Deps, values: Self::Values) -> Self;
+}
+
+/// An absolute URL (a scheme and a host) read from the environment, as in
+/// `#[autowire(env = "DATABASE_URL")] url: Url`.
+///
+/// `Debug` shows the scheme and the host only: the rest can hold a password.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Url {
+    raw: String,
+    uri: http::Uri,
+}
+
+impl Url {
+    pub fn as_str(&self) -> &str {
+        &self.raw
+    }
+
+    pub fn uri(&self) -> &http::Uri {
+        &self.uri
+    }
+}
+
+impl symfony_config::EnvValue for Url {
+    fn parse_env(raw: &str) -> Result<Self, String> {
+        let expected = "expected an absolute URL such as https://example.com";
+        let uri: http::Uri = raw.parse().map_err(|_| expected.to_owned())?;
+        if uri.scheme().is_none() || uri.host().is_none_or(str::is_empty) {
+            return Err(expected.to_owned());
+        }
+        Ok(Self {
+            raw: raw.to_owned(),
+            uri,
+        })
+    }
+}
+
+impl std::fmt::Debug for Url {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Url")
+            .field("scheme", &self.uri.scheme_str().unwrap_or_default())
+            .field("host", &self.uri.host().unwrap_or_default())
+            .finish_non_exhaustive()
+    }
 }
 
 /// Implemented by the generated `Container` and `RequestScope` for every
@@ -133,6 +210,10 @@ impl<'a, T: ?Sized> IntoIterator for &'a Tagged<T> {
 
 #[doc(hidden)]
 pub mod __private {
+    /// Named by the generated `Container::build`, which cannot assume the
+    /// application depends on `symfony-config` itself.
+    pub use symfony_config::{ConfigError, Environment, FromEnvironment};
+
     /// Implemented by `#[service]` for every `S`: bounding a dependency on
     /// it reports a non-service type with the service `S` that asks for it.
     #[diagnostic::on_unimplemented(

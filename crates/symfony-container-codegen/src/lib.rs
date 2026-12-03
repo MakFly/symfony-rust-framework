@@ -1,11 +1,11 @@
-//! Build-script side of the container: service discovery and graph checks, trait aliases, tags, decorators (US-3.1 to US-3.4, DEV-SFR-13 to DEV-SFR-16).
+//! Build-script side of the container: service discovery and graph checks, trait aliases, tags, decorators, autowired values (US-3.1 to US-3.5, DEV-SFR-13 to DEV-SFR-17).
 //!
 //! Discovery uses Cargo `links` metadata (decision of the US-3.0 spike,
 //! DEV-SFR-12):
 //! - a provider crate (framework component, bundle) declares
 //!   `links = "<unique name>"` and calls [`export_services`] from its build
 //!   script. It scans its own sources for `#[service]` structs (and their
-//!   `#[decorates]`), trait
+//!   `#[decorates]` and `#[autowire]` fields), `#[parameters]` structs, trait
 //!   declarations (and their `#[autoconfigure_tag]`) and
 //!   `impl Trait for Type` blocks (and their `#[as_alias]` and `#[tag]`),
 //!   writes a manifest in
@@ -23,9 +23,12 @@
 //! two services with the same name, a shared service depending on a
 //! request-scoped one, an `Arc<dyn Trait>` field with no implementation or
 //! several and none marked `#[as_alias]`, a `#[decorates]` of a trait no
-//! service implements) becomes a `compile_error!` in the generated container.
+//! service implements, a parameter no `#[parameters]` struct declares or
+//! that two declare) becomes a `compile_error!` in the generated container.
 //!
-//! The generated code defines `Container` (shared services, built once) and
+//! The generated code defines `Container` (shared services, built once by
+//! `Container::build(&Environment)`, which first reads the parameters and
+//! every `#[autowire(env = ...)]` value, request-scoped ones included) and
 //! `RequestScope` (request-scoped services, built at most once per scope),
 //! both looked up by type through `symfony_container::Provide<T>`.
 //!
@@ -87,13 +90,14 @@ use std::path::{Path, PathBuf};
 use std::{env, fs};
 
 pub use declaration::{
-    FieldKind, Scope, ServiceField, parse_as_alias_args, parse_autoconfigure_tag_args,
-    parse_decorates_args, parse_service_args, parse_tag_args, service_fields,
+    FieldKind, Scope, ServiceField, parameter_names, parse_as_alias_args,
+    parse_autoconfigure_tag_args, parse_decorates_args, parse_parameters_args, parse_service_args,
+    parse_tag_args, service_fields,
 };
 
 use cargo_toml::Document;
 use cfg::Cfg;
-use scan::{Declarations, Dependency, ImplInfo, ServiceInfo, TraitInfo};
+use scan::{Declarations, Dependency, ImplInfo, ParametersInfo, ServiceInfo, TraitInfo};
 
 /// Called by a provider crate's build script: exports its services to the
 /// build scripts of the crates that depend on it.
@@ -401,6 +405,8 @@ fn manifest_text(found: &Declarations) -> String {
                 Dependency::Service(name) => format!("service:{name}"),
                 Dependency::Trait(name) => format!("trait:{name}"),
                 Dependency::Tagged(name) => format!("tagged:{name}"),
+                Dependency::Env(name) => format!("env:{name}"),
+                Dependency::Param(name) => format!("param:{name}"),
             })
             .collect();
         text += &format!(
@@ -439,6 +445,14 @@ fn manifest_text(found: &Declarations) -> String {
                 .map_or_else(|| "-".to_owned(), |priority| priority.to_string())
         );
     }
+    for parameters in &found.parameters {
+        text += &format!(
+            "parameters\t{}\t{}\t{}\n",
+            parameters.path,
+            parameters.location,
+            parameters.fields.join(",")
+        );
+    }
     text
 }
 
@@ -458,6 +472,8 @@ fn parse_manifest_line(line: &str, found: &mut Declarations) -> Option<()> {
                         ("service", name) => Some(Dependency::Service(name.to_owned())),
                         ("trait", name) => Some(Dependency::Trait(name.to_owned())),
                         ("tagged", name) => Some(Dependency::Tagged(name.to_owned())),
+                        ("env", name) => Some(Dependency::Env(name.to_owned())),
+                        ("param", name) => Some(Dependency::Param(name.to_owned())),
                         _ => None,
                     })
                     .collect::<Option<_>>()?,
@@ -492,6 +508,15 @@ fn parse_manifest_line(line: &str, found: &mut Declarations) -> Option<()> {
                 "-" => None,
                 priority => Some(priority.parse().ok()?),
             },
+        }),
+        ["parameters", path, location, fields] => found.parameters.push(ParametersInfo {
+            path: (*path).to_owned(),
+            location: (*location).to_owned(),
+            fields: fields
+                .split(',')
+                .filter(|f| !f.is_empty())
+                .map(str::to_owned)
+                .collect(),
         }),
         _ => return None,
     }
@@ -630,6 +655,8 @@ mod tests {
                     Dependency::Service("Clock".to_owned()),
                     Dependency::Trait("Format".to_owned()),
                     Dependency::Tagged("Format".to_owned()),
+                    Dependency::Env("LOG_LEVEL".to_owned()),
+                    Dependency::Param("channel".to_owned()),
                 ],
                 decorates: Some(("Format".to_owned(), -7)),
             }],
@@ -644,6 +671,11 @@ mod tests {
                 location: "bundle/src/lib.rs:9".to_owned(),
                 alias: true,
                 tag: Some(-2),
+            }],
+            parameters: vec![ParametersInfo {
+                path: "bundle::Parameters".to_owned(),
+                location: "bundle/src/lib.rs:12".to_owned(),
+                fields: vec!["channel".to_owned(), "r#type".to_owned()],
             }],
         };
         let mut read = Declarations::default();

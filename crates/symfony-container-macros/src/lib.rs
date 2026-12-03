@@ -1,4 +1,4 @@
-//! The #[service], #[as_alias], #[tag], #[autoconfigure_tag] and #[decorates] attributes (US-3.1 to US-3.4, DEV-SFR-13 to DEV-SFR-16).
+//! The #[service], #[as_alias], #[tag], #[autoconfigure_tag], #[decorates] and #[parameters] attributes (US-3.1 to US-3.5, DEV-SFR-13 to DEV-SFR-17).
 //!
 //! The macro checks the declaration and writes the constructor. Discovery
 //! and wiring happen in the application's build script
@@ -18,15 +18,25 @@ use syn::{ItemImpl, ItemStruct, ItemTrait, parse_macro_input};
 /// or `Tagged<dyn Trait>` for every service tagged with [`macro@tag`];
 /// the container injects it. A field whose type is not a service fails to
 /// compile on that field, naming the type and the service that asks for it.
+///
+/// A field marked `#[autowire(env = "NAME")]` receives an environment
+/// variable converted to its type; `#[autowire(param = "name")]` receives
+/// the field `name` of a [`macro@parameters`] struct.
 #[proc_macro_attribute]
 pub fn service(args: TokenStream, item: TokenStream) -> TokenStream {
     let input = parse_macro_input!(item as ItemStruct);
-    match expand(args.into(), &input) {
-        Ok(tokens) => tokens.into(),
+    let result = expand(args.into(), &input);
+    // `#[autowire]` is read here and is no attribute of its own.
+    let mut output = input;
+    for field in &mut output.fields {
+        field.attrs.retain(|attr| !attr.path().is_ident("autowire"));
+    }
+    match result {
+        Ok(tokens) => quote!(#output #tokens).into(),
         // Keep the struct so the only diagnostic is the one about the declaration.
         Err(error) => {
             let error = error.to_compile_error();
-            quote!(#input #error).into()
+            quote!(#output #error).into()
         }
     }
 }
@@ -38,27 +48,34 @@ fn expand(
     symfony_container_codegen::parse_service_args(args)?;
     let dependencies = symfony_container_codegen::service_fields(input)?;
     let name = &input.ident;
-    let fields: Vec<_> = dependencies.iter().map(|field| field.ident).collect();
-    let field_types = input.fields.iter().map(|field| &field.ty);
+    let (values, deps): (Vec<_>, Vec<_>) = dependencies
+        .iter()
+        .zip(&input.fields)
+        .partition(|(field, _)| field.kind.is_value());
+    let dep_fields = deps.iter().map(|(field, _)| field.ident);
+    let dep_types = deps.iter().map(|(_, field)| &field.ty);
+    let value_fields = values.iter().map(|(field, _)| field.ident);
+    let value_types = values.iter().map(|(_, field)| &field.ty);
+    let all_fields = dependencies.iter().map(|field| field.ident);
     // Spanned on the type inside `Arc<...>` so a dependency that is not a
     // service is reported on the field that asks for it. `Arc<dyn Trait>`
     // is checked by the build script, which picks the implementation.
-    let requires = dependencies.iter().filter_map(|field| match field.kind {
+    let requires = dependencies.iter().filter_map(|field| match &field.kind {
         FieldKind::Service(ty) => Some(
             quote_spanned!(ty.span()=> ::symfony_container::__private::require::<#name, #ty>();),
         ),
-        FieldKind::Trait(_) | FieldKind::Tagged(_) => None,
+        _ => None,
     });
     Ok(quote! {
-        #input
-
         impl ::symfony_container::Service for #name {
-            type Deps = (#(#field_types,)*);
+            type Deps = (#(#dep_types,)*);
+            type Values = (#(#value_types,)*);
 
-            fn build(deps: Self::Deps) -> Self {
+            fn build(deps: Self::Deps, values: Self::Values) -> Self {
                 #(#requires)*
-                let (#(#fields,)*) = deps;
-                Self { #(#fields),* }
+                let (#(#dep_fields,)*) = deps;
+                let (#(#value_fields,)*) = values;
+                Self { #(#all_fields),* }
             }
         }
 
@@ -115,6 +132,20 @@ pub fn autoconfigure_tag(args: TokenStream, item: TokenStream) -> TokenStream {
 pub fn decorates(args: TokenStream, item: TokenStream) -> TokenStream {
     let input = parse_macro_input!(item as ItemStruct);
     let checked = symfony_container_codegen::parse_decorates_args(args.into()).map(|_| ());
+    unchanged(input, checked)
+}
+
+/// Declares parameters (Symfony's `parameters:`): each named field of the
+/// struct is one, injected with `#[autowire(param = "field")]`. The
+/// container fills the struct at startup through
+/// `symfony_config::FromEnvironment`, usually `#[derive(Config)]` placed
+/// after this attribute. A parameter that no `#[parameters]` struct
+/// declares does not compile.
+#[proc_macro_attribute]
+pub fn parameters(args: TokenStream, item: TokenStream) -> TokenStream {
+    let input = parse_macro_input!(item as ItemStruct);
+    let checked = symfony_container_codegen::parse_parameters_args(args.into())
+        .and_then(|()| symfony_container_codegen::parameter_names(&input).map(|_| ()));
     unchanged(input, checked)
 }
 

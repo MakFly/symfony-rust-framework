@@ -57,7 +57,7 @@ pub fn parse_service_args(args: TokenStream) -> syn::Result<Scope> {
 }
 
 /// What the container injects into a field of a `#[service]` struct.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub enum FieldKind<'a> {
     /// `Arc<T>`: the service `T`.
     Service(&'a TypePath),
@@ -65,10 +65,21 @@ pub enum FieldKind<'a> {
     Trait(&'a Path),
     /// `Tagged<dyn Trait>`: every service tagged `Trait`.
     Tagged(&'a Path),
+    /// `#[autowire(env = "NAME")]`: the variable, converted to the field type.
+    Env(String),
+    /// `#[autowire(param = "name")]`: a field of a `#[parameters]` struct.
+    Param(String),
+}
+
+impl FieldKind<'_> {
+    /// Whether the field is a value (`#[autowire]`) rather than a service.
+    pub fn is_value(&self) -> bool {
+        matches!(self, Self::Env(_) | Self::Param(_))
+    }
 }
 
 /// One field of a `#[service]` struct.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub struct ServiceField<'a> {
     pub ident: &'a Ident,
     pub kind: FieldKind<'a>,
@@ -77,7 +88,9 @@ pub struct ServiceField<'a> {
 /// The fields of a `#[service]` struct and what each one receives.
 ///
 /// A service has named fields only, no generic parameters, and every field
-/// is `Arc<T>` where `T` is a service, `Arc<dyn Trait>` or `Tagged<dyn Trait>`.
+/// is `Arc<T>` where `T` is a service, `Arc<dyn Trait>`, `Tagged<dyn Trait>`
+/// or a value marked `#[autowire(env = "NAME")]` or
+/// `#[autowire(param = "name")]`.
 pub fn service_fields(item: &ItemStruct) -> syn::Result<Vec<ServiceField<'_>>> {
     let name = &item.ident;
     if !item.generics.params.is_empty() {
@@ -98,17 +111,97 @@ pub fn service_fields(item: &ItemStruct) -> syn::Result<Vec<ServiceField<'_>>> {
         .iter()
         .map(|field| {
             let ident = field.ident.as_ref().expect("named or unit fields");
+            let mut autowire = field.attrs.iter().filter(|a| a.path().is_ident("autowire"));
+            if let Some(attr) = autowire.next() {
+                if let Some(again) = autowire.next() {
+                    return Err(syn::Error::new_spanned(
+                        again,
+                        "a field takes one `#[autowire]`",
+                    ));
+                }
+                let kind = parse_autowire(attr)?;
+                return Ok(ServiceField { ident, kind });
+            }
             let kind = field_kind(&field.ty).ok_or_else(|| {
                 syn::Error::new_spanned(
                     &field.ty,
                     format!(
-                        "fields of `{name}` must be `Arc<T>` where `T` is a service, `Arc<dyn Trait>` or `Tagged<dyn Trait>`"
+                        "fields of `{name}` must be `Arc<T>` where `T` is a service, `Arc<dyn Trait>`, `Tagged<dyn Trait>`, or a value marked `#[autowire(env = \"NAME\")]` or `#[autowire(param = \"name\")]`"
                     ),
                 )
             })?;
             Ok(ServiceField { ident, kind })
         })
         .collect()
+}
+
+/// `#[autowire(env = "NAME")]` or `#[autowire(param = "name")]`.
+fn parse_autowire(attr: &syn::Attribute) -> syn::Result<FieldKind<'static>> {
+    let expected = "expected `#[autowire(env = \"NAME\")]` or `#[autowire(param = \"name\")]`";
+    let mut kind = None;
+    let syn::Meta::List(list) = &attr.meta else {
+        return Err(syn::Error::new_spanned(attr, expected));
+    };
+    let parser = syn::meta::parser(|meta| {
+        if kind.is_some() {
+            return Err(meta.error("`#[autowire]` takes one of `env` or `param`"));
+        }
+        let value: syn::LitStr = meta.value()?.parse()?;
+        let name = value.value();
+        if meta.path.is_ident("env") {
+            let valid = name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+                && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+            if !valid {
+                return Err(syn::Error::new(
+                    value.span(),
+                    "an environment variable name has letters, digits and `_`, and does not start with a digit",
+                ));
+            }
+            kind = Some(FieldKind::Env(name));
+        } else if meta.path.is_ident("param") {
+            if syn::parse_str::<Ident>(&name).is_err() {
+                return Err(syn::Error::new(
+                    value.span(),
+                    "a parameter is named after a field of a `#[parameters]` struct",
+                ));
+            }
+            kind = Some(FieldKind::Param(name));
+        } else {
+            return Err(meta.error(expected));
+        }
+        Ok(())
+    });
+    syn::parse::Parser::parse2(parser, list.tokens.clone())?;
+    kind.ok_or_else(|| syn::Error::new_spanned(attr, expected))
+}
+
+/// The parameter names of a `#[parameters]` struct: its named fields.
+pub fn parameter_names(item: &ItemStruct) -> syn::Result<Vec<&Ident>> {
+    match &item.fields {
+        Fields::Named(fields) => Ok(fields
+            .named
+            .iter()
+            .map(|field| field.ident.as_ref().expect("named fields"))
+            .collect()),
+        _ => Err(syn::Error::new_spanned(
+            &item.ident,
+            format!(
+                "`{}` must have named fields: each one is a parameter",
+                item.ident
+            ),
+        )),
+    }
+}
+
+/// The arguments of `#[parameters]`: none.
+pub fn parse_parameters_args(args: TokenStream) -> syn::Result<()> {
+    if let Some(token) = args.into_iter().next() {
+        return Err(syn::Error::new(
+            token.span(),
+            "`#[parameters]` takes no arguments; each field is a parameter",
+        ));
+    }
+    Ok(())
 }
 
 fn field_kind(ty: &Type) -> Option<FieldKind<'_>> {
@@ -259,10 +352,12 @@ mod tests {
             .map(|fields| {
                 fields
                     .iter()
-                    .map(|field| match field.kind {
+                    .map(|field| match &field.kind {
                         FieldKind::Service(ty) => path_name(&ty.path),
                         FieldKind::Trait(path) => format!("dyn {}", path_name(path)),
                         FieldKind::Tagged(path) => format!("tagged {}", path_name(path)),
+                        FieldKind::Env(name) => format!("env {name}"),
+                        FieldKind::Param(name) => format!("param {name}"),
                     })
                     .collect()
             })
@@ -273,10 +368,17 @@ mod tests {
     fn named_arc_fields_are_dependencies() {
         assert_eq!(
             dependencies(
-                "struct A { b: Arc<crate::b::B>, c: std::sync::Arc<C>, d: Arc<dyn mail::Mailer>, e: Tagged<dyn Exporter> }"
+                "struct A { b: Arc<crate::b::B>, c: std::sync::Arc<C>, d: Arc<dyn mail::Mailer>, e: Tagged<dyn Exporter>, #[autowire(env = \"SMTP_PORT\")] f: u16, #[autowire(param = \"sender\")] g: String }"
             )
             .unwrap(),
-            ["B", "C", "dyn Mailer", "tagged Exporter"]
+            [
+                "B",
+                "C",
+                "dyn Mailer",
+                "tagged Exporter",
+                "env SMTP_PORT",
+                "param sender"
+            ]
         );
         assert_eq!(dependencies("struct A;").unwrap(), Vec::<String>::new());
     }
@@ -289,8 +391,31 @@ mod tests {
         );
         assert_eq!(
             dependencies("struct A { b: B }").unwrap_err(),
-            "fields of `A` must be `Arc<T>` where `T` is a service, `Arc<dyn Trait>` or `Tagged<dyn Trait>`"
+            "fields of `A` must be `Arc<T>` where `T` is a service, `Arc<dyn Trait>`, `Tagged<dyn Trait>`, or a value marked `#[autowire(env = \"NAME\")]` or `#[autowire(param = \"name\")]`"
         );
+        for (field, error) in [
+            (
+                "#[autowire(env = \"1PORT\")] p: u16",
+                "an environment variable name has letters, digits and `_`, and does not start with a digit",
+            ),
+            (
+                "#[autowire(param = \"app.sender\")] p: String",
+                "a parameter is named after a field of a `#[parameters]` struct",
+            ),
+            (
+                "#[autowire(service = \"x\")] p: u16",
+                "expected `#[autowire(env = \"NAME\")]` or `#[autowire(param = \"name\")]`",
+            ),
+            (
+                "#[autowire(env = \"A\", param = \"b\")] p: u16",
+                "`#[autowire]` takes one of `env` or `param`",
+            ),
+        ] {
+            assert_eq!(
+                dependencies(&format!("struct A {{ {field} }}")).unwrap_err(),
+                error
+            );
+        }
         for field in [
             "Arc<dyn Mailer + Send>",
             "Arc<dyn Repo<User>>",

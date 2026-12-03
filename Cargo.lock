@@ -694,6 +694,8 @@ dependencies = [
 name = "symfony-container"
 version = "0.0.0"
 dependencies = [
+ "http",
+ "symfony-config",
  "symfony-container-macros",
  "trybuild",
 ]

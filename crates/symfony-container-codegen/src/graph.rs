@@ -32,6 +32,18 @@ enum Arg {
     /// `Tagged<dyn Trait>`: the trait index and the tagged services,
     /// highest priority first.
     Tagged(usize, Vec<usize>),
+    /// The environment variable, converted to the field type at startup.
+    Env(String),
+    /// A field of the `#[parameters]` struct at this index.
+    Param(usize, String),
+}
+
+impl Arg {
+    /// Whether the field is a value (`Service::Values`) rather than a
+    /// service (`Service::Deps`).
+    fn is_value(&self) -> bool {
+        matches!(self, Self::Env(_) | Self::Param(..))
+    }
 }
 
 fn plan(found: &Declarations) -> Result<Plan, String> {
@@ -55,10 +67,24 @@ fn plan(found: &Declarations) -> Result<Plan, String> {
     for (index, declared) in found.traits.iter().enumerate() {
         traits.entry(declared.name()).or_default().push(index);
     }
+    let mut parameters: HashMap<&str, usize> = HashMap::new();
+    for (index, declared) in found.parameters.iter().enumerate() {
+        for field in &declared.fields {
+            if let Some(&other) = parameters.get(field.as_str()) {
+                let other = &found.parameters[other];
+                return Err(format!(
+                    "parameter `{field}` is declared by both `{}` ({}) and `{}` ({}); rename one",
+                    other.path, other.location, declared.path, declared.location
+                ));
+            }
+            parameters.insert(field, index);
+        }
+    }
     let index = Index {
         found,
         by_name,
         traits,
+        parameters,
     };
     // Sorted roots keep the order, and so the first error, stable.
     let mut roots: Vec<usize> = (0..services.len()).collect();
@@ -91,7 +117,7 @@ fn plan(found: &Declarations) -> Result<Plan, String> {
                 .iter()
                 .filter_map(|dependency| match dependency {
                     Dependency::Trait(name) => Some(name.as_str()),
-                    Dependency::Service(_) | Dependency::Tagged(_) => None,
+                    _ => None,
                 })
         }))
         .chain(
@@ -119,6 +145,8 @@ struct Index<'a> {
     found: &'a Declarations,
     by_name: HashMap<&'a str, usize>,
     traits: HashMap<&'a str, Vec<usize>>,
+    /// Each parameter and the `#[parameters]` struct declaring it.
+    parameters: HashMap<&'a str, usize>,
 }
 
 impl Index<'_> {
@@ -347,6 +375,16 @@ impl Walk<'_> {
                     let (trait_index, members) = self.index.tagged(name, index)?;
                     (Arg::Tagged(trait_index, members.clone()), members)
                 }
+                Dependency::Env(name) => (Arg::Env(name.clone()), Vec::new()),
+                Dependency::Param(name) => {
+                    let declared = *self.index.parameters.get(name.as_str()).ok_or_else(|| {
+                        format!(
+                            "service `{}` ({}) injects parameter `{name}`, which no `#[parameters]` struct declares; parameters are the fields of `#[parameters]` structs in this crate and in its direct dependencies that export services",
+                            service.path, service.location
+                        )
+                    })?;
+                    (Arg::Param(declared, name.clone()), Vec::new())
+                }
             };
             for provider in providers {
                 // Visited first, so a cycle through both scopes shows its path.
@@ -393,10 +431,11 @@ fn emit(found: &Declarations, plan: &Plan) -> String {
         .filter(|(index, _)| services[*index].scope == Scope::Request)
         .collect();
     let path = |index: usize| rust_path(&services[index].path);
-    // The arguments of `Service::build`. `service` is how one service is
-    // reached: a local of `Container::build`, or `Provide` on the scope.
+    // The `Service::Deps` tuple. `service` is how one service is reached:
+    // a local of `Container::build`, or `Provide` on the scope.
     let args = |args: &[Arg], service: &dyn Fn(usize) -> String| -> String {
         args.iter()
+            .filter(|arg| !arg.is_value())
             .map(|arg| match arg {
                 Arg::Service(p) => format!("{}, ", service(*p)),
                 Arg::Tagged(trait_index, members) => {
@@ -407,9 +446,23 @@ fn emit(found: &Declarations, plan: &Plan) -> String {
                         .collect();
                     format!("::symfony_container::Tagged::new(::std::vec![{members}]), ")
                 }
+                Arg::Env(_) | Arg::Param(..) => unreachable!("values are filtered out"),
             })
             .collect()
     };
+    // The `Service::Values` tuple, read in `Container::build`.
+    let values = |args: &[Arg]| -> String {
+        args.iter()
+            .filter_map(|arg| match arg {
+                Arg::Env(name) => Some(format!(
+                    "::symfony_container::__private::Environment::required(env, {name:?})?, "
+                )),
+                Arg::Param(declared, field) => Some(format!("p{declared}.{field}.clone(), ")),
+                Arg::Service(_) | Arg::Tagged(..) => None,
+            })
+            .collect()
+    };
+    let has_values = |args: &[Arg]| args.iter().any(Arg::is_value);
     let mut code = String::from(
         "// Generated by symfony-container-codegen from the build script. Do not edit.\n\n\
          /// The shared services of this crate and of its direct dependencies, each built once.\n\
@@ -418,20 +471,65 @@ fn emit(found: &Declarations, plan: &Plan) -> String {
     for (index, _) in &shared {
         let _ = writeln!(code, "    s{index}: ::std::sync::Arc<{}>,", path(*index));
     }
-    code.push_str("}\n\nimpl Container {\n    /// Builds every shared service, dependencies first.\n    pub fn build() -> Self {\n");
+    // The values of request-scoped services, read once at startup.
+    let request_values: Vec<&(usize, Vec<Arg>)> = request
+        .iter()
+        .copied()
+        .filter(|(_, fields)| has_values(fields))
+        .collect();
+    for (index, _) in &request_values {
+        let _ = writeln!(
+            code,
+            "    v{index}: <{} as ::symfony_container::Service>::Values,",
+            path(*index)
+        );
+    }
+    code.push_str(
+        "}\n\nimpl Container {\n\
+         \x20   /// Reads the parameters and the environment variables services ask for,\n\
+         \x20   /// then builds every shared service, dependencies first. A variable that is\n\
+         \x20   /// missing or cannot be converted to its field type stops the startup, and\n\
+         \x20   /// the error names it.\n\
+         \x20   pub fn build(\n\
+         \x20       env: &::symfony_container::__private::Environment,\n\
+         \x20   ) -> ::std::result::Result<Self, ::symfony_container::__private::ConfigError> {\n\
+         \x20       let _ = env;\n",
+    );
+    for (declared, parameters) in found.parameters.iter().enumerate() {
+        let _ = writeln!(
+            code,
+            "        let p{declared} = <{} as ::symfony_container::__private::FromEnvironment>::from_environment(env)?;\n        let _ = &p{declared};",
+            rust_path(&parameters.path)
+        );
+    }
+    for (index, fields) in &request_values {
+        let _ = writeln!(code, "        let v{index} = ({});", values(fields));
+    }
     for (index, fields) in &shared {
         let args = args(fields, &|p| format!("s{p}.clone()"));
         let _ = writeln!(
             code,
-            "        let s{index} = ::std::sync::Arc::new(<{} as ::symfony_container::Service>::build(({args})));",
-            path(*index)
+            "        let s{index} = ::std::sync::Arc::new(<{} as ::symfony_container::Service>::build(({args}), ({})));",
+            path(*index),
+            values(fields)
         );
     }
     let fields: Vec<String> = shared
         .iter()
-        .map(|(index, _)| format!("s{index}"))
+        .chain(&request_values)
+        .map(|(index, _)| {
+            if services[*index].scope == Scope::Shared {
+                format!("s{index}")
+            } else {
+                format!("v{index}")
+            }
+        })
         .collect();
-    let _ = writeln!(code, "        Self {{ {} }}\n    }}\n", fields.join(", "));
+    let _ = writeln!(
+        code,
+        "        Ok(Self {{ {} }})\n    }}\n",
+        fields.join(", ")
+    );
     code.push_str(
         "    /// The shared instance of `T`.\n\
          \x20   pub fn get<T: ?Sized>(&self) -> ::std::sync::Arc<T>\n\
@@ -492,9 +590,14 @@ fn emit(found: &Declarations, plan: &Plan) -> String {
                 rust_path(&services[p].path)
             )
         });
+        let values = if has_values(fields) {
+            format!("::std::clone::Clone::clone(&self.container.v{index})")
+        } else {
+            "()".to_owned()
+        };
         let _ = writeln!(
             code,
-            "\nimpl ::symfony_container::Provide<{path}> for RequestScope {{\n    fn provide(&self) -> ::std::sync::Arc<{path}> {{\n        ::std::sync::Arc::clone(self.r{index}.get_or_init(|| {{\n            ::std::sync::Arc::new(<{path} as ::symfony_container::Service>::build(({args})))\n        }}))\n    }}\n}}"
+            "\nimpl ::symfony_container::Provide<{path}> for RequestScope {{\n    fn provide(&self) -> ::std::sync::Arc<{path}> {{\n        ::std::sync::Arc::clone(self.r{index}.get_or_init(|| {{\n            ::std::sync::Arc::new(<{path} as ::symfony_container::Service>::build(({args}), {values}))\n        }}))\n    }}\n}}"
         );
     }
     for &(trait_index, target) in &plan.aliases {
@@ -571,6 +674,7 @@ mod tests {
                 implementation("Mailer", "Null", null_alias),
                 implementation("Debug", "Smtp", false),
             ],
+            parameters: Vec::new(),
         }
     }
 
@@ -674,6 +778,33 @@ mod tests {
         assert_eq!(
             plan(&found).err().unwrap(),
             "service `crate::Logging` (app/src/lib.rs:14) decorates `dyn Mailer`, which no service implements"
+        );
+    }
+
+    #[test]
+    fn unknown_or_duplicate_parameter_fails() {
+        let mut found = services(vec![service("crate::Mailer", Scope::Shared, &[])]);
+        found.services[0].dependencies = vec![Dependency::Param("sender".to_owned())];
+        assert_eq!(
+            plan(&found).err().unwrap(),
+            "service `crate::Mailer` (app/src/lib.rs:13) injects parameter `sender`, which no `#[parameters]` struct declares; parameters are the fields of `#[parameters]` structs in this crate and in its direct dependencies that export services"
+        );
+        for path in ["crate::Parameters", "bundle::Parameters"] {
+            found.parameters.push(crate::scan::ParametersInfo {
+                path: path.to_owned(),
+                location: "app/src/lib.rs:1".to_owned(),
+                fields: vec!["sender".to_owned()],
+            });
+        }
+        assert_eq!(
+            plan(&found).err().unwrap(),
+            "parameter `sender` is declared by both `crate::Parameters` (app/src/lib.rs:1) and `bundle::Parameters` (app/src/lib.rs:1); rename one"
+        );
+        found.parameters.pop();
+        let plan = plan(&found).unwrap();
+        assert!(
+            plan.order
+                .contains(&(0, vec![Arg::Param(0, "sender".to_owned())]))
         );
     }
 

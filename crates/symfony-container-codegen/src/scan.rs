@@ -11,8 +11,8 @@ use syn::{Attribute, Item, ItemImpl, ItemStruct, Meta, Path as SynPath, Type, Us
 
 use crate::cfg::{self, Cfg, Presence};
 use crate::declaration::{
-    FieldKind, Scope, parse_decorates_args, parse_service_args, parse_tag_args, path_name,
-    service_fields,
+    FieldKind, Scope, parameter_names, parse_decorates_args, parse_service_args, parse_tag_args,
+    path_name, service_fields,
 };
 
 /// One `#[service]` struct.
@@ -46,6 +46,18 @@ pub(crate) enum Dependency {
     Trait(String),
     /// `Tagged<dyn Exporter>`.
     Tagged(String),
+    /// `#[autowire(env = "SMTP_PORT")]`.
+    Env(String),
+    /// `#[autowire(param = "sender")]`.
+    Param(String),
+}
+
+/// A `#[parameters]` struct: each field is a parameter.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ParametersInfo {
+    pub path: String,
+    pub location: String,
+    pub fields: Vec<String>,
 }
 
 /// A trait declaration, which `Arc<dyn Trait>` fields and aliases name.
@@ -83,6 +95,7 @@ pub(crate) struct Declarations {
     pub services: Vec<ServiceInfo>,
     pub traits: Vec<TraitInfo>,
     pub impls: Vec<ImplInfo>,
+    pub parameters: Vec<ParametersInfo>,
 }
 
 fn last_segment(path: &str) -> &str {
@@ -199,6 +212,21 @@ impl Walker<'_> {
         let renames = self.use_renames(items, context)?;
         for item in items {
             match item {
+                Item::Struct(item) if named_attr(&item.attrs, &renames, "parameters").is_some() => {
+                    if self.in_library(&item.attrs, context)? {
+                        let fields = parameter_names(item)
+                            .map_err(|error| located(context.label, &error))?;
+                        self.found.parameters.push(ParametersInfo {
+                            path: format!("{}::{}", context.module, item.ident),
+                            location: format!(
+                                "{}:{}",
+                                context.label,
+                                item.ident.span().start().line
+                            ),
+                            fields: fields.iter().map(ToString::to_string).collect(),
+                        });
+                    }
+                }
                 Item::Struct(item) => {
                     let Some((attr, through)) = named_attr(&item.attrs, &renames, "service") else {
                         continue;
@@ -427,6 +455,8 @@ fn service(
             FieldKind::Service(ty) => Dependency::Service(path_name(&ty.path)),
             FieldKind::Trait(path) => Dependency::Trait(local_name(path, renames, None)),
             FieldKind::Tagged(path) => Dependency::Tagged(local_name(path, renames, None)),
+            FieldKind::Env(name) => Dependency::Env(name),
+            FieldKind::Param(name) => Dependency::Param(name),
         })
         .collect();
     let decorates = match named_attr(&item.attrs, renames, "decorates").map(|(attr, _)| &attr.meta)
@@ -651,7 +681,7 @@ mod tests {
         );
         assert_eq!(
             scan(&dir).unwrap_err(),
-            "app/src/reports.rs:4: fields of `Reporter` must be `Arc<T>` where `T` is a service, `Arc<dyn Trait>` or `Tagged<dyn Trait>`"
+            "app/src/reports.rs:4: fields of `Reporter` must be `Arc<T>` where `T` is a service, `Arc<dyn Trait>`, `Tagged<dyn Trait>`, or a value marked `#[autowire(env = \"NAME\")]` or `#[autowire(param = \"name\")]`"
         );
     }
 
@@ -869,6 +899,35 @@ mod tests {
             ]
         );
         assert_eq!(found.services[1].decorates, Some(("Mailer".to_owned(), 4)));
+    }
+
+    #[test]
+    fn parameters_and_autowired_values_are_found() {
+        let dir = write_crate(
+            "parameters",
+            &[(
+                "src/lib.rs",
+                "#[parameters]\n#[derive(Config)]\npub struct Parameters { pub sender: String, pub r#type: u8 }\n\
+                 #[service]\npub struct Mailer {\n    #[autowire(env = \"SMTP_PORT\")]\n    port: u16,\n    \
+                 #[autowire(param = \"sender\")]\n    sender: String,\n}\n",
+            )],
+        );
+        let (found, _) = scan_files(&dir).unwrap();
+        assert_eq!(
+            found.parameters,
+            [ParametersInfo {
+                path: "crate::Parameters".to_owned(),
+                location: "app/src/lib.rs:3".to_owned(),
+                fields: vec!["sender".to_owned(), "r#type".to_owned()],
+            }]
+        );
+        assert_eq!(
+            found.services[0].dependencies,
+            [
+                Dependency::Env("SMTP_PORT".to_owned()),
+                Dependency::Param("sender".to_owned())
+            ]
+        );
     }
 
     #[test]

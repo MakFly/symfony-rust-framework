@@ -4,13 +4,13 @@ use std::sync::Arc;
 
 use bundle::greeting::Greeter;
 use bundle::log::Logger;
-use symfony_container_fixture_app::Container;
+use symfony_container_fixture_app::{Container, environment};
 use symfony_container_fixture_app::services::{Greeting, Welcome};
 use symfony_container_fixture_app::services::request::{Handler, RequestContext};
 
 #[test]
 fn services_are_shared_by_default() {
-    let container = Arc::new(Container::build());
+    let container = Arc::new(Container::build(&environment()).unwrap());
     let welcome = container.get::<Welcome>();
 
     assert_eq!(welcome.welcome("Ada"), "[log] Hello, Ada");
@@ -25,7 +25,7 @@ fn services_are_shared_by_default() {
 
 #[test]
 fn request_scoped_service_is_built_once_per_scope() {
-    let container = Arc::new(Container::build());
+    let container = Arc::new(Container::build(&environment()).unwrap());
     let (first, second) = (container.request_scope(), container.request_scope());
 
     let handler = first.get::<Handler>();
@@ -41,7 +41,7 @@ fn request_scoped_service_is_built_once_per_scope() {
 
 #[test]
 fn trait_object_is_resolved_by_get() {
-    let container = Container::build();
+    let container = Container::build(&environment()).unwrap();
     let greeting = container.get::<dyn Greeting>();
 
     assert_eq!(greeting.hello(), "[log] Hello, you");
