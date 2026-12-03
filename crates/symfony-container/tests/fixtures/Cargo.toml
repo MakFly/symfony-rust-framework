@@ -8,6 +8,7 @@ resolver = "3"
 members = [
     "app",
     "bundle",
+    "cfg-test-alias",
     "cfg-test-service",
     "cycle",
     "invalid-field",

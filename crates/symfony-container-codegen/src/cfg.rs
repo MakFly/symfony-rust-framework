@@ -8,17 +8,40 @@ use syn::{Ident, LitBool, LitStr, Token};
 
 /// Answers a configuration option: `(name, None)` for `unix`,
 /// `(name, Some(value))` for `feature = "x"`. `test` is never asked: see
-/// [`State`].
+/// [`Presence`].
 pub(crate) type Cfg<'a> = &'a dyn Fn(&str, Option<&str>) -> bool;
 
-/// What a set of `#[cfg]` predicates says about an item.
+/// In which builds an item exists: the library build and its unit-test
+/// build. The two share one build-script run, hence one generated
+/// container, so an item present in only one of them cannot be wired.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum State {
-    Enabled,
-    Disabled,
-    /// Enabled in one of the library build and its unit-test build only. The
-    /// two builds share one build-script run, hence one generated container.
-    DependsOnTest,
+pub(crate) struct Presence {
+    pub library: bool,
+    pub tests: bool,
+}
+
+impl Presence {
+    pub(crate) const ALWAYS: Self = Self {
+        library: true,
+        tests: true,
+    };
+
+    /// Present where both `self` and `other` are. Each build is tracked on
+    /// its own, so `cfg(test)` and `cfg(not(test))` together give never.
+    pub(crate) fn and(self, other: Self) -> Self {
+        Self {
+            library: self.library && other.library,
+            tests: self.tests && other.tests,
+        }
+    }
+
+    pub(crate) fn never(self) -> bool {
+        !self.library && !self.tests
+    }
+
+    pub(crate) fn depends_on_test(self) -> bool {
+        self.library != self.tests
+    }
 }
 
 #[derive(Debug)]
@@ -94,23 +117,11 @@ impl Predicate {
         self.evaluate(cfg, false)
     }
 
-    /// The state of an item guarded by this predicate.
-    pub(crate) fn state(&self, cfg: Cfg) -> State {
-        match (self.evaluate(cfg, false), self.evaluate(cfg, true)) {
-            (true, true) => State::Enabled,
-            (false, false) => State::Disabled,
-            _ => State::DependsOnTest,
-        }
-    }
-}
-
-impl State {
-    /// The state of an item guarded by both `self` and `other`.
-    pub(crate) fn and(self, other: Self) -> Self {
-        match (self, other) {
-            (Self::Disabled, _) | (_, Self::Disabled) => Self::Disabled,
-            (Self::DependsOnTest, _) | (_, Self::DependsOnTest) => Self::DependsOnTest,
-            _ => Self::Enabled,
+    /// The builds an item guarded by this predicate exists in.
+    pub(crate) fn presence(&self, cfg: Cfg) -> Presence {
+        Presence {
+            library: self.evaluate(cfg, false),
+            tests: self.evaluate(cfg, true),
         }
     }
 }
@@ -123,24 +134,35 @@ mod tests {
         matches!((name, value), ("unix", None) | ("feature", Some("on")))
     }
 
-    fn state(source: &str) -> Result<State, String> {
+    const ENABLED: Presence = Presence::ALWAYS;
+    const DISABLED: Presence = Presence {
+        library: false,
+        tests: false,
+    };
+    const LIBRARY: Presence = Presence {
+        library: true,
+        tests: false,
+    };
+    const TESTS: Presence = Presence {
+        library: false,
+        tests: true,
+    };
+
+    fn state(source: &str) -> Result<Presence, String> {
         parse(source.parse().unwrap())
-            .map(|predicate| predicate.state(&cfg))
+            .map(|predicate| predicate.presence(&cfg))
             .map_err(|error| error.to_string())
     }
 
     #[test]
     fn stable_predicate_forms_are_evaluated() {
-        assert_eq!(state("true").unwrap(), State::Enabled);
-        assert_eq!(state("false").unwrap(), State::Disabled);
-        assert_eq!(state("unix,").unwrap(), State::Enabled);
-        assert_eq!(
-            state("all(unix, feature = \"on\",)").unwrap(),
-            State::Enabled
-        );
-        assert_eq!(state("any(windows, not(unix))").unwrap(), State::Disabled);
-        assert_eq!(state("all()").unwrap(), State::Enabled);
-        assert_eq!(state("any()").unwrap(), State::Disabled);
+        assert_eq!(state("true").unwrap(), ENABLED);
+        assert_eq!(state("false").unwrap(), DISABLED);
+        assert_eq!(state("unix,").unwrap(), ENABLED);
+        assert_eq!(state("all(unix, feature = \"on\",)").unwrap(), ENABLED);
+        assert_eq!(state("any(windows, not(unix))").unwrap(), DISABLED);
+        assert_eq!(state("all()").unwrap(), ENABLED);
+        assert_eq!(state("any()").unwrap(), DISABLED);
         assert_eq!(
             state("only(unix)").unwrap_err(),
             "unsupported `cfg` predicate `only(...)`"
@@ -149,9 +171,16 @@ mod tests {
 
     #[test]
     fn test_dependent_predicates_are_told_apart() {
-        assert_eq!(state("test").unwrap(), State::DependsOnTest);
-        assert_eq!(state("not(test)").unwrap(), State::DependsOnTest);
-        assert_eq!(state("any(test, unix)").unwrap(), State::Enabled);
-        assert_eq!(state("all(test, windows)").unwrap(), State::Disabled);
+        assert_eq!(state("test").unwrap(), TESTS);
+        assert_eq!(state("not(test)").unwrap(), LIBRARY);
+        assert_eq!(state("any(test, unix)").unwrap(), ENABLED);
+        assert_eq!(state("all(test, windows)").unwrap(), DISABLED);
+    }
+
+    #[test]
+    fn opposite_test_conditions_give_never() {
+        assert!(TESTS.and(LIBRARY).never());
+        assert!(TESTS.and(ENABLED).depends_on_test());
+        assert_eq!(LIBRARY.and(ENABLED), LIBRARY);
     }
 }

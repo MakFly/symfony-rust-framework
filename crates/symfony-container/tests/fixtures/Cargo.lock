@@ -53,6 +53,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "symfony-container-fixture-cfg-test-alias"
+version = "0.0.0"
+dependencies = [
+ "symfony-container",
+ "symfony-container-codegen",
+]
+
+[[package]]
 name = "symfony-container-fixture-cfg-test-service"
 version = "0.0.0"
 dependencies = [

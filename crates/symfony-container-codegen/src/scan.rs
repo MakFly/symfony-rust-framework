@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use syn::ext::IdentExt;
 use syn::{Attribute, Item, ItemStruct, Meta, Type, UseTree};
 
-use crate::cfg::{self, Cfg, State};
+use crate::cfg::{self, Cfg, Presence};
 use crate::declaration::{Scope, parse_service_args, service_dependencies, type_name};
 
 /// One `#[service]` struct.
@@ -48,6 +48,7 @@ pub(crate) fn scan_crate(
         manifest_dir,
         package,
         cfg,
+        presence: Presence::ALWAYS,
         services: Vec::new(),
         files: Vec::new(),
     };
@@ -60,6 +61,8 @@ struct Walker<'a> {
     manifest_dir: &'a Path,
     package: &'a str,
     cfg: Cfg<'a>,
+    /// Builds the items being scanned exist in, from the enclosing `#[cfg]`s.
+    presence: Presence,
     services: Vec<ServiceInfo>,
     files: Vec<PathBuf>,
 }
@@ -103,31 +106,33 @@ impl Walker<'_> {
             inline: false,
         };
         // Inner attributes: `#![cfg(windows)]` at the top of the file.
-        let state = self.state(&ast.attrs, &context)?;
-        self.guarded(state, |walker| walker.items(&ast.items, &context))
+        let presence = self.presence(&ast.attrs, &context)?;
+        self.guarded(presence, |walker| walker.items(&ast.items, &context))
     }
 
-    /// Runs `scan` for an item in `state`. A service found under a
-    /// `DependsOnTest` item is an error.
+    /// Runs `scan` for an item whose own `#[cfg]`s give `presence`, inside
+    /// the enclosing ones. An item in no build is skipped; a service found in
+    /// one build only is an error.
     fn guarded(
         &mut self,
-        state: State,
+        presence: Presence,
         scan: impl FnOnce(&mut Self) -> Result<(), String>,
     ) -> Result<(), String> {
-        let before = self.services.len();
-        match state {
-            State::Disabled => Ok(()),
-            State::Enabled => scan(self),
-            State::DependsOnTest => {
-                scan(self)?;
-                match self.services.get(before) {
-                    Some(service) => Err(format!(
-                        "{}: service `{}` sits under a `#[cfg]` that depends on `test`; the library and its unit tests share one generated container, so declare it outside that `#[cfg]`",
-                        service.location, service.path
-                    )),
-                    None => Ok(()),
-                }
-            }
+        let presence = self.presence.and(presence);
+        if presence.never() {
+            return Ok(());
+        }
+        let (outer, before) = (self.presence, self.services.len());
+        self.presence = presence;
+        let result = scan(self);
+        self.presence = outer;
+        result?;
+        match self.services.get(before) {
+            Some(service) if presence.depends_on_test() => Err(format!(
+                "{}: service `{}` sits under a `#[cfg]` that depends on `test`; the library and its unit tests share one generated container, so declare it outside that `#[cfg]`",
+                service.location, service.path
+            )),
+            _ => Ok(()),
         }
     }
 
@@ -136,11 +141,13 @@ impl Walker<'_> {
         for item in items {
             match item {
                 Item::Struct(item) => {
-                    let Some(attr) = service_attr(&item.attrs, &renames) else {
+                    let Some((attr, through)) = service_attr(&item.attrs, &renames) else {
                         continue;
                     };
-                    let state = self.state(&item.attrs, context)?;
-                    self.guarded(state, |walker| {
+                    // A struct named a service through a conditional alias
+                    // is one only where that alias exists.
+                    let presence = self.presence(&item.attrs, context)?.and(through);
+                    self.guarded(presence, |walker| {
                         let service = service(item, attr, &renames, context)
                             .map_err(|error| located(context.label, &error))?;
                         walker.services.push(service);
@@ -148,8 +155,8 @@ impl Walker<'_> {
                     })?;
                 }
                 Item::Mod(item) => {
-                    let state = self.state(&item.attrs, context)?;
-                    self.guarded(state, |walker| walker.module(item, context))?;
+                    let presence = self.presence(&item.attrs, context)?;
+                    self.guarded(presence, |walker| walker.module(item, context))?;
                 }
                 _ => {}
             }
@@ -200,9 +207,9 @@ impl Walker<'_> {
         Ok(())
     }
 
-    /// What the `#[cfg]` attributes of an item say about it.
-    fn state(&self, attrs: &[Attribute], context: &Context) -> Result<State, String> {
-        let mut state = State::Enabled;
+    /// The builds the `#[cfg]` attributes of an item keep it in.
+    fn presence(&self, attrs: &[Attribute], context: &Context) -> Result<Presence, String> {
+        let mut presence = Presence::ALWAYS;
         for attr in attrs.iter().filter(|attr| attr.path().is_ident("cfg")) {
             let Meta::List(list) = &attr.meta else {
                 return Err(located(
@@ -212,64 +219,86 @@ impl Walker<'_> {
             };
             let predicate =
                 cfg::parse(list.tokens.clone()).map_err(|error| located(context.label, &error))?;
-            state = state.and(predicate.state(self.cfg));
+            presence = presence.and(predicate.presence(self.cfg));
         }
-        Ok(state)
+        Ok(presence)
     }
 
-    /// `alias -> (original name, whether the original is itself a name of
-    /// this module)` for every enabled `use ... as alias` among `items`. A
-    /// `use` that depends on `cfg(test)` is left out.
+    /// Every `use ... as alias` among `items` present in some build, with
+    /// the builds it is present in.
     fn use_renames(&self, items: &[Item], context: &Context) -> Result<Renames, String> {
-        fn walk(tree: &UseTree, local: bool, renames: &mut Renames) {
+        fn walk(tree: &UseTree, local: bool, presence: Presence, renames: &mut Renames) {
             match tree {
-                UseTree::Path(path) => walk(&path.tree, local && path.ident == "self", renames),
+                UseTree::Path(path) => {
+                    walk(&path.tree, local && path.ident == "self", presence, renames)
+                }
                 UseTree::Rename(rename) => {
                     renames.insert(
                         rename.rename.unraw().to_string(),
-                        (rename.ident.unraw().to_string(), local),
+                        Rename {
+                            original: rename.ident.unraw().to_string(),
+                            local,
+                            presence,
+                        },
                     );
                 }
                 UseTree::Group(group) => {
-                    group
-                        .items
-                        .iter()
-                        .for_each(|tree| walk(tree, local, renames));
+                    for tree in &group.items {
+                        walk(tree, local, presence, renames);
+                    }
                 }
                 UseTree::Name(_) | UseTree::Glob(_) => {}
             }
         }
         let mut renames = HashMap::new();
         for item in items {
-            if let Item::Use(item) = item
-                && self.state(&item.attrs, context)? == State::Enabled
-            {
-                walk(&item.tree, item.leading_colon.is_none(), &mut renames);
+            if let Item::Use(item) = item {
+                let presence = self.presence(&item.attrs, context)?;
+                if !presence.never() {
+                    walk(
+                        &item.tree,
+                        item.leading_colon.is_none(),
+                        presence,
+                        &mut renames,
+                    );
+                }
             }
         }
         Ok(renames)
     }
 }
 
-type Renames = HashMap<String, (String, bool)>;
+/// `use original as alias`.
+struct Rename {
+    original: String,
+    /// The original is itself a name of this module (`use self::X as Y`).
+    local: bool,
+    /// The builds the `use` is present in.
+    presence: Presence,
+}
 
-/// The service name a single-segment type or attribute name stands for,
-/// following aliases of aliases (`use self::Outbound as Sender`).
-fn resolve(name: String, renames: &Renames) -> String {
-    let mut name = name;
+type Renames = HashMap<String, Rename>;
+
+/// The name a single-segment type or attribute name stands for, following
+/// aliases of aliases (`use self::Outbound as Sender`), and the builds that
+/// chain of aliases is present in. `library_only` keeps to aliases present
+/// in the library build, the one the generated container is checked against.
+fn resolve(name: String, renames: &Renames, library_only: bool) -> (String, Presence) {
+    let (mut name, mut presence) = (name, Presence::ALWAYS);
     // Bounded: `use self::A as B; use self::B as A;` does not compile anyway.
     for _ in 0..=renames.len() {
         match renames.get(&name) {
-            Some((original, local)) => {
-                name = original.clone();
-                if !local {
+            Some(rename) if !library_only || rename.presence.library => {
+                name = rename.original.clone();
+                presence = presence.and(rename.presence);
+                if !rename.local {
                     break;
                 }
             }
-            None => break,
+            _ => break,
         }
     }
-    name
+    (name, presence)
 }
 
 fn service(
@@ -297,7 +326,7 @@ fn service(
                 if name == "Self" {
                     item.ident.to_string()
                 } else {
-                    resolve(name, renames)
+                    resolve(name, renames, true).0
                 }
             }
             _ => type_name(ty),
@@ -311,17 +340,19 @@ fn service(
     })
 }
 
-/// The `#[service]` attribute, whatever path or alias it is imported under.
-fn service_attr<'a>(attrs: &'a [Attribute], renames: &Renames) -> Option<&'a Attribute> {
-    attrs.iter().find(|attr| {
+/// The `#[service]` attribute, whatever path or alias it is imported under,
+/// with the builds the alias it goes through is present in.
+fn service_attr<'a>(
+    attrs: &'a [Attribute],
+    renames: &Renames,
+) -> Option<(&'a Attribute, Presence)> {
+    attrs.iter().find_map(|attr| {
         let path = attr.path();
-        match path.segments.len() {
-            1 => resolve(path.segments[0].ident.to_string(), renames) == "service",
-            _ => path
-                .segments
-                .last()
-                .is_some_and(|segment| segment.ident == "service"),
-        }
+        let (name, presence) = match path.segments.len() {
+            1 => resolve(path.segments[0].ident.to_string(), renames, false),
+            _ => (path.segments.last()?.ident.to_string(), Presence::ALWAYS),
+        };
+        (name == "service").then_some((attr, presence))
     })
 }
 
@@ -497,6 +528,34 @@ mod tests {
                 Scope::Shared,
                 &[]
             )]
+        );
+    }
+
+    #[test]
+    fn opposite_test_conditions_on_a_service_mean_no_service() {
+        let dir = write_crate(
+            "cfg-never",
+            &[(
+                "src/lib.rs",
+                "#[cfg(test)]\n#[cfg(not(test))]\n#[service]\npub struct Disabled;\n\
+                 #[cfg(test)]\nmod a {\n    #[cfg(not(test))]\n    #[service]\n    pub struct Nested;\n}\n",
+            )],
+        );
+        assert_eq!(scan(&dir).unwrap(), []);
+    }
+
+    #[test]
+    fn service_named_through_a_test_only_alias_is_rejected() {
+        let dir = write_crate(
+            "cfg-alias",
+            &[(
+                "src/lib.rs",
+                "#[cfg(test)]\nuse symfony_container::service as wired;\n#[cfg(test)]\n#[wired]\npub struct TestOnly;\n",
+            )],
+        );
+        assert_eq!(
+            scan(&dir).unwrap_err(),
+            "app/src/lib.rs:5: service `crate::TestOnly` sits under a `#[cfg]` that depends on `test`; the library and its unit tests share one generated container, so declare it outside that `#[cfg]`"
         );
     }
 

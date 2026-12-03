@@ -178,6 +178,11 @@ fn service_depending_on_cfg_test_fails() {
 }
 
 #[test]
+fn service_named_through_a_test_only_alias_fails() {
+    assert_frozen("cfg-test-alias");
+}
+
+#[test]
 fn cfg_enabled_by_the_build_script_itself_is_seen() {
     let _lock = lock();
     assert_check_succeeds(SHARED, "own-cfg");

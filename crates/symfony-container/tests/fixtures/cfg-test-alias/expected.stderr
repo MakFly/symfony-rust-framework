@@ -1,0 +1,2 @@
+error: symfony-container-fixture-cfg-test-alias@0.0.0: symfony-container-fixture-cfg-test-alias/src/lib.rs:9: service `crate::TestOnly` sits under a `#[cfg]` that depends on `test`; the library and its unit tests share one generated container, so declare it outside that `#[cfg]`
+error: build script logged errors
