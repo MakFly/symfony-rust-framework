@@ -1,9 +1,11 @@
-//! A decorated trait: `Retrying` wraps `Logging`, which wraps `Smtp`.
+//! A decorated and tagged trait: `Retrying` wraps `Logging`, which wraps
+//! `Smtp`, also through `Tagged<dyn Transport>`.
 
 use std::sync::Arc;
 
-use symfony_container::{decorates, service};
+use symfony_container::{Tagged, autoconfigure_tag, decorates, service};
 
+#[autoconfigure_tag]
 pub trait Transport: Send + Sync {
     fn deliver(&self) -> String;
 }
@@ -45,4 +47,9 @@ impl Transport for RetryingTransport {
 #[service]
 pub struct Newsletter {
     pub transport: Arc<dyn Transport>,
+}
+
+#[service]
+pub struct Outbox {
+    pub transports: Tagged<dyn Transport>,
 }

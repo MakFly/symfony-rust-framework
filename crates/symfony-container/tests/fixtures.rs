@@ -212,6 +212,14 @@ fn decorators_stack_by_priority() {
 }
 
 #[test]
+fn tagged_collection_holds_the_decorated_service() {
+    assert_app_test_passes(
+        "decorators",
+        "tagged_collection_holds_the_decorated_service",
+    );
+}
+
+#[test]
 fn decorating_a_missing_service_fails() {
     assert_frozen("decorates-missing");
 }

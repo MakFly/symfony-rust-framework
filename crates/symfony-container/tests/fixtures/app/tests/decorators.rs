@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use symfony_container_fixture_app::{Container, environment};
 use symfony_container_fixture_app::services::transport::{
-    LoggingTransport, Newsletter, RetryingTransport, SmtpTransport, Transport,
+    LoggingTransport, Newsletter, Outbox, RetryingTransport, SmtpTransport, Transport,
 };
 
 fn address<T: ?Sized>(service: &Arc<T>) -> *const () {
@@ -36,5 +36,18 @@ fn decorators_stack_by_priority() {
     assert_eq!(
         container.get::<Newsletter>().transport.deliver(),
         "retried(logged(smtp))"
+    );
+}
+
+#[test]
+fn tagged_collection_holds_the_decorated_service() {
+    let container = Container::build(&environment()).unwrap();
+    let outbox = container.get::<Outbox>();
+
+    let delivered: Vec<String> = outbox.transports.iter().map(|t| t.deliver()).collect();
+    assert_eq!(delivered, ["retried(logged(smtp))"]);
+    assert_eq!(
+        address(outbox.transports.iter().next().unwrap()),
+        address(&container.get::<RetryingTransport>())
     );
 }

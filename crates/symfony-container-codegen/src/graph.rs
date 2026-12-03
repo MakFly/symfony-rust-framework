@@ -304,21 +304,36 @@ enum Asker {
 
 impl Index<'_> {
     /// The trait named `name` and the services tagged with it, highest
-    /// priority first: those whose `impl` is marked `#[tag]`, and every
-    /// implementation but decorators when the trait is marked
-    /// `#[autoconfigure_tag]`.
+    /// priority first (see [`Index::tag_members`]). The decorated
+    /// implementation is replaced by its outermost decorator.
     fn tagged(&self, name: &str, requester: usize) -> Result<(usize, Vec<usize>), String> {
         let trait_index = self.trait_index(
             name,
             &format!("Tagged<dyn {name}>"),
             Asker::Field(requester),
         )?;
-        let members = self.tag_members(trait_index);
-        Ok((trait_index, members.into_iter().map(|(s, _)| s).collect()))
+        let mut members: Vec<usize> = self
+            .tag_members(trait_index)
+            .into_iter()
+            .map(|(s, _)| s)
+            .collect();
+        // Like every other injection, the decorated implementation is seen
+        // through its outermost decorator.
+        if let Some(&outermost) = self.decorators(name).last() {
+            let decorated = self.decorated(name, Asker::Field(requester))?;
+            for member in &mut members {
+                if *member == decorated {
+                    *member = outermost;
+                }
+            }
+        }
+        Ok((trait_index, members))
     }
 
     /// The services tagged with the trait at `trait_index` and their
-    /// priorities, highest first, then by path.
+    /// priorities, highest first, then by path: those whose `impl` is marked
+    /// `#[tag]`, and every implementation but decorators when the trait is
+    /// marked `#[autoconfigure_tag]`.
     fn tag_members(&self, trait_index: usize) -> Vec<(usize, i32)> {
         let declared = &self.found.traits[trait_index];
         let (name, autoconfigure) = (declared.name(), declared.autoconfigure);
