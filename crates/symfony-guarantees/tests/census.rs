@@ -4,7 +4,10 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use proc_macro2::{Delimiter, TokenStream, TokenTree};
+use quote::ToTokens;
 use symfony_guarantees::{Case, EXTRAS, GUARANTEES, MINIMUM};
+use syn::{Item, Lit};
 
 fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
@@ -53,7 +56,58 @@ fn every_listed_case_exists_with_a_non_empty_frozen_message() {
     }
 }
 
-/// String arguments of every `<call>("...")` in the crate's test files.
+/// String literal arguments of every `<call>("...")` in `tokens`, nested
+/// groups included. Comments are not tokens, so a commented-out call is not
+/// seen.
+fn calls_in(tokens: TokenStream, call: &str, found: &mut Vec<String>) {
+    let mut previous_is_call = false;
+    for token in tokens {
+        if let TokenTree::Group(group) = &token {
+            if previous_is_call
+                && group.delimiter() == Delimiter::Parenthesis
+                && let Some(TokenTree::Literal(literal)) = group.stream().into_iter().next()
+                && let Ok(Lit::Str(text)) = syn::parse_str::<Lit>(&literal.to_string())
+            {
+                found.push(text.value());
+            }
+            calls_in(group.stream(), call, found);
+        }
+        previous_is_call = matches!(&token, TokenTree::Ident(ident) if ident == call);
+    }
+}
+
+/// String arguments of every `<call>("...")` inside a live test function
+/// (`#[test]`, `#[tokio::test]`, ...) of `source`. A test that holds such a
+/// call and carries `#[ignore]` is an error naming the test: its cases would
+/// look run while nothing checks them.
+fn runner_calls(source: &str, call: &str) -> Result<Vec<String>, String> {
+    let file = syn::parse_file(source).map_err(|error| error.to_string())?;
+    let mut found = Vec::new();
+    for item in file.items {
+        let Item::Fn(function) = item else { continue };
+        let is_test = function.attrs.iter().any(|attr| {
+            attr.path()
+                .segments
+                .last()
+                .is_some_and(|segment| segment.ident == "test")
+        });
+        if !is_test {
+            continue;
+        }
+        let mut calls = Vec::new();
+        calls_in(function.block.to_token_stream(), call, &mut calls);
+        if !calls.is_empty() && function.attrs.iter().any(|a| a.path().is_ident("ignore")) {
+            return Err(format!(
+                "test `{}` runs {calls:?} but is #[ignore]d",
+                function.sig.ident
+            ));
+        }
+        found.extend(calls);
+    }
+    Ok(found)
+}
+
+/// String arguments of every live `<call>("...")` in the crate's test files.
 fn call_arguments(krate: &Path, call: &str) -> Vec<String> {
     let mut found = Vec::new();
     let tests = root().join(krate).join("tests");
@@ -63,13 +117,44 @@ fn call_arguments(krate: &Path, call: &str) -> Vec<String> {
             continue;
         }
         let source = fs::read_to_string(&file).expect("read a test file");
-        let needle = format!("{call}(\"");
-        for (start, _) in source.match_indices(&needle) {
-            let rest = &source[start + needle.len()..];
-            found.push(rest[..rest.find('"').expect("closing quote")].to_owned());
+        match runner_calls(&source, call) {
+            Ok(calls) => found.extend(calls),
+            Err(error) => panic!("{}: {error}", file.display()),
         }
     }
     found
+}
+
+#[test]
+fn commented_out_runner_call_is_not_counted() {
+    let source = r#"
+        #[test]
+        fn ui() {
+            // trybuild::TestCases::new().compile_fail("tests/ui/line.rs");
+            /* assert_frozen("block"); */
+            trybuild::TestCases::new().compile_fail("tests/ui/live.rs");
+        }
+    "#;
+    assert_eq!(
+        runner_calls(source, "compile_fail"),
+        Ok(vec!["tests/ui/live.rs".to_owned()])
+    );
+    assert_eq!(runner_calls(source, "assert_frozen"), Ok(vec![]));
+}
+
+#[test]
+fn ignored_runner_test_fails_the_census() {
+    let source = r#"
+        #[test]
+        #[ignore = "flaky"]
+        fn ui() {
+            trybuild::TestCases::new().compile_fail("tests/ui/*.rs");
+        }
+    "#;
+    assert_eq!(
+        runner_calls(source, "compile_fail"),
+        Err(r#"test `ui` runs ["tests/ui/*.rs"] but is #[ignore]d"#.to_owned())
+    );
 }
 
 /// trybuild globs as the drivers write them: an exact file or `dir/*.rs`.
