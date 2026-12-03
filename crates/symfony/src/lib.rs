@@ -4,7 +4,9 @@
 //! of this crate ([`container`], [`routing`], [`http_kernel`], [`config`],
 //! [`console`], [`clock`], [`log`], [`error`], [`server`], and [`test`] for
 //! tests). An optional brick is a Cargo feature whose module does not exist
-//! without it; the first one, `profiler`, comes with DEV-SFR-81.
+//! without it: `monolog` (on by default) gives [`log`], Monolog-style
+//! channels, handlers and processors (DEV-SFR-80); `profiler` comes with
+//! DEV-SFR-81.
 //!
 //! ```toml
 //! [dependencies]
@@ -43,7 +45,10 @@
 //! Default wiring, with no line in the application:
 //! - `Arc<dyn Clock>` is [`clock::NativeClock`]; a test replaces it through
 //!   [`container::Overrides`] given to [`Kernel::boot_with`];
-//! - the log layer ([`Kernel::log_layer`]) timestamps with that clock;
+//! - the log layer ([`Kernel::log_layer`]) timestamps with that clock; `run`
+//!   installs the Monolog recipe of `APP_ENV` ([`Kernel::monolog`]), and
+//!   each HTTP request runs in its own span, so `fingers_crossed` buffers
+//!   and request ids are per request;
 //! - the console ([`Kernel::console`]) has `serve`, `debug:container`,
 //!   `debug:router` and every `#[service]` implementing
 //!   [`console::Command`], which is tagged by autoconfiguration;
@@ -63,7 +68,7 @@ pub use symfony_container as container;
 pub use symfony_error as error;
 #[cfg(feature = "runtime")]
 pub use symfony_http_kernel as http_kernel;
-#[cfg(feature = "runtime")]
+#[cfg(feature = "monolog")]
 pub use symfony_log as log;
 #[cfg(feature = "runtime")]
 pub use symfony_routing as routing;
