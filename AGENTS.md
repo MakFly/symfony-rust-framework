@@ -53,7 +53,8 @@ cargo test --workspace
 - Crates allowed without asking: tokio, axum, tower, tower-http, hyper, http,
   serde, serde_json, syn, quote, proc-macro2, thiserror, sea-orm,
   sea-orm-migration, clap, dotenvy, regex, tracing, tracing-subscriber,
-  opentelemetry, opentelemetry-otlp, tracing-opentelemetry, reqwest, lettre,
+  tracing-appender,
+  opentelemetry, opentelemetry_sdk, opentelemetry-otlp, tracing-opentelemetry, reqwest, lettre,
   redis, lapin, aws-sdk-sqs, aws-sdk-sesv2, croner, argon2, password-hash,
   bcrypt, subtle, tower-sessions, uuid, trybuild, linkme or inventory, and one
   date crate. Any other crate needs the owner's approval first.
