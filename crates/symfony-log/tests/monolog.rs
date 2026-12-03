@@ -286,6 +286,25 @@ fn requests_stay_isolated_when_log_level_hides_their_spans() {
 }
 
 #[test]
+fn span_directive_on_the_request_span_enables_its_events() {
+    let buffer = Buffer::default();
+    let handler = Handler::fingers_crossed(FingersCrossed::new(Level::ERROR, json(&buffer)));
+    run_with(
+        Monolog::new().handler(handler),
+        Some("off,[request]=debug"),
+        Arc::new(NativeClock),
+        || {
+            tracing::error!("outside any request");
+            request().in_scope(|| {
+                tracing::debug!("before the error");
+                tracing::error!("the error");
+            });
+        },
+    );
+    assert_eq!(buffer.messages(), ["before the error", "the error"]);
+}
+
+#[test]
 fn requests_under_one_parent_span_keep_their_own_state() {
     let buffer = Buffer::default();
     let handler = Handler::fingers_crossed(FingersCrossed::new(Level::ERROR, json(&buffer)));

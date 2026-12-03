@@ -594,15 +594,19 @@ impl<S> Filter<S> for RequestAware
 where
     S: Subscriber + for<'a> LookupSpan<'a>,
 {
+    // Every hook reaches the inner filter first, request spans included:
+    // its span directives (`[request]=debug`) are registered and tracked
+    // there. Only then is the request span forced on.
     fn enabled(&self, metadata: &Metadata<'_>, ctx: &Context<'_, S>) -> bool {
-        is_request(metadata) || Filter::<S>::enabled(&self.0, metadata, ctx)
+        Filter::<S>::enabled(&self.0, metadata, ctx) || is_request(metadata)
     }
 
     fn callsite_enabled(&self, metadata: &'static Metadata<'static>) -> Interest {
+        let interest = Filter::<S>::callsite_enabled(&self.0, metadata);
         if is_request(metadata) {
             Interest::always()
         } else {
-            Filter::<S>::callsite_enabled(&self.0, metadata)
+            interest
         }
     }
 
