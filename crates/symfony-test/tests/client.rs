@@ -4,13 +4,45 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::pin::Pin;
+use std::task::{Context, Poll};
+use std::time::Duration;
+
 use axum::extract::State;
-use axum::http::{HeaderMap, Method, StatusCode, header};
+use axum::http::{HeaderMap, Method, Request, StatusCode, Version, header};
 use axum::response::{IntoResponse, Redirect};
 use axum::routing::{get, post};
-use axum::{Json, Router};
+use axum::{Extension, Json, Router};
+use hyper::body::{Body as HttpBody, Frame};
 use serde_json::{Value, json};
-use symfony_test::Client;
+use symfony_test::{Client, ClientError};
+
+#[derive(Clone)]
+struct Tag(&'static str);
+
+/// Bodies the client cannot finish reading.
+enum Stream {
+    /// Never yields a frame and never ends, like a stalled upload.
+    Endless,
+    /// Fails on the first frame.
+    Broken,
+}
+
+impl HttpBody for Stream {
+    type Data = axum::body::Bytes;
+    type Error = std::io::Error;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        match *self {
+            Stream::Endless => Poll::Pending,
+            Stream::Broken => Poll::Ready(Some(Err(std::io::Error::other("stream cut")))),
+        }
+    }
+}
 
 /// Built anew for every test: the counter lives in this call's state only.
 fn app() -> Router {
@@ -25,6 +57,47 @@ fn app() -> Router {
         )
         .route("/keep", post(|| async { Redirect::temporary("/done") }))
         .route("/loop", get(|| async { Redirect::to("/loop") }))
+        .route(
+            "/sso",
+            get(|| async { Redirect::to("https://idp.example/login") }),
+        )
+        .route(
+            "/same-host",
+            get(|| async { Redirect::to("http://localhost/new") }),
+        )
+        .route("/login", get(|| async { "local login" }))
+        .route(
+            "/not-modified",
+            get(|| async { (StatusCode::NOT_MODIFIED, [(header::LOCATION, "/new")]) }),
+        )
+        .route("/no-location", get(|| async { StatusCode::FOUND }))
+        .route("/upload", post(|| async { StatusCode::PAYLOAD_TOO_LARGE }))
+        .route(
+            "/broken",
+            get(|| async { axum::body::Body::new(Stream::Broken) }),
+        )
+        .route(
+            "/whoami",
+            get(
+                |version: Version, Extension(Tag(tag)): Extension<Tag>| async move {
+                    format!("{version:?} {tag}")
+                },
+            ),
+        )
+        .route(
+            "/leak",
+            get(|| async {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    [
+                        (header::SET_COOKIE, "session=SECRET"),
+                        (header::AUTHORIZATION, "Bearer SECRET"),
+                        (header::LOCATION, "/reset?token=SECRET"),
+                    ],
+                    format!("{}SECRET", "a".repeat(300)),
+                )
+            }),
+        )
         .route(
             "/api/echo",
             post(|headers: HeaderMap, Json(body): Json<Value>| async move {
@@ -100,6 +173,82 @@ async fn a_redirect_loop_fails_the_test(mut client: Client) {
     client.request(Method::GET, "/loop").await;
 }
 
+#[symfony_test::test(app = app)]
+async fn send_keeps_the_http_version_and_extensions(client: Client) {
+    let mut request = Request::get("/whoami")
+        .version(Version::HTTP_2)
+        .body(axum::body::Body::empty())
+        .unwrap();
+    request.extensions_mut().insert(Tag("ada"));
+    let response = client.send(request).await;
+    assert_eq!(response.text(), "HTTP/2.0 ada");
+}
+
+#[symfony_test::test(app = app)]
+async fn a_redirect_to_another_host_is_returned_not_replayed(mut client: Client) {
+    client.follow_redirects(true);
+    // Same host: followed.
+    let response = client.request(Method::GET, "/same-host").await;
+    assert_eq!(response.text(), "new");
+    // Another host: the local /login (and the Authorization header) is never
+    // reached, the redirect comes back as is.
+    let request = Request::get("/sso")
+        .header(header::AUTHORIZATION, "Bearer SECRET")
+        .body(axum::body::Body::empty())
+        .unwrap();
+    client
+        .send(request)
+        .await
+        .assert_response_redirects(Some("https://idp.example/login"), Some(303));
+}
+
+#[symfony_test::test(app = app)]
+async fn the_request_body_streams_when_redirects_are_not_followed(client: Client) {
+    let request = Request::post("/upload")
+        .body(axum::body::Body::new(Stream::Endless))
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), client.send(request))
+        .await
+        .expect("the handler answers before the body ends")
+        .assert_response_status_code_same(413);
+}
+
+#[symfony_test::test(app = app)]
+async fn try_send_returns_body_read_errors(client: Client) {
+    let request = Request::get("/broken")
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let error = client.try_send(request).await.unwrap_err();
+    assert!(matches!(error, ClientError::ResponseBody(_)), "{error}");
+    assert!(error.to_string().contains("stream cut"), "{error}");
+}
+
+/// Stands in for a facade crate that re-exports `symfony_test` under its own
+/// path and records that the generated code went through it.
+mod facade {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    pub use symfony_test::Client;
+
+    pub static USED: AtomicBool = AtomicBool::new(false);
+
+    pub mod __private {
+        pub fn block_on<F: std::future::Future>(future: F) -> F::Output {
+            super::USED.store(true, super::Ordering::SeqCst);
+            symfony_test::__private::block_on(future)
+        }
+    }
+}
+
+#[symfony_test::test(app = app, crate = crate::facade)]
+async fn the_crate_argument_routes_generated_code_through_a_facade(client: facade::Client) {
+    assert!(facade::USED.load(Ordering::SeqCst));
+    client
+        .request(Method::GET, "/")
+        .await
+        .assert_response_is_successful();
+}
+
 // Criterion 2: Symfony assertion names, plus assert_json_path. Each one
 // passes on a matching response (tests above) and fails on a wrong one.
 
@@ -138,6 +287,22 @@ async fn assert_response_redirects_fails_on_a_success(client: Client) {
         .request(Method::GET, "/")
         .await
         .assert_response_redirects(None, None);
+}
+
+#[symfony_test::test(app = app)]
+async fn assert_response_redirects_fails_on_304_or_a_missing_location(client: Client) {
+    for uri in ["/not-modified", "/no-location"] {
+        let response = client.request(Method::GET, uri).await;
+        let panic = catch_unwind(AssertUnwindSafe(|| {
+            response.assert_response_redirects(None, None);
+        }))
+        .expect_err(uri);
+        let message = panic.downcast_ref::<String>().unwrap();
+        assert!(
+            message.starts_with("Failed asserting that the Response is redirected."),
+            "{uri}: {message}"
+        );
+    }
 }
 
 #[symfony_test::test(app = app)]
@@ -181,4 +346,23 @@ async fn bump_and_read_once(client: &Client) {
         .assert_response_status_code_same(204);
     let response = client.request(Method::GET, "/counter").await;
     assert_eq!(response.text(), "1");
+}
+
+#[symfony_test::test(app = app)]
+async fn failure_messages_and_debug_hide_credentials_and_long_bodies(client: Client) {
+    let response = client.request(Method::GET, "/leak").await;
+    let panic = catch_unwind(AssertUnwindSafe(|| {
+        response.assert_response_is_successful();
+    }))
+    .expect_err("a 500 is not successful");
+    let message = panic.downcast_ref::<String>().unwrap();
+    assert!(message.contains("HTTP 500"), "{message}");
+    assert!(message.contains("Location: /reset?[redacted]"), "{message}");
+    assert!(message.contains("(306 bytes, truncated)"), "{message}");
+    assert!(!message.contains("SECRET"), "{message}");
+
+    let debug = format!("{response:?}");
+    assert!(debug.contains("set-cookie: [redacted]"), "{debug}");
+    assert!(debug.contains("authorization: [redacted]"), "{debug}");
+    assert!(!debug.contains("SECRET"), "{debug}");
 }

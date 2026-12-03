@@ -2,7 +2,7 @@
 //!
 //! Use it through the `symfony-test` crate as `#[symfony_test::test]`; the
 //! `symfony::test` path arrives with the facade crate. The generated code
-//! refers to `::symfony_test`, so that crate must be a dependency.
+//! refers to `::symfony_test` unless `crate = path` names another one.
 
 use proc_macro::TokenStream;
 use quote::quote;
@@ -21,25 +21,45 @@ use syn::{FnArg, ItemFn, Path};
 /// The factory is a plain `fn() -> S` where `S` is an axum `Router` or any
 /// tower service accepted by `Client::new`. It is called once per test, inside
 /// that test's own Tokio runtime, so no state is shared between tests.
+///
+/// `crate = path` names the path the generated code uses to reach this
+/// crate's runtime (`Client` and `__private`). It defaults to
+/// `::symfony_test`; a facade crate that re-exports `symfony_test` (such as
+/// the future `symfony` crate) passes its own path, for example
+/// `crate = ::symfony::test_support`, so applications need not depend on
+/// `symfony-test` directly.
 #[proc_macro_attribute]
 pub fn test(args: TokenStream, item: TokenStream) -> TokenStream {
     let mut app: Option<Path> = None;
+    let mut krate: Option<Path> = None;
     let parser = syn::meta::parser(|meta| {
-        if meta.path.is_ident("app") {
-            app = Some(meta.value()?.parse()?);
-            Ok(())
+        let slot = if meta.path.is_ident("app") {
+            &mut app
+        } else if meta.path.is_ident("crate") {
+            &mut krate
         } else {
-            Err(meta.error("unknown argument, expected `app = path::to::factory`"))
+            return Err(meta
+                .error("unknown argument, expected `app = path::to::factory` or `crate = path`"));
+        };
+        if slot.is_some() {
+            return Err(meta.error("duplicate argument"));
         }
+        *slot = Some(meta.value()?.parse()?);
+        Ok(())
     });
     syn::parse_macro_input!(args with parser);
     let function = syn::parse_macro_input!(item as ItemFn);
-    expand(app, function)
+    let krate = krate.unwrap_or_else(|| syn::parse_quote!(::symfony_test));
+    expand(app, krate, function)
         .unwrap_or_else(syn::Error::into_compile_error)
         .into()
 }
 
-fn expand(app: Option<Path>, function: ItemFn) -> syn::Result<proc_macro2::TokenStream> {
+fn expand(
+    app: Option<Path>,
+    krate: Path,
+    function: ItemFn,
+) -> syn::Result<proc_macro2::TokenStream> {
     let sig = &function.sig;
     let Some(app) = app else {
         return Err(syn::Error::new(
@@ -71,8 +91,8 @@ fn expand(app: Option<Path>, function: ItemFn) -> syn::Result<proc_macro2::Token
         #(#attrs)*
         #[::core::prelude::v1::test]
         #vis fn #ident() #output {
-            ::symfony_test::__private::block_on(async move {
-                let #pat: #ty = ::symfony_test::Client::new(#app());
+            #krate::__private::block_on(async move {
+                let #pat: #ty = #krate::Client::new(#app());
                 #block
             })
         }

@@ -1,0 +1,5 @@
+error: #[symfony_test::test] needs `app = path::to::factory`
+ --> tests/ui/missing_app.rs:2:10
+  |
+2 | async fn no_factory(client: symfony_test::Client) {}
+  |          ^^^^^^^^^^

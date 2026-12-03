@@ -1,0 +1,11 @@
+error: #[symfony_test::test] functions take exactly one argument: `client: Client`
+ --> tests/ui/wrong_arity.rs:6:10
+  |
+6 | async fn no_client() {}
+  |          ^^^^^^^^^
+
+error: #[symfony_test::test] functions take exactly one argument: `client: Client`
+ --> tests/ui/wrong_arity.rs:9:10
+  |
+9 | async fn two_clients(first: symfony_test::Client, second: symfony_test::Client) {}
+  |          ^^^^^^^^^^^

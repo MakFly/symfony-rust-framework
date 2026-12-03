@@ -1,0 +1,5 @@
+error: unknown argument, expected `app = path::to::factory` or `crate = path`
+ --> tests/ui/unknown_argument.rs:5:33
+  |
+5 | #[symfony_test::test(app = app, kernel = app)]
+  |                                 ^^^^^^

@@ -25,9 +25,12 @@
 //! (US-5.x, milestone M3).
 
 use std::convert::Infallible;
+use std::fmt;
 
 use axum::body::{Body, Bytes, HttpBody};
-use axum::http::{HeaderMap, HeaderValue, Method, Request, Response, StatusCode, Uri, header};
+use axum::http::{
+    HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode, Uri, header,
+};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -38,6 +41,9 @@ pub use symfony_test_macros::test;
 
 /// Redirects followed in a row before the client gives up on a loop.
 const MAX_REDIRECTS: usize = 20;
+
+/// Body characters shown in failure messages and `Debug` output.
+const BODY_PREVIEW: usize = 256;
 
 /// In-memory HTTP client, the counterpart of Symfony's `KernelBrowser`.
 ///
@@ -92,29 +98,35 @@ impl Client {
     }
 
     /// Sends a fully built request, for headers or bodies the helpers above
-    /// do not cover.
+    /// do not cover. Panics when a body cannot be read; [`Client::try_send`]
+    /// returns that error instead.
     pub async fn send(&self, request: Request<Body>) -> TestResponse {
-        let (parts, body) = request.into_parts();
-        let mut body = read(body).await;
-        let mut method = parts.method;
-        let mut uri = parts.uri;
-        let mut headers = parts.headers;
+        self.try_send(request)
+            .await
+            .unwrap_or_else(|error| panic!("{error}"))
+    }
+
+    /// Like [`Client::send`], but returns body read errors to the caller.
+    pub async fn try_send(&self, request: Request<Body>) -> Result<TestResponse, ClientError> {
+        if !self.follow_redirects {
+            // Streamed as is: the handler may answer before the body ends.
+            return TestResponse::read(self.call(request).await).await;
+        }
+        // Method, URI, version, headers and extensions travel as is; only the
+        // body is buffered so a 307 or 308 can replay it.
+        let (mut parts, body) = request.into_parts();
+        let mut body = read(body).await.map_err(ClientError::RequestBody)?;
         let mut redirects = 0;
         loop {
-            let mut request = Request::new(Body::from(body.clone()));
-            *request.method_mut() = method.clone();
-            *request.uri_mut() = uri.clone();
-            *request.headers_mut() = headers.clone();
+            let request = Request::from_parts(parts.clone(), Body::from(body.clone()));
             let response = self.call(request).await;
-            let location = response
+            let next = response
                 .headers()
                 .get(header::LOCATION)
-                .and_then(|value| value.to_str().ok());
-            let (true, true, Some(location)) = (
-                self.follow_redirects,
-                response.status().is_redirection(),
-                location,
-            ) else {
+                .and_then(|value| value.to_str().ok())
+                .filter(|_| response.status().is_redirection())
+                .and_then(|location| resolve(&parts.uri, location));
+            let Some(next) = next else {
                 return TestResponse::read(response).await;
             };
             redirects += 1;
@@ -122,17 +134,17 @@ impl Client {
                 redirects <= MAX_REDIRECTS,
                 "The maximum number ({MAX_REDIRECTS}) of redirections was reached."
             );
-            uri = resolve(&uri, location);
+            parts.uri = next;
             // 307 and 308 replay the request as is; the others become a GET
             // without body, like Symfony's browser.
             if !matches!(
                 response.status(),
                 StatusCode::TEMPORARY_REDIRECT | StatusCode::PERMANENT_REDIRECT
             ) {
-                method = Method::GET;
+                parts.method = Method::GET;
                 body = Bytes::new();
-                headers.remove(header::CONTENT_TYPE);
-                headers.remove(header::CONTENT_LENGTH);
+                parts.headers.remove(header::CONTENT_TYPE);
+                parts.headers.remove(header::CONTENT_LENGTH);
             }
         }
     }
@@ -155,39 +167,99 @@ fn build(method: Method, uri: &str, headers: HeaderMap, body: Bytes) -> Request<
     request
 }
 
-async fn read(body: Body) -> Bytes {
-    axum::body::to_bytes(body, usize::MAX)
-        .await
-        .expect("the body can be read")
+async fn read(body: Body) -> Result<Bytes, axum::Error> {
+    axum::body::to_bytes(body, usize::MAX).await
 }
 
-/// Resolves a `Location` header against the URI that produced it. An absolute
-/// URL keeps only its path and query, since the client has no network.
-fn resolve(current: &Uri, location: &str) -> Uri {
-    let target = if location.starts_with('/') {
-        location.to_owned()
-    } else if let Some(path) = location
-        .parse::<Uri>()
-        .ok()
-        .filter(|uri| uri.scheme().is_some())
-        .and_then(|uri| uri.path_and_query().cloned())
-    {
-        path.to_string()
-    } else {
-        let base = current.path();
-        let directory = &base[..=base.rfind('/').unwrap_or(0)];
-        format!("{directory}{location}")
+/// A body the client could not read.
+#[derive(Debug, thiserror::Error)]
+pub enum ClientError {
+    #[error("the request body could not be read: {0}")]
+    RequestBody(axum::Error),
+    #[error("the response body could not be read: {0}")]
+    ResponseBody(axum::Error),
+}
+
+/// Resolves a `Location` header against the URI that produced it, following
+/// RFC 3986 section 5.2 (the fragment is dropped).
+///
+/// Returns `None` when the location names another host than the current one
+/// (`localhost` when the request URI has no host): the client has no network,
+/// so it stops there and hands back the redirect, and the request headers
+/// (`Authorization`, `Cookie`) never leave for that host.
+fn resolve(current: &Uri, location: &str) -> Option<Uri> {
+    let location = location.split('#').next().unwrap_or_default();
+    let absolute = match location.strip_prefix("//") {
+        Some(_) => format!("{}:{location}", current.scheme_str().unwrap_or("http")),
+        None => location.to_owned(),
     };
-    target
-        .parse()
-        .unwrap_or_else(|error| panic!("invalid redirect location {location:?}: {error}"))
+    if let Ok(target) = absolute.parse::<Uri>()
+        && target.scheme().is_some()
+    {
+        let host = current
+            .authority()
+            .map_or("localhost", |authority| authority.as_str());
+        if target.authority().map(|authority| authority.as_str()) != Some(host) {
+            return None;
+        }
+        let path = target.path_and_query().map_or("/", |path| path.as_str());
+        return Some(if current.authority().is_some() {
+            target
+        } else {
+            path.parse().ok()?
+        });
+    }
+    let (path, query) = match location.split_once('?') {
+        Some((path, query)) => (path, Some(query)),
+        None => (location, None),
+    };
+    let base = current.path();
+    let (path, query) = if path.is_empty() {
+        (base.to_owned(), query.or(current.query()))
+    } else if path.starts_with('/') {
+        (remove_dot_segments(path), query)
+    } else {
+        let directory = &base[..=base.rfind('/').unwrap_or(0)];
+        (remove_dot_segments(&format!("{directory}{path}")), query)
+    };
+    let query = query.map(|query| format!("?{query}")).unwrap_or_default();
+    let target = match (current.scheme_str(), current.authority()) {
+        (Some(scheme), Some(authority)) => format!("{scheme}://{authority}{path}{query}"),
+        _ => format!("{path}{query}"),
+    };
+    Some(
+        target
+            .parse()
+            .unwrap_or_else(|error| panic!("invalid redirect location {location:?}: {error}")),
+    )
+}
+
+/// RFC 3986 section 5.2.4 for an absolute path: drops `.` and `..` segments.
+fn remove_dot_segments(path: &str) -> String {
+    let segments: Vec<&str> = path.split('/').skip(1).collect();
+    let mut output: Vec<&str> = Vec::new();
+    for (index, segment) in segments.iter().enumerate() {
+        let last = index + 1 == segments.len();
+        match *segment {
+            "." => {}
+            ".." => {
+                output.pop();
+            }
+            segment => output.push(segment),
+        }
+        if last && matches!(*segment, "." | "..") {
+            output.push("");
+        }
+    }
+    format!("/{}", output.join("/"))
 }
 
 /// A response read into memory, with Symfony's `assertResponse*` assertions.
 ///
 /// Assertions panic with a message naming what was expected and what came
-/// back, and return `&Self` so they chain.
-#[derive(Debug)]
+/// back, and return `&Self` so they chain. Failure messages and `Debug` show
+/// the status, the redacted headers and the first 256 characters
+/// of the body only, so tokens do not end up in CI logs.
 pub struct TestResponse {
     status: StatusCode,
     headers: HeaderMap,
@@ -195,13 +267,13 @@ pub struct TestResponse {
 }
 
 impl TestResponse {
-    async fn read(response: Response<Body>) -> Self {
+    async fn read(response: Response<Body>) -> Result<Self, ClientError> {
         let (parts, body) = response.into_parts();
-        Self {
+        Ok(Self {
             status: parts.status,
             headers: parts.headers,
-            body: read(body).await,
-        }
+            body: read(body).await.map_err(ClientError::ResponseBody)?,
+        })
     }
 
     pub fn status(&self) -> StatusCode {
@@ -251,15 +323,18 @@ impl TestResponse {
         self
     }
 
-    /// Symfony's `assertResponseRedirects`: the status is `3xx`, and, when
-    /// given, the `Location` header and the status code match.
+    /// Symfony's `assertResponseRedirects`: the status is one of Symfony's
+    /// redirect codes (201, 301, 302, 303, 307, 308) and a `Location` header
+    /// is present; when given, the location and the status code match. A
+    /// `304 Not Modified` is not a redirect.
     pub fn assert_response_redirects(
         &self,
         expected_location: Option<&str>,
         expected_code: Option<u16>,
     ) -> &Self {
         assert!(
-            self.status.is_redirection(),
+            matches!(self.status.as_u16(), 201 | 301 | 302 | 303 | 307 | 308)
+                && self.headers.contains_key(header::LOCATION),
             "Failed asserting that the Response is redirected.\n{}",
             self.summary()
         );
@@ -306,10 +381,50 @@ impl TestResponse {
         let location = self
             .headers
             .get(header::LOCATION)
-            .and_then(|value| value.to_str().ok())
-            .map(|location| format!("Location: {location}\n"))
+            .map(|value| format!("Location: {}\n", redact(&header::LOCATION, value)))
             .unwrap_or_default();
-        format!("HTTP {}\n{location}\n{}", self.status, self.text())
+        format!("HTTP {}\n{location}\n{}", self.status, self.body_preview())
+    }
+
+    fn body_preview(&self) -> String {
+        let text = self.text();
+        match text.char_indices().nth(BODY_PREVIEW) {
+            Some((end, _)) => format!("{}... ({} bytes, truncated)", &text[..end], self.body.len()),
+            None => text,
+        }
+    }
+}
+
+impl fmt::Debug for TestResponse {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let headers: Vec<String> = self
+            .headers
+            .iter()
+            .map(|(name, value)| format!("{name}: {}", redact(name, value)))
+            .collect();
+        formatter
+            .debug_struct("TestResponse")
+            .field("status", &self.status)
+            .field("headers", &headers)
+            .field("body", &self.body_preview())
+            .finish()
+    }
+}
+
+/// Hides credentials in a header value: `Authorization`, `Cookie` and
+/// `Set-Cookie` entirely, the query and fragment of a `Location`.
+fn redact(name: &HeaderName, value: &HeaderValue) -> String {
+    let Ok(value) = value.to_str() else {
+        return "[non-UTF-8]".to_owned();
+    };
+    if [header::AUTHORIZATION, header::COOKIE, header::SET_COOKIE].contains(name) {
+        "[redacted]".to_owned()
+    } else if *name == header::LOCATION
+        && let Some(end) = value.find(['?', '#'])
+    {
+        format!("{}{}[redacted]", &value[..end], &value[end..=end])
+    } else {
+        value.to_owned()
     }
 }
 
@@ -324,5 +439,53 @@ pub mod __private {
             .build()
             .expect("the test runtime starts")
             .block_on(future)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Uri, resolve};
+
+    /// RFC 3986 section 5.4.1 examples, base `http://a/b/c/d;p?q`.
+    #[test]
+    fn resolve_follows_rfc_3986() {
+        let base: Uri = "http://a/b/c/d;p?q".parse().unwrap();
+        let cases = [
+            ("g", "http://a/b/c/g"),
+            ("./g", "http://a/b/c/g"),
+            ("g/", "http://a/b/c/g/"),
+            ("/g", "http://a/g"),
+            ("?y", "http://a/b/c/d;p?y"),
+            ("g?y", "http://a/b/c/g?y"),
+            ("#s", "http://a/b/c/d;p?q"),
+            ("g#s", "http://a/b/c/g"),
+            ("", "http://a/b/c/d;p?q"),
+            (".", "http://a/b/c/"),
+            ("./", "http://a/b/c/"),
+            ("..", "http://a/b/"),
+            ("../g", "http://a/b/g"),
+            ("../..", "http://a/"),
+            ("../../g", "http://a/g"),
+            ("../../../g", "http://a/g"),
+            ("/./g", "http://a/g"),
+            ("/../g", "http://a/g"),
+            ("g/../h", "http://a/b/c/h"),
+            ("http://a/x?y", "http://a/x?y"),
+        ];
+        for (location, expected) in cases {
+            assert_eq!(
+                resolve(&base, location).unwrap().to_string(),
+                expected,
+                "{location:?}"
+            );
+        }
+        let base: Uri = "/catalogue/articles".parse().unwrap();
+        assert_eq!(
+            resolve(&base, "?page=2").unwrap(),
+            "/catalogue/articles?page=2"
+        );
+        assert_eq!(resolve(&base, "http://localhost/x").unwrap(), "/x");
+        assert_eq!(resolve(&base, "//other/x"), None);
+        assert_eq!(resolve(&base, "https://idp.example/login"), None);
     }
 }
