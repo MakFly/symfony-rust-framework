@@ -140,8 +140,9 @@ pub fn export_services_reexporting(modules: &[(&str, &str)]) {
 /// The path generated code names the framework component `package`
 /// (`symfony-routing`) by, in the crate being compiled: `::symfony_routing`
 /// when that crate is the component or depends on it, `::symfony::routing`
-/// when it depends on the `symfony` facade and not on the component
-/// (normal and dev dependencies, not build dependencies). Read
+/// when it depends on the `symfony` facade and not on the component.
+/// Normal dependencies decide; dev dependencies fill in what they lack;
+/// build dependencies do not count. Read
 /// from `CARGO_MANIFEST_DIR` and `CARGO_PKG_NAME`, which Cargo also sets
 /// while rustc expands proc macros, so the attribute macros call it too. A
 /// manifest that cannot be read gives the component's own name, and rustc
@@ -159,21 +160,37 @@ pub fn component_path(package: &str) -> String {
 /// The facade package, which re-exports `symfony-<module>` as `symfony::<module>`.
 const FACADE: &str = "symfony";
 
-/// [`component_path`] for the crate `own` with this manifest. Dev
-/// dependencies count: a library may use `symfony` in its tests only.
+/// [`component_path`] for the crate `own` with this manifest. Normal
+/// dependencies decide, since the library and the binaries see only them;
+/// dev dependencies only fill in a crate that uses `symfony` or the
+/// component in its tests alone.
 fn component_path_in(manifest: &Document, own: &str, package: &str) -> String {
-    let dependencies = manifest.code_dependencies();
-    let depends_on = |name: &str| {
-        dependencies
-            .iter()
-            .any(|dependency| dependency.package.as_deref().unwrap_or(&dependency.key) == name)
+    let direct = format!("::{}", package.replace('-', "_"));
+    let Some(module) = package.strip_prefix("symfony-") else {
+        return direct;
     };
-    match package.strip_prefix("symfony-") {
-        Some(module) if own != package && !depends_on(package) && depends_on(FACADE) => {
-            format!("::{FACADE}::{}", module.replace('-', "_"))
-        }
-        _ => format!("::{}", package.replace('-', "_")),
+    let through_facade = format!("::{FACADE}::{}", module.replace('-', "_"));
+    if own == package {
+        return direct;
     }
+    let names = |dependencies: Vec<cargo_toml::Dependency>| -> Vec<String> {
+        dependencies
+            .into_iter()
+            .map(|dependency| dependency.package.unwrap_or(dependency.key))
+            .collect()
+    };
+    for table in [
+        names(manifest.dependencies()),
+        names(manifest.dev_dependencies()),
+    ] {
+        if table.iter().any(|name| name == package) {
+            return direct;
+        }
+        if table.iter().any(|name| name == FACADE) {
+            return through_facade;
+        }
+    }
+    direct
 }
 
 /// Called by the application's build script: writes `OUT_DIR/container.rs`.
@@ -685,6 +702,11 @@ mod tests {
         assert_eq!(path(dev, "app"), "::symfony::http_kernel");
         let build = "[build-dependencies]\nsymfony = { path = \"../symfony\" }\n";
         assert_eq!(path(build, "app"), "::symfony_http_kernel");
+        // The library sees normal dependencies only: a component in the dev
+        // dependencies does not override the facade.
+        let component_for_tests = "[dependencies]\nsymfony = { path = \"../symfony\" }\n\
+                                   [dev-dependencies]\nsymfony-http-kernel = { path = \"../k\" }\n";
+        assert_eq!(path(component_for_tests, "app"), "::symfony::http_kernel");
     }
 
     #[test]

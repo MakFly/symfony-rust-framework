@@ -79,15 +79,12 @@ impl Document {
         })
     }
 
-    /// [`Document::dependencies`] plus `[dev-dependencies]` and
-    /// `[target.<cfg>.dev-dependencies]`: every crate the code of the
-    /// package (library, binaries, tests) may name. Build dependencies are
-    /// left out: the attribute macros and the generated container are
-    /// never compiled into a build script.
-    pub(crate) fn code_dependencies(&self) -> Vec<Dependency> {
+    /// The entries of `[dev-dependencies]` and
+    /// `[target.<cfg>.dev-dependencies]`.
+    pub(crate) fn dev_dependencies(&self) -> Vec<Dependency> {
         self.collect_dependencies(|path| match path {
-            ["dependencies" | "dev-dependencies", ..] => Some(1),
-            ["target", _, "dependencies" | "dev-dependencies", ..] => Some(3),
+            ["dev-dependencies", ..] => Some(1),
+            ["target", _, "dev-dependencies", ..] => Some(3),
             _ => None,
         })
     }
