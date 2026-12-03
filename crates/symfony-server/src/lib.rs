@@ -1,6 +1,6 @@
 //! HTTP serving with graceful shutdown, /health and /ready (US-11.3, DEV-SFR-65).
 
-use std::{error::Error, future::Future, io, pin::Pin, sync::Arc};
+use std::{error::Error, future::Future, io, pin::Pin, sync::Arc, time::Duration};
 
 use axum::{Json, Router, extract::State, http::StatusCode, routing::get};
 use serde_json::{Value, json};
@@ -20,15 +20,27 @@ pub trait ReadinessCheck: Send + Sync + 'static {
     fn check(&self) -> CheckFuture<'_>;
 }
 
-type Checks = Arc<[Arc<dyn ReadinessCheck>]>;
+#[derive(Clone)]
+struct Checks {
+    checks: Arc<[Arc<dyn ReadinessCheck>]>,
+    timeout: Duration,
+}
 
-/// Routes `GET /health` (200 while the process runs) and `GET /ready`
-/// (200 when every check passes, 503 with the failing check names otherwise).
-pub fn probes(checks: Vec<Arc<dyn ReadinessCheck>>) -> Router {
+/// Puts the probes in front of `app`: `GET` and `HEAD` on `/health` (200
+/// while the process runs) and `/ready` (200 when every check passes, 503
+/// with the failing check names otherwise) are answered here, every other
+/// request goes to `app` unchanged. An `app` route for `GET /health` or
+/// `GET /ready` is shadowed by the probe. Checks run concurrently and one
+/// that has not answered within `timeout` fails.
+pub fn with_probes(app: Router, checks: Vec<Arc<dyn ReadinessCheck>>, timeout: Duration) -> Router {
     Router::new()
-        .route("/health", get(health))
-        .route("/ready", get(ready))
-        .with_state(Checks::from(checks))
+        .route("/health", get(health).fallback_service(app.clone()))
+        .route("/ready", get(ready).fallback_service(app.clone()))
+        .fallback_service(app)
+        .with_state(Checks {
+            checks: checks.into(),
+            timeout,
+        })
 }
 
 async fn health() -> Json<Value> {
@@ -36,12 +48,30 @@ async fn health() -> Json<Value> {
 }
 
 async fn ready(State(checks): State<Checks>) -> (StatusCode, Json<Value>) {
+    let running: Vec<_> = checks
+        .checks
+        .iter()
+        .map(|check| {
+            let check = check.clone();
+            let timeout = checks.timeout;
+            tokio::spawn(async move { tokio::time::timeout(timeout, check.check()).await })
+        })
+        .collect();
     let mut failed = Vec::new();
-    for check in checks.iter() {
-        if let Err(error) = check.check().await {
-            tracing::warn!(check = check.name(), %error, "readiness check failed");
-            failed.push(check.name().to_owned());
+    for (check, outcome) in checks.checks.iter().zip(running) {
+        let name = check.name();
+        // The error text can carry connection strings: only the debug level
+        // shows it.
+        match outcome.await {
+            Ok(Ok(Ok(()))) => continue,
+            Ok(Ok(Err(error))) => {
+                tracing::warn!(check = name, "readiness check failed");
+                tracing::debug!(check = name, %error, "readiness check error");
+            }
+            Ok(Err(_)) => tracing::warn!(check = name, "readiness check timed out"),
+            Err(_) => tracing::warn!(check = name, "readiness check panicked"),
         }
+        failed.push(name.to_owned());
     }
     if failed.is_empty() {
         (StatusCode::OK, Json(json!({ "status": "ready" })))
@@ -79,6 +109,18 @@ pub fn shutdown_signal() -> io::Result<impl Future<Output = ()> + Send + 'static
         tokio::select! {
             _ = terminate.recv() => {}
             _ = interrupt.recv() => {}
+        }
+    })
+}
+
+/// Returns a future that resolves on Ctrl-C, the only shutdown signal
+/// outside Unix.
+#[cfg(not(unix))]
+pub fn shutdown_signal() -> io::Result<impl Future<Output = ()> + Send + 'static> {
+    Ok(async {
+        if let Err(error) = tokio::signal::ctrl_c().await {
+            tracing::error!(%error, "cannot listen for Ctrl-C, serving until killed");
+            std::future::pending::<()>().await;
         }
     })
 }

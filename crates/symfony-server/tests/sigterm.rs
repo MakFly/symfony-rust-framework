@@ -1,19 +1,57 @@
-//! Sends a real SIGTERM to this test process, so it stays the only test in
-//! this binary.
+//! The server runs in a child process (this test binary re-executed with
+//! `CHILD_ENV` set) and the parent sends it a real SIGTERM, so an early exit
+//! of the server cannot pass for a clean shutdown.
 #![cfg(unix)]
 
-use std::{io::ErrorKind, net::SocketAddr, sync::Arc, time::Duration};
+use std::{io::ErrorKind, net::SocketAddr, process::Stdio, time::Duration};
 
 use axum::{Router, routing::get};
 use symfony_server::{serve, shutdown_signal};
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{TcpListener, TcpStream},
+    process::Command,
     sync::Notify,
     time::{sleep, timeout},
 };
 
+const CHILD_ENV: &str = "SYMFONY_SERVER_SIGTERM_CHILD";
 const WAIT: Duration = Duration::from_secs(5);
+
+/// Child side: serves `/slow`, whose handler prints `entered` and answers
+/// once a line arrives on stdin, until SIGTERM.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "run by sigterm_stops_accepting_then_finishes_requests_in_flight"]
+async fn sigterm_child_server() {
+    if std::env::var_os(CHILD_ENV).is_none() {
+        return;
+    }
+    let release = std::sync::Arc::new(Notify::new());
+    tokio::spawn({
+        let release = release.clone();
+        async move {
+            let mut line = String::new();
+            BufReader::new(tokio::io::stdin())
+                .read_line(&mut line)
+                .await
+                .unwrap();
+            release.notify_one();
+        }
+    });
+    let app = Router::new().route(
+        "/slow",
+        get(move || async move {
+            println!("entered");
+            release.notified().await;
+            "finished"
+        }),
+    );
+    let shutdown = shutdown_signal().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    println!("listening={}", listener.local_addr().unwrap());
+    serve(listener, app, shutdown).await.unwrap();
+    println!("stopped");
+}
 
 async fn get_slow(addr: SocketAddr) -> String {
     let mut stream = TcpStream::connect(addr).await.unwrap();
@@ -28,30 +66,41 @@ async fn get_slow(addr: SocketAddr) -> String {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn sigterm_stops_accepting_then_finishes_requests_in_flight() {
-    let entered = Arc::new(Notify::new());
-    let release = Arc::new(Notify::new());
-    let app = Router::new().route(
-        "/slow",
-        get({
-            let (entered, release) = (entered.clone(), release.clone());
-            move || async move {
-                entered.notify_one();
-                release.notified().await;
-                "finished"
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "sigterm_child_server",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env(CHILD_ENV, "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let mut next_line = async |prefix: &str| {
+        timeout(WAIT, async {
+            while let Some(line) = lines.next_line().await.unwrap() {
+                if let Some(rest) = line.strip_prefix(prefix) {
+                    return rest.to_owned();
+                }
             }
-        }),
-    );
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let server = tokio::spawn(serve(listener, app, shutdown_signal().unwrap()));
-
-    let in_flight = tokio::spawn(get_slow(addr));
-    timeout(WAIT, entered.notified())
+            panic!("the child exited before printing {prefix:?}");
+        })
         .await
-        .expect("the slow request never reached its handler");
+        .unwrap_or_else(|_| panic!("the child never printed {prefix:?}"))
+    };
 
+    let addr: SocketAddr = next_line("listening=").await.parse().unwrap();
+    let in_flight = tokio::spawn(get_slow(addr));
+    next_line("entered").await;
+
+    let pid = child.id().unwrap().to_string();
     let kill = std::process::Command::new("kill")
-        .args(["-TERM", &std::process::id().to_string()])
+        .args(["-TERM", &pid])
         .status()
         .unwrap();
     assert!(kill.success());
@@ -68,14 +117,12 @@ async fn sigterm_stops_accepting_then_finishes_requests_in_flight() {
     .expect("the server still accepts connections after SIGTERM");
     assert_eq!(refused, ErrorKind::ConnectionRefused);
     assert!(!in_flight.is_finished(), "the request in flight was cut");
-    assert!(
-        !server.is_finished(),
-        "the server stopped before its request"
-    );
 
-    release.notify_one();
+    stdin.write_all(b"release\n").await.unwrap();
     let response = timeout(WAIT, in_flight).await.unwrap().unwrap();
     assert!(response.starts_with("HTTP/1.1 200 OK"), "{response}");
     assert!(response.ends_with("finished"), "{response}");
-    timeout(WAIT, server).await.unwrap().unwrap().unwrap();
+    next_line("stopped").await;
+    let status = timeout(WAIT, child.wait()).await.unwrap().unwrap();
+    assert!(status.success(), "{status}");
 }

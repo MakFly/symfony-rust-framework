@@ -1,16 +1,36 @@
-use std::sync::Arc;
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use axum::{
+    Router,
     body::{Body, to_bytes},
-    http::{Request, StatusCode},
+    http::{Method, Request, StatusCode},
+    routing::get as route_get,
 };
 use serde_json::{Value, json};
-use symfony_server::{CheckFuture, ReadinessCheck, probes};
+use symfony_server::{CheckFuture, ReadinessCheck, with_probes};
 use tower::ServiceExt;
+
+const TIMEOUT: Duration = Duration::from_secs(3);
 
 struct FakeCheck {
     name: &'static str,
     reachable: bool,
+}
+
+/// Never answers, like a database that accepted the connection and hangs.
+struct HangingCheck(&'static str);
+
+impl ReadinessCheck for HangingCheck {
+    fn name(&self) -> &str {
+        self.0
+    }
+
+    fn check(&self) -> CheckFuture<'_> {
+        Box::pin(std::future::pending())
+    }
 }
 
 impl ReadinessCheck for FakeCheck {
@@ -23,7 +43,7 @@ impl ReadinessCheck for FakeCheck {
             if self.reachable {
                 Ok(())
             } else {
-                Err(format!("{} is unreachable", self.name).into())
+                Err(format!("postgres://app:s3cr3t@db/{} is unreachable", self.name).into())
             }
         })
     }
@@ -34,11 +54,37 @@ fn check(name: &'static str, reachable: bool) -> Arc<dyn ReadinessCheck> {
 }
 
 async fn get(checks: Vec<Arc<dyn ReadinessCheck>>, path: &str) -> (StatusCode, Value) {
-    let request = Request::get(path).body(Body::empty()).unwrap();
-    let response = probes(checks).oneshot(request).await.unwrap();
+    get_within(checks, path, TIMEOUT).await
+}
+
+async fn get_within(
+    checks: Vec<Arc<dyn ReadinessCheck>>,
+    path: &str,
+    timeout: Duration,
+) -> (StatusCode, Value) {
+    let (status, body) = send(Router::new(), checks, timeout, Method::GET, path).await;
+    (status, serde_json::from_str(&body).unwrap())
+}
+
+async fn send(
+    app: Router,
+    checks: Vec<Arc<dyn ReadinessCheck>>,
+    timeout: Duration,
+    method: Method,
+    path: &str,
+) -> (StatusCode, String) {
+    let request = Request::builder()
+        .method(method)
+        .uri(path)
+        .body(Body::empty())
+        .unwrap();
+    let response = with_probes(app, checks, timeout)
+        .oneshot(request)
+        .await
+        .unwrap();
     let status = response.status();
     let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
-    (status, serde_json::from_slice(&body).unwrap())
+    (status, String::from_utf8(body.to_vec()).unwrap())
 }
 
 #[tokio::test]
@@ -60,4 +106,70 @@ async fn health_is_alive_while_ready_reports_the_failing_checks() {
         get(vec![check("database", true)], "/ready").await,
         (StatusCode::OK, json!({ "status": "ready" }))
     );
+}
+
+#[tokio::test]
+async fn ready_fails_a_check_that_does_not_answer_in_time() {
+    let checks = vec![
+        check("database", true),
+        Arc::new(HangingCheck("broker")) as _,
+    ];
+
+    assert_eq!(
+        get_within(checks, "/ready", Duration::from_millis(50)).await,
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({ "status": "unavailable", "failed": ["broker"] })
+        )
+    );
+}
+
+#[tokio::test]
+async fn ready_runs_checks_concurrently_within_one_timeout() {
+    let timeout = Duration::from_millis(200);
+    let checks = vec![
+        Arc::new(HangingCheck("broker")) as _,
+        Arc::new(HangingCheck("cache")) as _,
+    ];
+
+    let started = Instant::now();
+    let response = get_within(checks, "/ready", timeout).await;
+    let elapsed = started.elapsed();
+
+    assert_eq!(
+        response,
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({ "status": "unavailable", "failed": ["broker", "cache"] })
+        )
+    );
+    assert!(elapsed < timeout * 3 / 2, "{elapsed:?}");
+}
+
+#[tokio::test]
+async fn probes_shadow_their_paths_and_forward_every_other_request_to_the_app() {
+    let app = Router::new()
+        .route("/", route_get(|| async { "home" }))
+        .route(
+            "/health",
+            route_get(|| async { "app health" }).post(|| async { "app post" }),
+        );
+    let send = async |method: Method, path: &str| {
+        send(app.clone(), Vec::new(), TIMEOUT, method, path).await
+    };
+
+    assert_eq!(
+        send(Method::GET, "/health").await,
+        (StatusCode::OK, r#"{"status":"ok"}"#.to_owned())
+    );
+    assert_eq!(send(Method::HEAD, "/ready").await.0, StatusCode::OK);
+    assert_eq!(
+        send(Method::POST, "/health").await,
+        (StatusCode::OK, "app post".to_owned())
+    );
+    assert_eq!(
+        send(Method::GET, "/").await,
+        (StatusCode::OK, "home".to_owned())
+    );
+    assert_eq!(send(Method::GET, "/missing").await.0, StatusCode::NOT_FOUND);
 }
