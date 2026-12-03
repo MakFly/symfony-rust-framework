@@ -656,6 +656,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7da8b5736845d9f2fcb837ea5d9e2628564b3b043a70948a3f0b778838c5fb4f"
 
 [[package]]
+name = "symfony-clock"
+version = "0.0.0"
+dependencies = [
+ "tokio",
+]
+
+[[package]]
 name = "symfony-config"
 version = "0.0.0"
 dependencies = [
@@ -731,6 +738,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "symfony-guarantees"
+version = "0.0.0"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
+]
+
+[[package]]
 name = "symfony-http-kernel"
 version = "0.0.0"
 dependencies = [
@@ -757,6 +773,7 @@ version = "0.0.0"
 dependencies = [
  "opentelemetry",
  "serde_json",
+ "symfony-clock",
  "thiserror",
  "tracing",
  "tracing-opentelemetry",

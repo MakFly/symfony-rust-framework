@@ -3,10 +3,12 @@
 use std::env::VarError;
 use std::io;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, UNIX_EPOCH};
 
 use opentelemetry::Context;
 use opentelemetry::trace::{SpanContext, SpanId, TraceContextExt, TraceFlags, TraceId, TraceState};
 use serde_json::Value;
+use symfony_clock::{MockClock, Modify, NativeClock};
 use symfony_log::{LEVEL_VAR, LogError, LogFormat, filter, layer};
 use tracing::Span;
 use tracing_opentelemetry::OpenTelemetrySpanExt;
@@ -62,6 +64,7 @@ fn run(format: LogFormat, level: &str, body: impl FnOnce()) -> Vec<String> {
             format,
             filter(|_| Ok(level)).unwrap(),
             buffer.clone(),
+            Arc::new(NativeClock),
         ));
     tracing::subscriber::with_default(subscriber, body);
     buffer.lines()
@@ -348,6 +351,7 @@ fn explicit_parent_under_a_scoped_arc_subscriber_logs_null_not_another_trace() {
             LogFormat::Json,
             filter(|_| Ok("info".to_owned())).unwrap(),
             buffer.clone(),
+            Arc::new(NativeClock),
         ));
     tracing::subscriber::with_default(Arc::new(subscriber), || {
         let span_b = request_span(TRACE_B);
@@ -361,4 +365,27 @@ fn explicit_parent_under_a_scoped_arc_subscriber_logs_null_not_another_trace() {
     assert_eq!(events.len(), 2, "{lines:?}");
     assert_eq!(events[0]["trace_id"], TRACE_A);
     assert_eq!(events[1].get("trace_id"), Some(&Value::Null));
+}
+
+#[test]
+fn timestamp_comes_from_the_clock() {
+    let buffer = Buffer::default();
+    let clock = Arc::new(MockClock::new(
+        UNIX_EPOCH + Duration::from_micros(1_700_000_000_123_456),
+    ));
+    let subscriber = Registry::default().with(layer(
+        LogFormat::Json,
+        filter(|_| Ok("info".to_owned())).unwrap(),
+        buffer.clone(),
+        clock.clone(),
+    ));
+    tracing::subscriber::with_default(subscriber, || {
+        tracing::info!("first");
+        clock.modify(Modify::Add(Duration::from_secs(86_400)));
+        tracing::info!("second");
+    });
+    let lines = buffer.lines();
+    let events = parse(&lines);
+    assert_eq!(events[0]["timestamp"], "2023-11-14T22:13:20.123456Z");
+    assert_eq!(events[1]["timestamp"], "2023-11-15T22:13:20.123456Z");
 }

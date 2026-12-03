@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 use opentelemetry::Context;
 use opentelemetry::trace::{SpanContext, SpanId, TraceContextExt, TraceFlags, TraceId, TraceState};
 use serde_json::Value;
+use symfony_clock::NativeClock;
 use symfony_log::{LogFormat, filter, layer};
 use tracing_opentelemetry::OpenTelemetrySpanExt;
 use tracing_subscriber::fmt::MakeWriter;
@@ -60,6 +61,7 @@ fn trace_id_survives_an_arc_global_subscriber() {
             LogFormat::Json,
             filter(|_| Ok("info".to_owned())).unwrap(),
             buffer.clone(),
+            Arc::new(NativeClock),
         ));
     tracing::subscriber::set_global_default(Arc::new(subscriber)).unwrap();
 
