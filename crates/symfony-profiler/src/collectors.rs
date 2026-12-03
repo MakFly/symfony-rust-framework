@@ -319,3 +319,40 @@ impl DataCollector for ExceptionDataCollector {
         serde_json::to_value(ExceptionData { exception })
     }
 }
+
+/// The process's peak memory: Symfony's `MemoryDataCollector`, whose
+/// `memory_get_peak_usage()` is a PHP process's peak too.
+#[service]
+pub struct MemoryDataCollector;
+
+/// What [`MemoryDataCollector`] stores, under `memory`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryData {
+    /// Peak resident memory of the process, in bytes; `None` where the
+    /// system does not tell (Linux's `/proc/self/status` `VmHWM` does).
+    pub memory: Option<u64>,
+}
+
+impl CollectorData for MemoryData {
+    const NAME: &'static str = "memory";
+}
+
+impl DataCollector for MemoryDataCollector {
+    fn name(&self) -> &'static str {
+        MemoryData::NAME
+    }
+
+    fn collect(&self, _collect: &Collect<'_>) -> serde_json::Result<Value> {
+        serde_json::to_value(MemoryData {
+            memory: peak_memory(),
+        })
+    }
+}
+
+/// `VmHWM` of `/proc/self/status`, in bytes.
+fn peak_memory() -> Option<u64> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    let line = status.lines().find(|line| line.starts_with("VmHWM:"))?;
+    let kib: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
+    Some(kib * 1024)
+}

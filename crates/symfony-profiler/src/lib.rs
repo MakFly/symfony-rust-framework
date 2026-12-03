@@ -1,8 +1,8 @@
-//! Profiler without the toolbar: profiles, data collectors, file storage and `debug:profiler` (US-11.7, DEV-SFR-81).
+//! Profiler: profiles, data collectors, file storage and `debug:profiler` (US-11.7, DEV-SFR-81).
 //!
 //! The Symfony equivalent is the profiler of the HttpKernel component, as
-//! FrameworkBundle wires it; the WebProfilerBundle (toolbar, HTML pages) is
-//! out of scope. The `symfony` facade turns it on with its `profiler`
+//! FrameworkBundle wires it; the WebProfilerBundle (toolbar, HTML pages)
+//! is `symfony-web-profiler` (US-11.8, DEV-SFR-82). The `symfony` facade turns it on with its `profiler`
 //! feature, in debug mode only:
 //!
 //! - [`Profiler::subscribe`] registers the [`ProfilerListener`] on the HTTP
@@ -23,6 +23,7 @@
 //!   its own (database, Messenger) by implementing [`DataCollector`] on a
 //!   `#[service]`: autoconfiguration tags it and [`DataCollectors`] holds it,
 //!   with no line in this crate.
+//! - [`MemoryDataCollector`] stores the process's peak memory (Linux).
 //! - [`FileProfilerStorage`] writes one file per profile and an index, under
 //!   `var/cache/<env>/profiler` in the application.
 //! - A profile's collectors are read back typed: `profile.collector::<TimeData>()`
@@ -66,17 +67,19 @@ use symfony_stopwatch::StopwatchEvent;
 
 pub mod collectors;
 mod command;
+mod date;
 pub mod logs;
 mod profile;
 mod profiler;
 mod storage;
 
 pub use collectors::{
-    ExceptionData, ExceptionDataCollector, FlattenException, PANIC_CLASS, RequestData,
-    RequestDataCollector, RouterData, RouterDataCollector, TimeData, TimeDataCollector, TimedEvent,
-    TimedPeriod,
+    ExceptionData, ExceptionDataCollector, FlattenException, MemoryData, MemoryDataCollector,
+    PANIC_CLASS, RequestData, RequestDataCollector, RouterData, RouterDataCollector, TimeData,
+    TimeDataCollector, TimedEvent, TimedPeriod,
 };
 pub use command::DebugProfilerCommand;
+pub use date::UtcDateTime;
 pub use logs::{DebugLogLayer, LogRecord, LoggerDataCollector, LogsData};
 pub use profile::{Profile, ProfileError, ProfileSummary};
 pub use profiler::{EnableProfiler, ProfileHandle, Profiler, ProfilerListener};

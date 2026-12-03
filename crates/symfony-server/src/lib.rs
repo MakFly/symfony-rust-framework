@@ -134,8 +134,8 @@ where
         listener,
         app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
     )
-        .with_graceful_shutdown(shutdown)
-        .await
+    .with_graceful_shutdown(shutdown)
+    .await
 }
 
 /// Registers the SIGTERM and SIGINT (Ctrl-C) handlers now and returns a
