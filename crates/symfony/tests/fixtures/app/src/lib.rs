@@ -11,11 +11,11 @@ use symfony::routing::{Routes, route, routes};
 
 include!(concat!(env!("OUT_DIR"), "/container.rs"));
 
-/// Every component is a module of `symfony`; `telemetry` is a feature.
+/// Every component is a module of `symfony`.
 #[allow(unused_imports)]
 use symfony::{
     clock as _, config as _, console as _, container as _, error as _, http_kernel as _, log as _,
-    routing as _, server as _, telemetry as _, test as _,
+    routing as _, server as _, test as _,
 };
 
 /// Tells the time through the framework's clock.

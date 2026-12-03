@@ -100,7 +100,7 @@ fn log_layer_timestamps_through_the_container_clock() {
     tracing::subscriber::with_default(subscriber, || tracing::info!("booted"));
     let written = String::from_utf8(lines.0.lock().unwrap().clone()).unwrap();
     assert!(
-        written.contains(" 2023-11-14T22:13:20.000000Z  INFO "),
+        written.starts_with("2023-11-14T22:13:20.000000Z  INFO "),
         "{written}"
     );
 }

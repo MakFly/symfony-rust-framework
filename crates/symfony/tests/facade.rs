@@ -3,9 +3,7 @@
 //!
 //! The pattern is the one of `symfony-container/tests/fixtures.rs`: Cargo
 //! runs on the fixtures with a target dir under this crate's
-//! `CARGO_TARGET_TMPDIR`, a crate that must not compile has its normalized
-//! stderr frozen in `expected.stderr`, and the app's own tests are run one
-//! by one.
+//! `CARGO_TARGET_TMPDIR`, and the fixtures' own tests are run one by one.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -99,30 +97,6 @@ fn application_depends_on_symfony_alone() {
     );
     // `app/src/lib.rs` imports every component as a module of `symfony`.
     assert_app_compiles();
-}
-
-/// Runs `cargo check` on a fixture that must fail and compares its stderr,
-/// this crate's path replaced by `$SYMFONY`, with its `expected.stderr`;
-/// with `SYMFONY_FIXTURES_BLESS=1` (exactly), writes the stderr there instead.
-fn assert_frozen(fixture: &str) {
-    let output = cargo(&["check", "-p", &format!("facade-{fixture}")], &[]);
-    assert!(!output.status.success(), "`{fixture}` must not compile");
-    let stderr = String::from_utf8(output.stderr)
-        .expect("UTF-8 stderr")
-        .replace(env!("CARGO_MANIFEST_DIR"), "$SYMFONY");
-    let expected = fixtures().join(fixture).join("expected.stderr");
-    if std::env::var_os("SYMFONY_FIXTURES_BLESS").is_some_and(|value| value == "1") {
-        fs::write(&expected, stderr).expect("write expected.stderr");
-        return;
-    }
-    assert_eq!(stderr, read(&expected));
-}
-
-#[test]
-fn telemetry_module_exists_only_with_its_feature() {
-    // `app` enables `telemetry` and imports `symfony::telemetry`.
-    assert_app_compiles();
-    assert_frozen("no-telemetry");
 }
 
 /// The container generated for `app`.

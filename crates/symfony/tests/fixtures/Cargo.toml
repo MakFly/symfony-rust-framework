@@ -1,11 +1,9 @@
 # Not part of the root workspace: `symfony/tests/facade.rs` runs Cargo on
 # these crates. `app` depends on `symfony` alone, builds a container and has
-# its own tests; `dev-only` uses `symfony` in its tests only;
-# `no-telemetry` must fail `cargo check` with the `expected.stderr` frozen
-# next to it.
+# its own tests; `dev-only` uses `symfony` in its tests only.
 [workspace]
 resolver = "3"
-members = ["app", "dev-only", "no-telemetry"]
+members = ["app", "dev-only"]
 
 [profile.dev]
 debug = false

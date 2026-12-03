@@ -3,8 +3,8 @@
 //! An application depends on `symfony` alone: every component is a module
 //! of this crate ([`container`], [`routing`], [`http_kernel`], [`config`],
 //! [`console`], [`clock`], [`log`], [`error`], [`server`], and [`test`] for
-//! tests), and an optional brick is a Cargo feature whose module does not
-//! exist without it (`telemetry` in M1).
+//! tests). An optional brick is a Cargo feature whose module does not exist
+//! without it; the first one, `profiler`, comes with DEV-SFR-81.
 //!
 //! ```toml
 //! [dependencies]
@@ -69,8 +69,6 @@ pub use symfony_log as log;
 pub use symfony_routing as routing;
 #[cfg(feature = "runtime")]
 pub use symfony_server as server;
-#[cfg(feature = "telemetry")]
-pub use symfony_telemetry as telemetry;
 /// The test client and assertions; `#[symfony::test]` is the test attribute.
 #[cfg(feature = "runtime")]
 pub use symfony_test as test;

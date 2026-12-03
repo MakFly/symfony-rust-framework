@@ -8,7 +8,7 @@ publish = false
 name = "app"
 
 [dependencies]
-symfony = { path = "../../..", features = ["telemetry"] }
+symfony = { path = "../../.." }
 
 [build-dependencies]
 symfony = { path = "../../..", default-features = false, features = ["build"] }

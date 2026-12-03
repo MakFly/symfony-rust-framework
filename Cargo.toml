@@ -18,7 +18,6 @@ members = [
     "crates/symfony-routing",
     "crates/symfony-routing-macros",
     "crates/symfony-server",
-    "crates/symfony-telemetry",
     "crates/symfony-test",
     "crates/symfony-test-macros",
 ]
