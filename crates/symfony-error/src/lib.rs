@@ -11,26 +11,46 @@
 //!   reuses it for `#[MapRequestPayload]`.
 //! - [`Error`]: what a handler returns with `?` for an error it does not
 //!   handle. It renders as a 500 problem that never leaks the message.
-//! - [`ProblemLayer`]: the `ErrorListener` equivalent. It turns panics into
-//!   500 problems and, when `debug` is on, adds the message and the error
-//!   source chain to unhandled errors.
+//! - [`ProblemLayer`]: the `ErrorListener` equivalent. It turns panics and
+//!   tower errors into 500 problems and, when `debug` is on, adds the
+//!   message and the trace to every 500 problem.
+//!
+//! Rules for what leaves the process:
+//!
+//! - A 500 response body is `type`, `title` and `status` only unless
+//!   `debug` is on, even when the handler set a `detail`.
+//! - Production logs carry the error class, the panic location and a
+//!   correlation id (`error.id`), never the error or panic message. With
+//!   `debug` on, a second log line carries the message under the same id.
+//! - The first [`ProblemLayer::new`] installs a process-wide panic hook that
+//!   wraps the previous one. A panic raised while a [`ProblemService`] polls
+//!   its inner service skips the previous hook (so nothing reaches stderr)
+//!   and records its location for the problem `trace`. Other panics go to
+//!   the previous hook unchanged. An application that replaces the hook
+//!   later loses both: panic messages reach stderr again and dev problems
+//!   have no location.
+//! - The `{{ value }}` violation parameter (the rejected input) is never
+//!   serialized.
 //! - [`empty_errors_as_problem`]: opt-in, renders axum's body-less 404 and
 //!   405 responses as problems.
 
 use std::any::{Any, type_name};
+use std::cell::Cell;
 use std::collections::BTreeMap;
-use std::error::Error as StdError;
+use std::convert::Infallible;
 use std::fmt;
 use std::future::{Future, poll_fn};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::pin::Pin;
-use std::task::{Context, Poll};
+use std::sync::Once;
+use std::task::{Context, Poll, ready};
 
 use axum::body::{Body, HttpBody};
 use axum::http::{HeaderValue, Request, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde::{Serialize, Serializer};
-use tower::{Layer, Service};
+use tower::{BoxError, Layer, Service};
+use uuid::Uuid;
 
 /// Media type of every problem response.
 pub const PROBLEM_CONTENT_TYPE: &str = "application/problem+json";
@@ -42,6 +62,11 @@ pub const DEFAULT_TITLE: &str = "An error occurred";
 pub const VALIDATION_TYPE: &str = "https://symfony.com/errors/validation";
 /// `title` of a validation failure.
 pub const VALIDATION_TITLE: &str = "Validation Failed";
+/// Violation parameter holding the rejected input, never serialized.
+pub const VALUE_PARAMETER: &str = "{{ value }}";
+
+/// Body sent if a problem fails to serialize: the production 500.
+const FALLBACK_BODY: &str = r#"{"type":"https://tools.ietf.org/html/rfc2616#section-10","title":"An error occurred","status":500}"#;
 
 /// An RFC 9457 problem details object.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -112,7 +137,8 @@ impl Problem {
         self
     }
 
-    /// Client-facing explanation. It is always rendered, `debug` or not.
+    /// Client-facing explanation. On a 500 it is rendered only when
+    /// [`ProblemLayer`] runs with `debug` on.
     pub fn with_detail(mut self, detail: impl Into<String>) -> Self {
         self.detail = Some(detail.into());
         self
@@ -123,16 +149,52 @@ impl Problem {
     }
 }
 
-impl IntoResponse for Problem {
-    fn into_response(self) -> Response {
-        let body = serde_json::to_vec(&self).expect("a problem always serializes to JSON");
-        let mut response = (self.status, body).into_response();
+impl Problem {
+    /// Renders this problem as is, `detail` and debug fields included.
+    fn render(&self) -> Response {
+        let (status, body) = match serde_json::to_vec(self) {
+            Ok(body) => (self.status, Body::from(body)),
+            Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, Body::from(FALLBACK_BODY)),
+        };
+        let mut response = (status, body).into_response();
         response.headers_mut().insert(
             header::CONTENT_TYPE,
             HeaderValue::from_static(PROBLEM_CONTENT_TYPE),
         );
         response
     }
+
+    /// A 500 renders `type`, `title` and `status` only; the full problem
+    /// waits in the extensions for [`ProblemLayer`] in debug mode.
+    fn into_response_with_id(self, id: Option<Uuid>) -> Response {
+        if self.status != StatusCode::INTERNAL_SERVER_ERROR {
+            return self.render();
+        }
+        let public = Problem {
+            type_: self.type_.clone(),
+            title: self.title.clone(),
+            ..Self::new(StatusCode::INTERNAL_SERVER_ERROR)
+        };
+        let mut response = public.render();
+        response
+            .extensions_mut()
+            .insert(DebugProblem { problem: self, id });
+        response
+    }
+}
+
+impl IntoResponse for Problem {
+    fn into_response(self) -> Response {
+        self.into_response_with_id(None)
+    }
+}
+
+/// The full 500 problem and its correlation id, kept in the response
+/// extensions until [`ProblemLayer`] decides whether to render it.
+#[derive(Clone)]
+struct DebugProblem {
+    problem: Problem,
+    id: Option<Uuid>,
 }
 
 /// One entry of a validation problem's `violations` list.
@@ -145,11 +207,34 @@ pub struct Violation {
     /// The message before parameter substitution.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub template: Option<String>,
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    /// Serialized without [`VALUE_PARAMETER`].
+    #[serde(
+        serialize_with = "serialize_parameters",
+        skip_serializing_if = "has_no_public_parameter"
+    )]
     pub parameters: BTreeMap<String, String>,
     /// `urn:uuid:<constraint code>` when the constraint has a code.
     #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
     pub type_: Option<String>,
+}
+
+fn public_parameters(
+    parameters: &BTreeMap<String, String>,
+) -> impl Iterator<Item = (&String, &String)> {
+    parameters
+        .iter()
+        .filter(|(name, _)| name.as_str() != VALUE_PARAMETER)
+}
+
+fn serialize_parameters<S: Serializer>(
+    parameters: &BTreeMap<String, String>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.collect_map(public_parameters(parameters))
+}
+
+fn has_no_public_parameter(parameters: &BTreeMap<String, String>) -> bool {
+    public_parameters(parameters).next().is_none()
 }
 
 impl Violation {
@@ -164,19 +249,20 @@ impl Violation {
     }
 }
 
-/// An error a handler does not handle. Any `std::error::Error` converts
-/// into it with `?`. It renders as a 500 problem with no detail; under a
-/// [`ProblemLayer`] in debug mode the problem also gets the message, the
-/// error type as `class` and the source chain as `trace`.
+/// An error a handler does not handle. Any `std::error::Error`, and
+/// `tower::BoxError`, converts into it with `?`. It renders as a 500 problem
+/// with no detail; under a [`ProblemLayer`] in debug mode the problem also
+/// gets the message, the error type as `class` and the source chain as
+/// `trace`. Its `Debug` output shows the class only.
 pub struct Error {
-    source: Box<dyn StdError + Send + Sync>,
+    source: BoxError,
     class: &'static str,
 }
 
-impl<E: StdError + Send + Sync + 'static> From<E> for Error {
+impl<E: Into<BoxError>> From<E> for Error {
     fn from(error: E) -> Self {
         Self {
-            source: Box::new(error),
+            source: error.into(),
             class: type_name::<E>(),
         }
     }
@@ -186,57 +272,33 @@ impl fmt::Debug for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Error")
             .field("class", &self.class)
-            .field("source", &self.source)
-            .finish()
-    }
-}
-
-/// Debug details of an unhandled error, carried from [`Error`] to
-/// [`ProblemLayer`] in the response extensions.
-#[derive(Clone)]
-struct Unhandled {
-    detail: String,
-    class: Option<&'static str>,
-    trace: Vec<String>,
-}
-
-impl Unhandled {
-    fn into_problem(self, debug: bool) -> Problem {
-        let problem = Problem::new(StatusCode::INTERNAL_SERVER_ERROR);
-        if !debug {
-            return problem;
-        }
-        Problem {
-            detail: Some(self.detail),
-            class: self.class,
-            trace: Some(self.trace),
-            ..problem
-        }
+            .finish_non_exhaustive()
     }
 }
 
 impl IntoResponse for Error {
     fn into_response(self) -> Response {
-        tracing::error!(class = self.class, error = %self.source, "unhandled error");
+        let id = Uuid::new_v4();
+        tracing::error!(error.id = %id, error.class = self.class, "unhandled error");
         let mut trace = Vec::new();
         let mut cause = self.source.source();
         while let Some(error) = cause {
             trace.push(error.to_string());
             cause = error.source();
         }
-        let unhandled = Unhandled {
-            detail: self.source.to_string(),
+        Problem {
+            detail: Some(self.source.to_string()),
             class: Some(self.class),
-            trace,
-        };
-        let mut response = Problem::new(StatusCode::INTERNAL_SERVER_ERROR).into_response();
-        response.extensions_mut().insert(unhandled);
-        response
+            trace: Some(trace),
+            ..Problem::new(StatusCode::INTERNAL_SERVER_ERROR)
+        }
+        .into_response_with_id(Some(id))
     }
 }
 
-/// Tower layer that renders unhandled errors and panics as problems.
-/// `debug` comes from the application's configuration (`dev` on, `prod` off).
+/// Tower layer that renders unhandled errors, tower errors and panics as
+/// problems. `debug` comes from the application's configuration (`dev` on,
+/// `prod` off).
 #[derive(Debug, Clone, Copy)]
 pub struct ProblemLayer {
     debug: bool,
@@ -244,6 +306,7 @@ pub struct ProblemLayer {
 
 impl ProblemLayer {
     pub fn new(debug: bool) -> Self {
+        install_panic_hook();
         Self { debug }
     }
 }
@@ -255,77 +318,165 @@ impl<S> Layer<S> for ProblemLayer {
         ProblemService {
             inner,
             debug: self.debug,
+            ready_error: None,
         }
     }
 }
 
-/// Service built by [`ProblemLayer`].
-#[derive(Debug, Clone)]
+/// Service built by [`ProblemLayer`]. It never fails: a `poll_ready` or
+/// `call` error of the inner service becomes a 500 problem response.
+#[derive(Debug)]
 pub struct ProblemService<S> {
     inner: S,
     debug: bool,
+    ready_error: Option<Error>,
+}
+
+impl<S: Clone> Clone for ProblemService<S> {
+    fn clone(&self) -> Self {
+        Self {
+            inner: self.inner.clone(),
+            debug: self.debug,
+            ready_error: None,
+        }
+    }
 }
 
 impl<S, B> Service<Request<B>> for ProblemService<S>
 where
     S: Service<Request<B>, Response = Response>,
     S::Future: Send + 'static,
-    S::Error: Send + 'static,
+    S::Error: Into<BoxError>,
 {
     type Response = Response;
-    type Error = S::Error;
-    type Future = Pin<Box<dyn Future<Output = Result<Response, S::Error>> + Send>>;
+    type Error = Infallible;
+    type Future = Pin<Box<dyn Future<Output = Result<Response, Infallible>> + Send>>;
 
-    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), S::Error>> {
-        self.inner.poll_ready(cx)
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Infallible>> {
+        if self.ready_error.is_none()
+            && let Err(error) = ready!(self.inner.poll_ready(cx))
+        {
+            self.ready_error = Some(Error::from(error.into()));
+        }
+        Poll::Ready(Ok(()))
     }
 
     fn call(&mut self, request: Request<B>) -> Self::Future {
         let debug = self.debug;
-        let future = match catch_unwind(AssertUnwindSafe(|| self.inner.call(request))) {
+        if let Some(error) = self.ready_error.take() {
+            return Box::pin(std::future::ready(Ok(finish(error.into_response(), debug))));
+        }
+        let future = match catch_panic(|| self.inner.call(request)) {
             Ok(future) => future,
-            Err(payload) => return Box::pin(std::future::ready(Ok(panic_problem(payload, debug)))),
+            Err(panic) => return Box::pin(std::future::ready(Ok(panic.into_response(debug)))),
         };
         Box::pin(async move {
             let mut future = Box::pin(future);
-            let outcome =
-                poll_fn(
-                    |cx| match catch_unwind(AssertUnwindSafe(|| future.as_mut().poll(cx))) {
-                        Ok(Poll::Pending) => Poll::Pending,
-                        Ok(Poll::Ready(result)) => Poll::Ready(Ok(result)),
-                        Err(payload) => Poll::Ready(Err(payload)),
-                    },
-                )
-                .await;
-            match outcome {
-                Ok(Ok(response)) => Ok(render_unhandled(response, debug)),
-                Ok(Err(error)) => Err(error),
-                Err(payload) => Ok(panic_problem(payload, debug)),
-            }
+            let outcome = poll_fn(|cx| match catch_panic(|| future.as_mut().poll(cx)) {
+                Ok(Poll::Pending) => Poll::Pending,
+                Ok(Poll::Ready(result)) => Poll::Ready(Ok(result)),
+                Err(panic) => Poll::Ready(Err(panic)),
+            })
+            .await;
+            let response = match outcome {
+                Ok(Ok(response)) => response,
+                Ok(Err(error)) => Error::from(error.into()).into_response(),
+                Err(panic) => return Ok(panic.into_response(debug)),
+            };
+            Ok(finish(response, debug))
         })
     }
 }
 
-fn render_unhandled(response: Response, debug: bool) -> Response {
-    match (debug, response.extensions().get::<Unhandled>()) {
-        (true, Some(unhandled)) => unhandled.clone().into_problem(true).into_response(),
-        _ => response,
+/// In debug mode, swaps the public 500 body for the full problem, keeping
+/// the response's status, headers and extensions.
+fn finish(response: Response, debug: bool) -> Response {
+    if !debug {
+        return response;
     }
+    let Some(DebugProblem { problem, id }) = response.extensions().get::<DebugProblem>().cloned()
+    else {
+        return response;
+    };
+    if let (Some(id), Some(detail)) = (id, &problem.detail) {
+        tracing::error!(error.id = %id, error.detail = %detail, "unhandled error detail");
+    }
+    with_problem_body(response, &problem)
 }
 
-fn panic_problem(payload: Box<dyn Any + Send>, debug: bool) -> Response {
-    let detail = payload
-        .downcast_ref::<&str>()
-        .map(|message| (*message).to_owned())
-        .or_else(|| payload.downcast_ref::<String>().cloned())
-        .unwrap_or_else(|| "panic with a non-string payload".to_owned());
-    Unhandled {
-        detail,
-        class: None,
-        trace: Vec::new(),
+/// Replaces the body with the problem's JSON, keeping status, headers and
+/// extensions, and drops a stale `Content-Length`.
+fn with_problem_body(response: Response, problem: &Problem) -> Response {
+    let (mut parts, _) = response.into_parts();
+    let (problem_parts, body) = problem.render().into_parts();
+    parts.headers.remove(header::CONTENT_LENGTH);
+    parts.headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static(PROBLEM_CONTENT_TYPE),
+    );
+    parts.status = problem_parts.status;
+    Response::from_parts(parts, body)
+}
+
+static PANIC_HOOK: Once = Once::new();
+
+thread_local! {
+    /// True while a [`ProblemService`] runs inner code on this thread.
+    static CAPTURING: Cell<bool> = const { Cell::new(false) };
+    /// Location of the last panic captured on this thread.
+    static PANIC_LOCATION: Cell<Option<String>> = const { Cell::new(None) };
+}
+
+fn install_panic_hook() {
+    PANIC_HOOK.call_once(|| {
+        let previous = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            if CAPTURING.get() {
+                PANIC_LOCATION.set(info.location().map(ToString::to_string));
+            } else {
+                previous(info);
+            }
+        }));
+    });
+}
+
+/// A panic caught by [`ProblemService`]. The hook runs on the panicking
+/// thread before unwinding, and `catch_unwind` returns on that same thread,
+/// so the thread-local location belongs to this panic.
+struct Panic {
+    payload: Box<dyn Any + Send>,
+    location: Option<String>,
+}
+
+fn catch_panic<R>(f: impl FnOnce() -> R) -> Result<R, Panic> {
+    let was_capturing = CAPTURING.replace(true);
+    PANIC_LOCATION.set(None);
+    let result = catch_unwind(AssertUnwindSafe(f));
+    CAPTURING.set(was_capturing);
+    result.map_err(|payload| Panic {
+        payload,
+        location: PANIC_LOCATION.take(),
+    })
+}
+
+impl Panic {
+    fn into_response(self, debug: bool) -> Response {
+        let id = Uuid::new_v4();
+        let location = self.location.as_deref().unwrap_or("unknown");
+        tracing::error!(error.id = %id, panic.location = location, "panic");
+        let detail = self
+            .payload
+            .downcast_ref::<&str>()
+            .map(|message| (*message).to_owned())
+            .or_else(|| self.payload.downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "panic with a non-string payload".to_owned());
+        let problem = Problem {
+            detail: Some(detail),
+            trace: Some(self.location.into_iter().collect()),
+            ..Problem::new(StatusCode::INTERNAL_SERVER_ERROR)
+        };
+        finish(problem.into_response_with_id(Some(id)), debug)
     }
-    .into_problem(debug)
-    .into_response()
 }
 
 /// Opt-in response mapper: an error response with an empty body and no
@@ -340,8 +491,5 @@ pub async fn empty_errors_as_problem(response: Response) -> Response {
     if !is_empty_error {
         return response;
     }
-    let (mut parts, _) = response.into_parts();
-    let (problem_parts, body) = Problem::new(status).into_response().into_parts();
-    parts.headers.extend(problem_parts.headers);
-    Response::from_parts(parts, Body::new(body))
+    with_problem_body(response, &Problem::new(status))
 }

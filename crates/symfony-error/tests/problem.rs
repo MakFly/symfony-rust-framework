@@ -1,16 +1,18 @@
-//! US-2.5 (DEV-SFR-10): one test per acceptance criterion.
+//! US-2.5 (DEV-SFR-10): one test per acceptance criterion, then one test per
+//! review finding.
 
 use std::fmt;
+use std::task::{Context, Poll};
 
-use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode, header};
 use axum::middleware::map_response;
 use axum::response::Response;
 use axum::routing::get;
+use axum::{Extension, Router};
 use serde_json::{Value, json};
 use symfony_error::{Error, Problem, ProblemLayer, Violation, empty_errors_as_problem};
-use tower::ServiceExt;
+use tower::{BoxError, Layer, Service, ServiceExt, service_fn};
 
 #[derive(Debug)]
 struct DatabaseDown;
@@ -118,14 +120,18 @@ async fn prod_500_has_no_detail_and_dev_500_has_message_and_trace() {
 
 #[tokio::test]
 async fn validation_problem_lists_violations_with_property_path_and_title() {
-    let mut blank = Violation::new("name", "This value should not be blank.");
-    blank.template = Some("This value should not be blank.".to_owned());
-    blank
+    let mut short = Violation::new(
+        "name",
+        "This value is too short. It should have 3 characters or more.",
+    );
+    short.template =
+        Some("This value is too short. It should have {{ limit }} characters or more.".to_owned());
+    short
         .parameters
-        .insert("{{ value }}".to_owned(), "\"\"".to_owned());
-    blank.type_ = Some("urn:uuid:c1051bb4-d103-4f74-8988-acbcafc7fdc3".to_owned());
+        .insert("{{ limit }}".to_owned(), "3".to_owned());
+    short.type_ = Some("urn:uuid:9ff3fdc4-b214-49db-8718-39c315e33d45".to_owned());
     let problem = Problem::validation(vec![
-        blank,
+        short,
         Violation::new("email", "This value is not a valid email address."),
     ]);
 
@@ -137,14 +143,14 @@ async fn validation_problem_lists_violations_with_property_path_and_title() {
             "type": "https://symfony.com/errors/validation",
             "title": "Validation Failed",
             "status": 422,
-            "detail": "name: This value should not be blank.\nemail: This value is not a valid email address.",
+            "detail": "name: This value is too short. It should have 3 characters or more.\nemail: This value is not a valid email address.",
             "violations": [
                 {
                     "propertyPath": "name",
-                    "title": "This value should not be blank.",
-                    "template": "This value should not be blank.",
-                    "parameters": {"{{ value }}": "\"\""},
-                    "type": "urn:uuid:c1051bb4-d103-4f74-8988-acbcafc7fdc3",
+                    "title": "This value is too short. It should have 3 characters or more.",
+                    "template": "This value is too short. It should have {{ limit }} characters or more.",
+                    "parameters": {"{{ limit }}": "3"},
+                    "type": "urn:uuid:9ff3fdc4-b214-49db-8718-39c315e33d45",
                 },
                 {
                     "propertyPath": "email",
@@ -173,4 +179,170 @@ async fn axum_404_and_405_render_as_problem_when_the_app_opts_in() {
     let ok = send(router, "GET", "/users").await;
     assert_eq!(ok.status(), StatusCode::OK);
     assert_eq!(to_bytes(ok.into_body(), usize::MAX).await.unwrap(), "users");
+}
+
+const PUBLIC_500: &str = r#"{"type":"https://tools.ietf.org/html/rfc2616#section-10","title":"An error occurred","status":500}"#;
+
+// Finding 2: a handler-built 500 problem keeps its detail out of production.
+#[tokio::test]
+async fn handler_set_500_detail_is_rendered_only_in_debug() {
+    async fn sql_failure() -> Problem {
+        Problem::new(StatusCode::INTERNAL_SERVER_ERROR)
+            .with_detail("SQLSTATE[28P01] password=hunter2")
+    }
+    let router = |debug| {
+        Router::new()
+            .route("/", get(sql_failure))
+            .layer(ProblemLayer::new(debug))
+    };
+
+    let prod = send(router(false), "GET", "/").await;
+    let bytes = to_bytes(prod.into_body(), usize::MAX).await.unwrap();
+    assert_eq!(bytes, PUBLIC_500);
+
+    let bare = Router::new().route("/", get(sql_failure));
+    let bytes = to_bytes(send(bare, "GET", "/").await.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert_eq!(bytes, PUBLIC_500);
+
+    let dev = problem_body(send(router(true), "GET", "/").await).await;
+    assert_eq!(dev["detail"], "SQLSTATE[28P01] password=hunter2");
+}
+
+struct NeverReady;
+
+impl Service<Request<Body>> for NeverReady {
+    type Response = Response;
+    type Error = BoxError;
+    type Future = std::future::Ready<Result<Response, BoxError>>;
+
+    fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<Result<(), BoxError>> {
+        Poll::Ready(Err("backend overloaded".into()))
+    }
+
+    fn call(&mut self, _: Request<Body>) -> Self::Future {
+        std::future::ready(Ok(Response::new(Body::empty())))
+    }
+}
+
+// Finding 3: `call` and `poll_ready` errors of the inner service become
+// problem responses.
+#[tokio::test]
+async fn tower_call_and_poll_ready_errors_render_as_problem() {
+    let failing = service_fn(|_: Request<Body>| async {
+        Err::<Response, BoxError>("request timed out".into())
+    });
+    let request = || Request::new(Body::empty());
+
+    let response = ProblemLayer::new(true)
+        .layer(failing)
+        .oneshot(request())
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(problem_body(response).await["detail"], "request timed out");
+
+    let response = ProblemLayer::new(true)
+        .layer(NeverReady)
+        .oneshot(request())
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(problem_body(response).await["detail"], "backend overloaded");
+}
+
+// Finding 4: a panic in debug mode names its location.
+#[tokio::test]
+async fn dev_panic_trace_names_the_panic_location() {
+    let body = problem_body(send(app(true), "GET", "/panic").await).await;
+    let location = body["trace"][0].as_str().unwrap();
+    assert!(location.starts_with(file!()), "{location}");
+}
+
+// Finding 6: replacing an empty body drops its stale `Content-Length`;
+// axum then sets the real one from the new body.
+#[tokio::test]
+async fn empty_error_with_content_length_loses_the_stale_length() {
+    let router = Router::new()
+        .route(
+            "/",
+            get(|| async { (StatusCode::NOT_FOUND, [(header::CONTENT_LENGTH, "0")]) }),
+        )
+        .layer(map_response(empty_errors_as_problem));
+    let response = send(router, "GET", "/").await;
+    let length = response.headers()[header::CONTENT_LENGTH].clone();
+    let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    assert_eq!(length, bytes.len().to_string().as_str());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&bytes).unwrap()["status"],
+        404
+    );
+}
+
+#[derive(Clone)]
+struct Marker;
+
+// Finding 7: debug mode swaps the body but keeps headers and extensions.
+#[tokio::test]
+async fn dev_problem_keeps_headers_and_extensions() {
+    let router = Router::new()
+        .route(
+            "/",
+            get(|| async {
+                (
+                    [(header::SET_COOKIE, "session=; Max-Age=0")],
+                    Extension(Marker),
+                    Error::from(LoadFailed(DatabaseDown)),
+                )
+            }),
+        )
+        .layer(ProblemLayer::new(true));
+    let response = send(router, "GET", "/").await;
+    assert_eq!(
+        response.headers()[header::SET_COOKIE],
+        "session=; Max-Age=0"
+    );
+    assert!(response.extensions().get::<Marker>().is_some());
+    assert_eq!(
+        problem_body(response).await["detail"],
+        "could not load user 42"
+    );
+}
+
+// Finding 8: the rejected input never leaves in a violation.
+#[test]
+fn violation_never_serializes_the_value_parameter() {
+    let mut password = Violation::new("password", "This password has been leaked.");
+    password
+        .parameters
+        .insert("{{ value }}".to_owned(), "hunter2".to_owned());
+    let mut short = Violation::new("name", "Too short.");
+    short
+        .parameters
+        .insert("{{ value }}".to_owned(), "ab".to_owned());
+    short
+        .parameters
+        .insert("{{ limit }}".to_owned(), "3".to_owned());
+    assert_eq!(
+        serde_json::to_value([password, short]).unwrap(),
+        json!([
+            {"propertyPath": "password", "title": "This password has been leaked."},
+            {"propertyPath": "name", "title": "Too short.", "parameters": {"{{ limit }}": "3"}},
+        ])
+    );
+}
+
+// Finding 9: `?` works on `tower::BoxError`.
+#[tokio::test]
+async fn question_mark_accepts_a_tower_box_error() {
+    async fn upstream() -> Result<&'static str, Error> {
+        let result: Result<&'static str, BoxError> = Err("upstream refused".into());
+        Ok(result?)
+    }
+    let router = Router::new()
+        .route("/", get(upstream))
+        .layer(ProblemLayer::new(true));
+    let body = problem_body(send(router, "GET", "/").await).await;
+    assert_eq!(body["detail"], "upstream refused");
 }
