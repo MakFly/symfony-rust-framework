@@ -316,6 +316,11 @@ fn base_collectors_and_an_application_collector_fill_the_profile() {
 }
 
 #[test]
+fn logger_collector_keeps_the_request_records() {
+    assert_profiler_app_test_passes("logger_collector_keeps_the_request_records");
+}
+
+#[test]
 fn test_client_enables_the_profiler_and_reads_typed_collectors() {
     assert_profiler_app_test_passes("test_client_enables_the_profiler_and_reads_typed_collectors");
 }

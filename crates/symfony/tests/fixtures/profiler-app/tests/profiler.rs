@@ -11,8 +11,10 @@ use symfony::axum::http::Method;
 use symfony::clock::{Clock, MockClock};
 use symfony::config::Environment;
 use symfony::container::Overrides;
-use symfony::profiler::{ExceptionData, Profiler, RequestData, RouterData, TimeData};
+use symfony::log::Monolog;
+use symfony::profiler::{ExceptionData, LogsData, Profiler, RequestData, RouterData, TimeData};
 use symfony::test::Client;
+use tracing_subscriber::layer::SubscriberExt;
 
 /// 2023-11-14T22:13:20Z.
 const FROZEN: u64 = 1_700_000_000;
@@ -221,7 +223,11 @@ async fn base_collectors_and_an_application_collector_fill_the_profile(client: C
         .await
         .assert_response_status_code_same(500);
     let profile = client.get_profile().await.unwrap();
-    let exception = profile.collector::<ExceptionData>().unwrap().exception.unwrap();
+    let exception = profile
+        .collector::<ExceptionData>()
+        .unwrap()
+        .exception
+        .unwrap();
     assert_eq!(exception.class, "profiler_app::Rejected");
     assert_eq!(exception.message, "the payment was rejected");
     let router = profile.collector::<RouterData>().unwrap();
@@ -267,6 +273,77 @@ async fn test_client_enables_the_profiler_and_reads_typed_collectors(client: Cli
     // Only the next request.
     let response = client.request(Method::GET, "/timed/3").await;
     assert!(response.headers().get("x-debug-token").is_none());
+}
+
+thread_local! {
+    /// The test thread's subscriber, installed by its app factory.
+    static LOGGING: std::cell::RefCell<Option<Box<dyn std::any::Any>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+static LOGGED: OnceLock<Booted> = OnceLock::new();
+
+fn logged_app() -> Router {
+    let dir = cache_dir("logged");
+    let vars = [
+        ("APP_DEBUG", "1"),
+        ("APP_CACHE_DIR", dir.to_str().unwrap()),
+        ("LOG_LEVEL", "error"),
+    ];
+    let kernel = kernel(&vars);
+    // No handler: nothing is written, the profiler keeps the records.
+    let (layer, guard) = kernel.log_layer(Monolog::new()).unwrap();
+    let default = tracing::subscriber::set_default(tracing_subscriber::registry().with(layer));
+    LOGGING.set(Some(Box::new((default, guard))));
+    let booted = Booted {
+        profiler: kernel.profiler().cloned(),
+        counting: kernel.container().get::<CountingCollector>(),
+    };
+    assert!(LOGGED.set(booted).is_ok());
+    kernel.router()
+}
+
+/// Criterion 2: the request's logs, with their channel, whatever
+/// `LOG_LEVEL` filters out of the handlers; nothing from outside the
+/// request.
+#[symfony::test(app = logged_app)]
+async fn logger_collector_keeps_the_request_records(client: Client) {
+    tracing::warn!("outside any request");
+    client
+        .request(Method::GET, "/logged")
+        .await
+        .assert_response_is_successful();
+    let logs = client
+        .get_profile()
+        .await
+        .unwrap()
+        .collector::<LogsData>()
+        .unwrap();
+
+    let seen: Vec<_> = logs
+        .logs
+        .iter()
+        .map(|record| {
+            (
+                record.level.as_str(),
+                record.channel.as_str(),
+                record.message.as_str(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        seen,
+        [
+            ("INFO", "app", "order received"),
+            ("WARN", "billing", "card about to expire"),
+        ]
+    );
+    assert_eq!(logs.logs[0].context["order"], 7);
+    assert_eq!(
+        logs.logs[0].timestamp,
+        UNIX_EPOCH + Duration::from_secs(FROZEN)
+    );
+    assert_eq!((logs.warning_count, logs.error_count), (1, 0));
 }
 
 fn console_app() -> Router {

@@ -52,8 +52,16 @@ pub async fn broken() -> Result<String, symfony::error::Error> {
     Err(Rejected.into())
 }
 
+/// Logs on two channels.
+#[route(GET, "/logged", name = "logged")]
+pub async fn logged() -> &'static str {
+    tracing::info!(order = 7, "order received");
+    tracing::warn!(channel = "billing", "card about to expire");
+    "logged"
+}
+
 pub fn routes() -> Routes<Arc<Container>> {
-    routes![timed, fail, broken]
+    routes![timed, fail, broken, logged]
 }
 
 /// A collector of the application: autoconfigured, the profiler needs no

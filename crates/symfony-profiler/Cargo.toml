@@ -15,11 +15,13 @@ symfony-console = { path = "../symfony-console" }
 symfony-container = { path = "../symfony-container" }
 symfony-error = { path = "../symfony-error" }
 symfony-http-kernel = { path = "../symfony-http-kernel" }
+symfony-log = { path = "../symfony-log" }
 symfony-routing = { path = "../symfony-routing" }
 symfony-stopwatch = { path = "../symfony-stopwatch" }
 thiserror.workspace = true
 tokio = { version = "1.54.1", default-features = false, features = ["io-std", "io-util", "rt", "sync"] }
 tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", default-features = false, features = ["registry", "std"] }
 uuid = { version = "1.26.1", features = ["v4"] }
 
 [build-dependencies]

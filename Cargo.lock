@@ -847,6 +847,7 @@ dependencies = [
  "symfony-container-codegen",
  "symfony-error",
  "symfony-http-kernel",
+ "symfony-log",
  "symfony-routing",
  "symfony-stopwatch",
  "thiserror",

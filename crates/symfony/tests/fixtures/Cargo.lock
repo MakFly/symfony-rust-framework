@@ -231,6 +231,8 @@ dependencies = [
  "serde",
  "serde_json",
  "symfony",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -812,11 +814,13 @@ dependencies = [
  "symfony-container-codegen",
  "symfony-error",
  "symfony-http-kernel",
+ "symfony-log",
  "symfony-routing",
  "symfony-stopwatch",
  "thiserror",
  "tokio",
  "tracing",
+ "tracing-subscriber",
  "uuid",
 ]
 

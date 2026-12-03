@@ -14,7 +14,9 @@
 //!   logged and never fails the request, whose response is already sent.
 //! - Base collectors, autoconfigured services: [`RequestDataCollector`]
 //!   (request and response), [`RouterDataCollector`] (matched route),
-//!   [`TimeDataCollector`] (the request's stopwatch events) and
+//!   [`TimeDataCollector`] (the request's stopwatch events),
+//!   [`LoggerDataCollector`] (the request's log records, kept by the
+//!   [`DebugLogLayer`] on the request's `symfony_log::request_span`) and
 //!   [`ExceptionDataCollector`] (the controller's error: the 500 problem
 //!   the error layer rendered, or the `kernel.exception` error). Another
 //!   crate adds
@@ -58,6 +60,7 @@ use symfony_stopwatch::StopwatchEvent;
 
 pub mod collectors;
 mod command;
+pub mod logs;
 mod profile;
 mod profiler;
 mod storage;
@@ -67,6 +70,7 @@ pub use collectors::{
     RouterData, RouterDataCollector, TimeData, TimeDataCollector, TimedEvent, TimedPeriod,
 };
 pub use command::DebugProfilerCommand;
+pub use logs::{DebugLogLayer, LogRecord, LoggerDataCollector, LogsData};
 pub use profile::{Profile, ProfileError, ProfileSummary};
 pub use profiler::{EnableProfiler, ProfileHandle, Profiler, ProfilerListener};
 pub use storage::{FileProfilerStorage, ProfilerStorage};

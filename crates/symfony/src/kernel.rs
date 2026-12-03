@@ -38,7 +38,9 @@ use tracing_subscriber::registry::LookupSpan;
 #[cfg(feature = "profiler")]
 use {
     std::path::PathBuf,
-    symfony_profiler::{DataCollectors, DebugProfilerCommand, FileProfilerStorage, Profiler},
+    symfony_profiler::{
+        DataCollectors, DebugLogLayer, DebugProfilerCommand, FileProfilerStorage, Profiler,
+    },
 };
 #[cfg(feature = "stopwatch")]
 use {
@@ -226,7 +228,9 @@ impl<C: AppContainer> Kernel<C> {
 
     /// The layer of `monolog`, filtered by `LOG_LEVEL`, timestamped by the
     /// container's `dyn Clock`, and the guard that flushes its outputs
-    /// when dropped.
+    /// when dropped. When the profiler runs (`profiler` feature, debug
+    /// mode), it also keeps each request's records from `debug` up for
+    /// the profile's `logger` collector, whatever `LOG_LEVEL` says.
     #[cfg(feature = "monolog")]
     pub fn log_layer<S>(
         &self,
@@ -242,6 +246,13 @@ impl<C: AppContainer> Kernel<C> {
                 .ok_or(VarError::NotPresent)
         })?;
         let clock: Arc<dyn Clock> = Provide::<dyn Clock>::provide(&*self.container);
+        #[cfg(feature = "profiler")]
+        if self.profiler.is_some() {
+            use tracing_subscriber::filter::LevelFilter;
+            let (layer, guard) = monolog.layer(filter, Arc::clone(&clock))?;
+            let debug = DebugLogLayer::new(clock).with_filter(LevelFilter::DEBUG);
+            return Ok((layer.and_then(debug).boxed(), guard));
+        }
         monolog.layer(filter, clock)
     }
 

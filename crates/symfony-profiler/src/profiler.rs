@@ -17,6 +17,7 @@ use symfony_http_kernel::{
 use symfony_stopwatch::{Stopwatch, StopwatchEvent};
 use tokio::sync::watch;
 
+use crate::logs::RequestLogs;
 use crate::storage::TOKEN_LEN;
 use crate::{Collect, DataCollector, Profile, ProfileSummary, ProfilerStorage};
 
@@ -237,6 +238,10 @@ impl Listener for ProfilerListener<KernelRequest> {
             let extensions = event.request_mut().extensions_mut();
             if !self.profiler.collect && extensions.get::<EnableProfiler>().is_none() {
                 return;
+            }
+            // Inside the request span: the records the debug logger keeps.
+            if let Some(logs) = RequestLogs::current() {
+                extensions.insert(logs);
             }
             extensions.insert(Pending(Arc::new(PendingState {
                 start_time: self.profiler.clock.now(),
