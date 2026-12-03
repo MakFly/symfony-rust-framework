@@ -1,0 +1,7 @@
+error: service `crate::Mailer` (symfony-log-fixture-undeclared-channel/src/lib.rs:10) logs to channel `billing`, which no `channels!` declares; declared channels: `app`, `mailer`
+ --> $OUT_DIR/container.rs:1:1
+  |
+1 | compile_error!("service `crate::Mailer` (symfony-log-fixture-undeclared-channel/src/lib.rs:10) logs to channel `billing`, which no `channels!` declares; declared channels: `app`, `mailer`");
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: could not compile `symfony-log-fixture-undeclared-channel` (lib) due to 1 previous error
