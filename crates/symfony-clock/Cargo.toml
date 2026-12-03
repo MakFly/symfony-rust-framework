@@ -3,9 +3,14 @@ name = "symfony-clock"
 version = "0.0.0"
 edition.workspace = true
 publish.workspace = true
+links = "symfony_clock"
 
 [dependencies]
+symfony-container = { path = "../symfony-container" }
 tokio = { version = "1.54.1", features = ["time"] }
+
+[build-dependencies]
+symfony-container-codegen = { path = "../symfony-container-codegen" }
 
 [dev-dependencies]
 tokio = { version = "1.54.1", features = ["macros", "rt", "time"] }

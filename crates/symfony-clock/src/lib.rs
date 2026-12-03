@@ -10,11 +10,18 @@
 //!   [`MockClock::modify`] move it forward at once, without waiting.
 //!
 //! Time is a `std::time::SystemTime`, in UTC; no date crate is involved.
+//!
+//! The crate exports its services to the container (DEV-SFR-78, US-1.0):
+//! [`NativeClock`] is a service and the implementation an `Arc<dyn Clock>`
+//! field receives. A test replaces it with a [`MockClock`] through the
+//! container's overrides.
 
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
+
+use symfony_container::{as_alias, service};
 
 /// Source of the current time.
 pub trait Clock: Send + Sync {
@@ -26,9 +33,11 @@ pub trait Clock: Send + Sync {
 }
 
 /// The system clock.
+#[service]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct NativeClock;
 
+#[as_alias]
 impl Clock for NativeClock {
     fn now(&self) -> SystemTime {
         SystemTime::now()
