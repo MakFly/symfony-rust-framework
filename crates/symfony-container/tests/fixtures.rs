@@ -233,6 +233,11 @@ fn unknown_parameter_fails() {
 }
 
 #[test]
+fn bundle_services_are_wired_without_registration() {
+    assert_app_test_passes("bundle", "bundle_services_are_wired_without_registration");
+}
+
+#[test]
 fn request_service_is_not_provided_by_the_container() {
     assert_frozen("request-service-from-container");
 }

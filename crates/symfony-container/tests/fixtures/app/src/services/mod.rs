@@ -1,3 +1,4 @@
+pub mod audit;
 pub mod export;
 pub mod mail;
 pub mod request;

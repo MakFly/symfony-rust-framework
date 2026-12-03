@@ -1,6 +1,8 @@
-//! A provider: its build script exports `Logger` and `Greeter` to the build
+//! A provider: its build script exports its services, traits and trait
+//! implementations (`Logger`, `Greeter`, `Handler`...) to the build
 //! scripts of the crates that depend on it.
 
+pub mod handler;
 pub mod log;
 
 pub mod greeting {

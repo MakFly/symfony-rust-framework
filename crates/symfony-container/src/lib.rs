@@ -76,6 +76,16 @@
 //! cannot be converted stops the startup with a [`symfony_config::ConfigError`]
 //! naming it. A parameter no `#[parameters]` struct declares does not compile.
 //!
+//! A bundle (a crate that provides services) declares `links = "<unique
+//! name>"` in its `Cargo.toml` and calls
+//! `symfony_container_codegen::export_services()` from its build script.
+//! Adding it to the application's `[dependencies]` is enough: its services,
+//! traits, tags, decorators and parameters join the application's container
+//! with no registration code. Only direct dependencies are discovered: a
+//! bundle that another bundle depends on must be listed by the application
+//! too. A bundle service named like an application service does not
+//! compile, and the error names both.
+//!
 //! ```ignore
 //! #[parameters]
 //! #[derive(Config)]
