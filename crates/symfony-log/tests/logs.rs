@@ -336,3 +336,29 @@ fn error_field_keeps_its_source_chain() {
         "cannot reach the database: connection refused"
     );
 }
+
+#[test]
+fn explicit_parent_under_a_scoped_arc_subscriber_logs_null_not_another_trace() {
+    // Documented limit: a scoped `Arc` subscriber hides the dispatch the
+    // explicit parent needs. The line must say "no trace", never TRACE_A.
+    let buffer = Buffer::default();
+    let subscriber = Registry::default()
+        .with(tracing_opentelemetry::layer())
+        .with(layer(
+            LogFormat::Json,
+            filter(|_| Ok("info".to_owned())).unwrap(),
+            buffer.clone(),
+        ));
+    tracing::subscriber::with_default(Arc::new(subscriber), || {
+        let span_b = request_span(TRACE_B);
+        let _entered = request_span(TRACE_A).entered();
+        tracing::info!("contextual event");
+        tracing::info!(parent: &span_b, "explicit parent event");
+    });
+    let lines = buffer.lines();
+    let events = parse(&lines);
+
+    assert_eq!(events.len(), 2, "{lines:?}");
+    assert_eq!(events[0]["trace_id"], TRACE_A);
+    assert_eq!(events[1].get("trace_id"), Some(&Value::Null));
+}

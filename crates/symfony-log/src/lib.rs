@@ -23,6 +23,16 @@
 //!   the trace. When there is no valid trace (no OpenTelemetry layer, an
 //!   event outside any span, `parent: None`), the key is still written, as
 //!   `null` in JSON and `-` in text. No id is invented.
+//! - Limit, explicit `parent:` only: reading another span's context needs the
+//!   subscriber's `Dispatch` (`tracing_opentelemetry::get_otel_context`; the
+//!   span data itself is private to that crate). The layer receives it when
+//!   the subscriber is installed directly (`set_global_default(subscriber)`,
+//!   `with_default(subscriber, ..)`, `Dispatch::new(subscriber)`).
+//!   `tracing-core` does not pass it through an `Arc` or `Box` wrapper; then
+//!   only a global default is reachable, and only while no scoped default
+//!   (`with_default`) exists in the process. Otherwise such an event logs
+//!   `trace_id: null`, never the id of the current span. Install the
+//!   subscriber unwrapped. Events without `parent:` are not affected.
 //! - A line holds `timestamp`, `level`, `target`, `trace_id` and the event's
 //!   own fields, nothing else. Span fields are never written, so an argument
 //!   captured by `#[tracing::instrument]` (a password, a token) does not leak
@@ -138,9 +148,11 @@ impl<W> LogLayer<W> {
         let context = if event.is_root() {
             return None;
         } else if let Some(parent) = event.parent() {
-            // Without a registered dispatch, fall back to the default one:
-            // the global subscriber, which is the one a `Box` or `Arc`
-            // wrapper hides from `on_register_dispatch`.
+            // Without a registered dispatch (an `Arc` or `Box` wrapper hides
+            // `on_register_dispatch`), fall back to the default one. That is
+            // the global subscriber only while no scoped default exists;
+            // otherwise it is `Dispatch::none()` and the id is `null` (see the
+            // limit in the crate docs).
             let dispatch = match self.dispatch.get().and_then(WeakDispatch::upgrade) {
                 Some(dispatch) => dispatch,
                 None => tracing::dispatcher::get_default(Dispatch::clone),
