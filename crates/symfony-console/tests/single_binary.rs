@@ -178,6 +178,76 @@ fn a_failing_command_never_prints_its_error() {
     });
 }
 
+/// libtest options that take a value: the next argument, unless written
+/// `--option=value`.
+const OPTIONS_WITH_VALUE: &[&str] = &[
+    "--color",
+    "--format",
+    "--logfile",
+    "--shuffle-seed",
+    "--skip",
+    "--test-threads",
+    "-Z",
+];
+
+/// Which tests the libtest arguments select: name filters, `--skip` and
+/// `--exact` are honoured, every other option is ignored with its value.
+#[derive(Debug, Default, PartialEq)]
+struct Selection {
+    filters: Vec<String>,
+    skips: Vec<String>,
+    exact: bool,
+}
+
+impl Selection {
+    fn parse(args: impl IntoIterator<Item = String>) -> Self {
+        let mut selection = Self::default();
+        let mut args = args.into_iter();
+        while let Some(arg) = args.next() {
+            if OPTIONS_WITH_VALUE.contains(&arg.as_str()) {
+                let value = args.next();
+                if arg == "--skip" {
+                    selection.skips.extend(value);
+                }
+            } else if let Some(skip) = arg.strip_prefix("--skip=") {
+                selection.skips.push(skip.to_owned());
+            } else if arg == "--exact" {
+                selection.exact = true;
+            } else if !arg.starts_with('-') {
+                selection.filters.push(arg);
+            }
+        }
+        selection
+    }
+
+    fn selects(&self, name: &str) -> bool {
+        let matches = |pattern: &String| {
+            if self.exact {
+                name == pattern
+            } else {
+                name.contains(pattern.as_str())
+            }
+        };
+        (self.filters.is_empty() || self.filters.iter().any(matches))
+            && !self.skips.iter().any(matches)
+    }
+}
+
+fn the_runner_reads_libtest_options() {
+    let parse = |args: &[&str]| Selection::parse(args.iter().map(|arg| arg.to_string()));
+    let serve = "serve_keeps_running_when_stdout_is_closed";
+
+    let threads = parse(&["--test-threads", "1", "--nocapture"]);
+    assert_eq!(threads, Selection::default());
+    assert!(threads.selects(serve));
+    assert!(parse(&["--test-threads=1", "serve"]).selects(serve));
+    assert!(!parse(&["--test-threads", "1", "fail"]).selects(serve));
+    assert!(!parse(&["--skip", "serve"]).selects(serve));
+    assert!(!parse(&["--skip=serve"]).selects(serve));
+    assert!(!parse(&["--exact", "serve"]).selects(serve));
+    assert!(parse(&["--exact", serve]).selects(serve));
+}
+
 fn main() -> ExitCode {
     if std::env::var_os(FIXTURE_ENV).is_some() {
         return fixture();
@@ -197,15 +267,15 @@ fn main() -> ExitCode {
             "a_failing_command_never_prints_its_error",
             a_failing_command_never_prints_its_error,
         ),
+        (
+            "the_runner_reads_libtest_options",
+            the_runner_reads_libtest_options,
+        ),
     ];
-    // Positional arguments filter by substring, like libtest; flags are ignored.
-    let filters: Vec<String> = std::env::args()
-        .skip(1)
-        .filter(|arg| !arg.starts_with('-'))
-        .collect();
+    let selection = Selection::parse(std::env::args().skip(1));
     let selected: Vec<_> = tests
         .iter()
-        .filter(|(name, _)| filters.is_empty() || filters.iter().any(|f| name.contains(f.as_str())))
+        .filter(|(name, _)| selection.selects(name))
         .collect();
     println!("\nrunning {} tests", selected.len());
     let mut failed = 0;
