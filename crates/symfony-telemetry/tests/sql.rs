@@ -2,7 +2,7 @@
 
 mod common;
 
-use std::future::ready;
+use std::future::{Future, ready};
 
 use common::Recorder;
 use symfony_telemetry::sql::{sql_span, trace_query};
@@ -108,4 +108,15 @@ fn operation_name_skips_nested_comments() {
 #[test]
 fn trace_query_future_does_not_expose_parameters() {
     trybuild::TestCases::new().compile_fail("tests/ui/trace_query_not_debug.rs");
+}
+
+/// Compiles only if the future does not borrow `statement`.
+fn delete_by_table(table: &str) -> impl Future<Output = ()> + use<> {
+    let statement = format!("DELETE FROM {table}");
+    trace_query("sqlite", &statement, (), |()| ready(()))
+}
+
+#[tokio::test]
+async fn trace_query_future_outlives_a_local_statement() {
+    delete_by_table("sessions").await;
 }

@@ -29,13 +29,14 @@ pub fn sql_span(system: &'static str, statement: &str) -> Span {
 /// Runs `run(params)` inside [`sql_span`]: the driver call that binds
 /// `params` to `statement`, both its synchronous part and its future. The
 /// span sees the statement, not `params`. The returned future is opaque,
-/// so `Debug` cannot print the values it holds.
+/// so `Debug` cannot print the values it holds. It does not borrow
+/// `statement` (`use<..>` leaves its lifetime out).
 pub fn trace_query<P, F, Fut>(
     system: &'static str,
     statement: &str,
     params: P,
     run: F,
-) -> impl Future<Output = Fut::Output>
+) -> impl Future<Output = Fut::Output> + use<P, F, Fut>
 where
     F: FnOnce(P) -> Fut,
     Fut: Future,
