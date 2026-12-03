@@ -489,6 +489,12 @@ async fn unhandled_problem_is_readable_in_debug_mode_only() {
     let panicked = send(app(true), "GET", "/panic").await;
     let problem = Problem::unhandled(panicked.extensions()).expect("a panic too");
     assert_eq!(problem.detail(), Some("index out of bounds in invoice 7"));
+    assert!(problem.is_panic());
+    assert!(
+        !Problem::unhandled(response.extensions())
+            .unwrap()
+            .is_panic()
+    );
 
     for uri in ["/error", "/panic"] {
         let response = send(app(false), "GET", uri).await;
