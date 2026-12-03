@@ -21,6 +21,10 @@
 //! }
 //! ```
 //!
+//! With the `profiler` feature (DEV-SFR-81), [`Client::enable_profiler`]
+//! profiles the next request, and [`Client::get_profile`] returns the last
+//! response's profile, as Symfony's `enableProfiler()` and `getProfile()`.
+//!
 //! Not provided yet: `login_user(&user)`, which needs the security component
 //! (US-5.x, milestone M3).
 
@@ -53,6 +57,18 @@ const BODY_PREVIEW: usize = 256;
 pub struct Client {
     service: BoxCloneSyncService<Request<Body>, Response<Body>, Infallible>,
     follow_redirects: bool,
+    #[cfg(feature = "profiler")]
+    profiler: std::sync::Mutex<Profiling>,
+}
+
+/// The client's profiler state.
+#[cfg(feature = "profiler")]
+#[derive(Default)]
+struct Profiling {
+    /// Whether the next request asks to be profiled.
+    enabled: bool,
+    /// The last response's profile.
+    last: Option<symfony_profiler::ProfileHandle>,
 }
 
 impl Client {
@@ -72,7 +88,30 @@ impl Client {
         Self {
             service: BoxCloneSyncService::new(service),
             follow_redirects: false,
+            #[cfg(feature = "profiler")]
+            profiler: std::sync::Mutex::default(),
         }
+    }
+
+    /// Profiles the next request, even where the profiler does not collect
+    /// by default (the `test` environment). Needs the profiler in the
+    /// application: debug mode and the `profiler` feature.
+    #[cfg(feature = "profiler")]
+    pub fn enable_profiler(&self) {
+        self.profiling().enabled = true;
+    }
+
+    /// The profile of the last response, once its request is over; `None`
+    /// when that request was not profiled.
+    #[cfg(feature = "profiler")]
+    pub async fn get_profile(&self) -> Option<symfony_profiler::Profile> {
+        let handle = self.profiling().last.clone()?;
+        handle.profile().await
+    }
+
+    #[cfg(feature = "profiler")]
+    fn profiling(&self) -> std::sync::MutexGuard<'_, Profiling> {
+        self.profiler.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Follows `3xx` responses that carry a `Location` header when `true`.
@@ -158,10 +197,26 @@ impl Client {
     }
 
     async fn call(&self, request: Request<Body>) -> Response<Body> {
-        match self.service.clone().oneshot(request).await {
+        #[cfg(feature = "profiler")]
+        let mut request = request;
+        #[cfg(feature = "profiler")]
+        if std::mem::take(&mut self.profiling().enabled) {
+            request
+                .extensions_mut()
+                .insert(symfony_profiler::EnableProfiler);
+        }
+        let response = match self.service.clone().oneshot(request).await {
             Ok(response) => response,
             Err(never) => match never {},
+        };
+        #[cfg(feature = "profiler")]
+        {
+            self.profiling().last = response
+                .extensions()
+                .get::<symfony_profiler::ProfileHandle>()
+                .cloned();
         }
+        response
     }
 }
 
