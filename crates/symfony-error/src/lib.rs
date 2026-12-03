@@ -37,6 +37,11 @@
 //!   a panic on another thread during the swap gets the default hook.
 //! - The `{{ value }}` violation parameter (the rejected input) is never
 //!   serialized.
+//! - [`Problem::unhandled`]: the full 500 problem a [`ProblemLayer`]
+//!   rendered in debug mode, read from the response's extensions (what the
+//!   profiler's exception collector shows). It is `None` on every response
+//!   rendered outside debug mode, so `detail`, `class` and `trace` never
+//!   become reachable from a production response.
 //! - [`empty_errors_as_problem`]: opt-in, renders axum's body-less 404 and
 //!   405 responses as problems.
 
@@ -52,7 +57,7 @@ use std::sync::Once;
 use std::task::{Context, Poll, ready};
 
 use axum::body::{Body, HttpBody};
-use axum::http::{HeaderValue, Request, StatusCode, header};
+use axum::http::{Extensions, HeaderValue, Request, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde::{Serialize, Serializer};
 use tower::{BoxError, Layer, Service};
@@ -153,7 +158,44 @@ impl Problem {
     pub fn status(&self) -> StatusCode {
         self.status
     }
+
+    pub fn type_(&self) -> &str {
+        &self.type_
+    }
+
+    pub fn title(&self) -> &str {
+        &self.title
+    }
+
+    pub fn detail(&self) -> Option<&str> {
+        self.detail.as_deref()
+    }
+
+    /// The error's Rust type, for an unhandled error.
+    pub fn class(&self) -> Option<&'static str> {
+        self.class
+    }
+
+    /// The messages of the error's sources, or a panic's location.
+    pub fn trace(&self) -> Option<&[String]> {
+        self.trace.as_deref()
+    }
+
+    /// The full 500 problem of an unhandled error or a panic, as a
+    /// [`ProblemLayer`] in debug mode rendered it into the response whose
+    /// `extensions` these are. `None` for any other response, and for every
+    /// response rendered outside debug mode.
+    pub fn unhandled(extensions: &Extensions) -> Option<&Problem> {
+        extensions
+            .get::<RenderedProblem>()
+            .map(|RenderedProblem(problem)| problem)
+    }
 }
+
+/// The problem [`ProblemLayer`] rendered in debug mode, read by
+/// [`Problem::unhandled`]. Only `finish` inserts it, with `debug` on.
+#[derive(Clone)]
+struct RenderedProblem(Problem);
 
 impl Problem {
     /// Renders this problem as is, `detail` and debug fields included.
@@ -418,7 +460,9 @@ fn finish(response: Response, debug: bool) -> Response {
     if let (Some(id), Some(detail)) = (id, &problem.detail) {
         tracing::error!(error.id = %id, error.detail = %detail, "unhandled error detail");
     }
-    with_problem_body(response, &problem)
+    let mut response = with_problem_body(response, &problem);
+    response.extensions_mut().insert(RenderedProblem(problem));
+    response
 }
 
 /// Replaces the body with the problem's JSON, keeping status, headers and
