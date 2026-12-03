@@ -123,9 +123,6 @@ fn misuse_returns_symfony_errors() {
     );
     let error = stopwatch.stop_section("none").unwrap_err();
     assert_eq!(error.to_string(), "There is no started section to stop.");
-
-    stopwatch.reset();
-    assert!(stopwatch.get_event("foo").is_err());
 }
 
 /// Criterion 2: time is read through the clock, so a MockClock gives exact
@@ -164,4 +161,37 @@ fn the_clock_gives_exact_durations_without_waiting() {
         let event = stopwatch.get_event(&format!("task-{task}")).unwrap();
         assert_eq!(event.duration(), Duration::ZERO);
     }
+}
+
+/// Concurrent requests share one stopwatch: each scope has its own open
+/// sections, so interleaved sections never nest into each other.
+#[tokio::test]
+async fn scopes_keep_concurrent_sections_apart() {
+    let (clock, stopwatch) = stopwatch();
+    let (a_opened, b_opened) = (tokio::sync::Notify::new(), tokio::sync::Notify::new());
+    let a = stopwatch.scope(async {
+        stopwatch.open_section(None).unwrap();
+        stopwatch.start("a", None);
+        a_opened.notify_one();
+        b_opened.notified().await;
+        stopwatch.stop("a").unwrap();
+        stopwatch.stop_section("a").unwrap();
+    });
+    let b = stopwatch.scope(async {
+        a_opened.notified().await;
+        stopwatch.open_section(None).unwrap();
+        clock.modify(Modify::Add(ms(2)));
+        stopwatch.start("b", None);
+        b_opened.notify_one();
+        stopwatch.stop("b").unwrap();
+        stopwatch.stop_section("b").unwrap();
+    });
+    tokio::join!(a, b);
+
+    assert_eq!(names(&stopwatch.section_events("a")), ["__section__", "a"]);
+    assert_eq!(names(&stopwatch.section_events("b")), ["__section__", "b"]);
+    // Both sections are children of the root, outside the scopes too.
+    let child = stopwatch.get_event("__section__.child").unwrap();
+    assert_eq!(child.periods().len(), 2);
+    assert!(!child.is_started());
 }

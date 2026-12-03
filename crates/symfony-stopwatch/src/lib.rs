@@ -31,8 +31,17 @@
 //! Every method takes `&self`: a [`Stopwatch`] is `Send + Sync` and can be
 //! shared behind an `Arc` by concurrent tasks. A [`StopwatchEvent`] is a
 //! cheap handle to the live event, like the object Symfony returns.
+//!
+//! PHP serves one request per process, so Symfony keeps one stack of open
+//! sections. Here one stopwatch serves concurrent requests:
+//! [`Stopwatch::scope`] gives a future its own stack, and the HTTP kernel
+//! runs each request in one, so the section a request opens is never the
+//! current section of another. Stopped sections stay until the process
+//! ends: in debug mode, each request keeps its section.
 
 use std::fmt;
+use std::future::Future;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime};
 
@@ -266,31 +275,39 @@ impl Section {
 struct State {
     /// Every section ever opened; index 0 is the root.
     sections: Vec<Section>,
-    /// Open sections, root first.
+    /// Open sections outside any [`Stopwatch::scope`], root first.
     active: Vec<usize>,
     /// Stopped sections by id, in the order they were first stopped.
     stopped: Vec<(String, usize)>,
+}
+
+/// Index of the root section.
+const ROOT: usize = 0;
+
+/// The open sections of one stack, root first.
+type Stack = Vec<usize>;
+
+fn current(stack: &Stack) -> usize {
+    *stack.last().expect("the root section is always open")
 }
 
 impl State {
     fn new() -> Self {
         Self {
             sections: vec![Section::new(None)],
-            active: vec![0],
+            active: vec![ROOT],
             stopped: Vec::new(),
         }
     }
 
-    fn current(&self) -> usize {
-        *self
-            .active
-            .last()
-            .expect("the root section is always active")
-    }
-
-    fn start(&mut self, clock: &Arc<dyn Clock>, name: &str, category: &str) -> StopwatchEvent {
-        let current = self.current();
-        let section = &mut self.sections[current];
+    fn start(
+        &mut self,
+        stack: &Stack,
+        clock: &Arc<dyn Clock>,
+        name: &str,
+        category: &str,
+    ) -> StopwatchEvent {
+        let section = &mut self.sections[current(stack)];
         if section.event(name).is_none() {
             let origin = section.origin.unwrap_or_else(|| clock.now());
             let event = StopwatchEvent::new(clock.clone(), origin, name, category);
@@ -301,8 +318,8 @@ impl State {
         event
     }
 
-    fn stop(&self, name: &str) -> Result<StopwatchEvent, StopwatchError> {
-        let event = self.sections[self.current()]
+    fn stop(&self, stack: &Stack, name: &str) -> Result<StopwatchEvent, StopwatchError> {
+        let event = self.sections[current(stack)]
             .event(name)
             .ok_or_else(|| StopwatchError::EventNotStarted(name.to_owned()))?;
         event.stop()?;
@@ -310,8 +327,18 @@ impl State {
     }
 }
 
+tokio::task_local! {
+    /// The section stacks of the stopwatches scoped around the running task,
+    /// by stopwatch id.
+    static SCOPES: Vec<(u64, Arc<Mutex<Stack>>)>;
+}
+
+/// Gives each [`Stopwatch`] its id in [`SCOPES`].
+static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+
 /// Times named events, grouped in sections. See the crate documentation.
 pub struct Stopwatch {
+    id: u64,
     clock: Arc<dyn Clock>,
     state: Mutex<State>,
 }
@@ -320,6 +347,7 @@ impl Stopwatch {
     /// A stopwatch that reads the time from `clock`.
     pub fn new(clock: Arc<dyn Clock>) -> Self {
         Self {
+            id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             clock,
             state: Mutex::new(State::new()),
         }
@@ -329,87 +357,132 @@ impl Stopwatch {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Runs `f` on the state and the open sections of the running scope,
+    /// else the ones outside any scope.
+    fn with_stack<R>(&self, f: impl FnOnce(&mut State, &mut Stack) -> R) -> R {
+        let mut state = self.lock();
+        let scoped = SCOPES
+            .try_with(|scopes| {
+                scopes
+                    .iter()
+                    .find(|(id, _)| *id == self.id)
+                    .map(|(_, stack)| Arc::clone(stack))
+            })
+            .ok()
+            .flatten();
+        match scoped {
+            Some(stack) => f(
+                &mut state,
+                &mut stack.lock().unwrap_or_else(|e| e.into_inner()),
+            ),
+            None => {
+                let mut stack = std::mem::take(&mut state.active);
+                let result = f(&mut state, &mut stack);
+                state.active = stack;
+                result
+            }
+        }
+    }
+
+    /// Runs `future` with sections of its own: inside it, this stopwatch
+    /// starts from the root section, and the sections it opens are not the
+    /// current section of code outside it. The kernel runs each request in
+    /// a scope, so concurrent requests each get their section, and the
+    /// events a handler starts land in its request's section. Tasks the
+    /// future spawns are outside the scope. Events and stopped sections are
+    /// shared by every scope.
+    pub fn scope<F: Future>(&self, future: F) -> impl Future<Output = F::Output> {
+        let mut scopes = SCOPES.try_with(Clone::clone).unwrap_or_default();
+        scopes.retain(|(id, _)| *id != self.id);
+        scopes.push((self.id, Arc::new(Mutex::new(vec![ROOT]))));
+        SCOPES.scope(scopes, future)
+    }
+
     /// Starts a period of `name` in the current section, creating the event
     /// on first use. `category` is kept from the first start; `None` means
     /// `"default"`.
     pub fn start<'a>(&self, name: &str, category: impl Into<Option<&'a str>>) -> StopwatchEvent {
         let category = category.into().unwrap_or(DEFAULT_CATEGORY);
-        self.lock().start(&self.clock, name, category)
+        self.with_stack(|state, stack| state.start(stack, &self.clock, name, category))
     }
 
     /// Whether `name` has a running period in the current section.
     pub fn is_started(&self, name: &str) -> bool {
-        let state = self.lock();
-        state.sections[state.current()]
-            .event(name)
-            .is_some_and(StopwatchEvent::is_started)
+        self.with_stack(|state, stack| {
+            state.sections[current(stack)]
+                .event(name)
+                .is_some_and(StopwatchEvent::is_started)
+        })
     }
 
     /// Ends the latest running period of `name` in the current section.
     pub fn stop(&self, name: &str) -> Result<StopwatchEvent, StopwatchError> {
-        self.lock().stop(name)
+        self.with_stack(|state, stack| state.stop(stack, name))
     }
 
     /// Ends the latest running period of `name` and starts a new one.
     pub fn lap(&self, name: &str) -> Result<StopwatchEvent, StopwatchError> {
-        let event = self.lock().stop(name)?;
+        let event = self.stop(name)?;
         event.start();
         Ok(event)
     }
 
     /// The event `name` of the current section.
     pub fn get_event(&self, name: &str) -> Result<StopwatchEvent, StopwatchError> {
-        let state = self.lock();
-        state.sections[state.current()]
-            .event(name)
-            .cloned()
-            .ok_or_else(|| StopwatchError::EventNotKnown(name.to_owned()))
+        self.with_stack(|state, stack| {
+            state.sections[current(stack)]
+                .event(name)
+                .cloned()
+                .ok_or_else(|| StopwatchError::EventNotKnown(name.to_owned()))
+        })
     }
 
     /// Opens a child of the current section. `None` opens a new one, named
     /// by [`Stopwatch::stop_section`]; `Some(id)` reopens the child stopped
     /// under `id`, and its events go on where they were.
     pub fn open_section(&self, id: Option<&str>) -> Result<(), StopwatchError> {
-        let mut state = self.lock();
-        let current = state.current();
-        let existing = match id {
-            Some(id) => Some(
-                state.sections[current]
-                    .children
-                    .iter()
-                    .copied()
-                    .find(|&child| state.sections[child].id.as_deref() == Some(id))
-                    .ok_or_else(|| StopwatchError::SectionAtOtherLevel(id.to_owned()))?,
-            ),
-            None => None,
-        };
-        state.start(&self.clock, SECTION_CHILD_EVENT, "section");
-        let child = existing.unwrap_or_else(|| {
-            state.sections.push(Section::new(Some(self.clock.now())));
-            let child = state.sections.len() - 1;
-            state.sections[current].children.push(child);
-            child
-        });
-        state.active.push(child);
-        state.start(&self.clock, SECTION_EVENT, DEFAULT_CATEGORY);
-        Ok(())
+        self.with_stack(|state, stack| {
+            let parent = current(stack);
+            let existing = match id {
+                Some(id) => Some(
+                    state.sections[parent]
+                        .children
+                        .iter()
+                        .copied()
+                        .find(|&child| state.sections[child].id.as_deref() == Some(id))
+                        .ok_or_else(|| StopwatchError::SectionAtOtherLevel(id.to_owned()))?,
+                ),
+                None => None,
+            };
+            state.start(stack, &self.clock, SECTION_CHILD_EVENT, "section");
+            let child = existing.unwrap_or_else(|| {
+                state.sections.push(Section::new(Some(self.clock.now())));
+                let child = state.sections.len() - 1;
+                state.sections[parent].children.push(child);
+                child
+            });
+            stack.push(child);
+            state.start(stack, &self.clock, SECTION_EVENT, DEFAULT_CATEGORY);
+            Ok(())
+        })
     }
 
     /// Stops the current section and names it `id`.
     pub fn stop_section(&self, id: &str) -> Result<(), StopwatchError> {
-        let mut state = self.lock();
-        if state.active.len() == 1 {
-            return Err(StopwatchError::NoStartedSection);
-        }
-        state.stop(SECTION_EVENT)?;
-        let section = state.active.pop().expect("checked above");
-        state.sections[section].id = Some(id.to_owned());
-        match state.stopped.iter_mut().find(|(stopped, _)| stopped == id) {
-            Some(entry) => entry.1 = section,
-            None => state.stopped.push((id.to_owned(), section)),
-        }
-        state.stop(SECTION_CHILD_EVENT)?;
-        Ok(())
+        self.with_stack(|state, stack| {
+            if stack.len() == 1 {
+                return Err(StopwatchError::NoStartedSection);
+            }
+            state.stop(stack, SECTION_EVENT)?;
+            let section = stack.pop().expect("checked above");
+            state.sections[section].id = Some(id.to_owned());
+            match state.stopped.iter_mut().find(|(stopped, _)| stopped == id) {
+                Some(entry) => entry.1 = section,
+                None => state.stopped.push((id.to_owned(), section)),
+            }
+            state.stop(stack, SECTION_CHILD_EVENT)?;
+            Ok(())
+        })
     }
 
     /// The events of the section stopped under `id`, in start order; empty
@@ -422,11 +495,6 @@ impl Stopwatch {
             .find(|(stopped, _)| stopped == id)
             .map(|&(_, section)| state.sections[section].events.clone())
             .unwrap_or_default()
-    }
-
-    /// Forgets every event and section, as at construction.
-    pub fn reset(&self) {
-        *self.lock() = State::new();
     }
 }
 

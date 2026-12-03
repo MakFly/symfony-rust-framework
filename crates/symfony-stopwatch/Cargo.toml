@@ -7,3 +7,7 @@ publish.workspace = true
 [dependencies]
 symfony-clock = { path = "../symfony-clock" }
 thiserror.workspace = true
+tokio = { version = "1.54.1", default-features = false, features = ["rt"] }
+
+[dev-dependencies]
+tokio = { version = "1.54.1", features = ["macros", "rt", "sync"] }
