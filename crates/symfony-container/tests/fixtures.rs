@@ -108,15 +108,25 @@ fn normalize(target: &str, stderr: &str) -> String {
         .collect()
 }
 
+/// Compares the fixture's stderr with its `expected.stderr`; with
+/// `SYMFONY_FIXTURES_BLESS=1` (exactly), writes the stderr there instead.
+/// Any other value compares, so `SYMFONY_FIXTURES_BLESS=0` cannot accept a
+/// wrong diagnostic.
 fn assert_frozen(fixture: &str) {
     let _lock = lock();
-    let expected = fs::read_to_string(fixtures().join(fixture).join("expected.stderr"))
-        .expect("read expected.stderr");
-    assert_eq!(check_fails(SHARED, fixture), expected);
+    let path = fixtures().join(fixture).join("expected.stderr");
+    let actual = check_fails(SHARED, fixture);
+    if std::env::var_os("SYMFONY_FIXTURES_BLESS").is_some_and(|value| value == "1") {
+        fs::write(&path, actual).expect("write expected.stderr");
+        return;
+    }
+    let expected = fs::read_to_string(path).expect("read expected.stderr");
+    assert_eq!(actual, expected);
 }
 
-/// Runs one test of the fixture app, which builds a real container.
-fn assert_app_test_passes(test: &str) {
+/// Runs one test of the fixture app's test target `file`, which builds a
+/// real container.
+fn assert_app_test_passes(file: &str, test: &str) {
     let _lock = lock();
     let output = cargo(
         SHARED,
@@ -125,7 +135,7 @@ fn assert_app_test_passes(test: &str) {
             "-p",
             "symfony-container-fixture-app",
             "--test",
-            "scopes",
+            file,
         ],
         &["--exact", test],
     );
@@ -149,17 +159,110 @@ fn cycle_fails_with_its_path() {
 
 #[test]
 fn services_are_shared_by_default() {
-    assert_app_test_passes("services_are_shared_by_default");
+    assert_app_test_passes("scopes", "services_are_shared_by_default");
 }
 
 #[test]
 fn request_scoped_service_is_built_once_per_scope() {
-    assert_app_test_passes("request_scoped_service_is_built_once_per_scope");
+    assert_app_test_passes("scopes", "request_scoped_service_is_built_once_per_scope");
 }
 
 #[test]
 fn trait_object_is_resolved_by_get() {
-    assert_app_test_passes("trait_object_is_resolved_by_get");
+    assert_app_test_passes("scopes", "trait_object_is_resolved_by_get");
+}
+
+#[test]
+fn trait_argument_receives_the_as_alias_implementation() {
+    assert_app_test_passes(
+        "aliases",
+        "trait_argument_receives_the_as_alias_implementation",
+    );
+}
+
+#[test]
+fn two_implementations_without_as_alias_fail_and_list_both() {
+    assert_frozen("ambiguous-alias");
+}
+
+#[test]
+fn tagged_collection_holds_tagged_services_by_descending_priority() {
+    assert_app_test_passes(
+        "tags",
+        "tagged_collection_holds_tagged_services_by_descending_priority",
+    );
+}
+
+#[test]
+fn tag_without_service_is_an_empty_collection() {
+    assert_app_test_passes("tags", "tag_without_service_is_an_empty_collection");
+}
+
+#[test]
+fn decorator_receives_the_original_and_replaces_it_everywhere() {
+    assert_app_test_passes(
+        "decorators",
+        "decorator_receives_the_original_and_replaces_it_everywhere",
+    );
+}
+
+#[test]
+fn decorators_stack_by_priority() {
+    assert_app_test_passes("decorators", "decorators_stack_by_priority");
+}
+
+#[test]
+fn tagged_collection_holds_the_decorated_service() {
+    assert_app_test_passes(
+        "decorators",
+        "tagged_collection_holds_the_decorated_service",
+    );
+}
+
+#[test]
+fn decorating_a_missing_service_fails() {
+    assert_frozen("decorates-missing");
+}
+
+#[test]
+fn values_are_converted_to_the_argument_type() {
+    assert_app_test_passes("autowire", "values_are_converted_to_the_argument_type");
+}
+
+#[test]
+fn impossible_conversion_stops_startup_and_names_the_variable() {
+    assert_app_test_passes(
+        "autowire",
+        "impossible_conversion_stops_startup_and_names_the_variable",
+    );
+}
+
+#[test]
+fn unknown_parameter_fails() {
+    assert_frozen("unknown-parameter");
+}
+
+#[test]
+fn parameter_declared_twice_fails_and_names_both() {
+    assert_frozen("duplicate-parameter");
+}
+
+#[test]
+fn bundle_services_are_wired_without_registration() {
+    assert_app_test_passes("bundle", "bundle_services_are_wired_without_registration");
+}
+
+#[test]
+fn definitions_describe_type_scope_tags_aliases_and_decorators() {
+    assert_app_test_passes(
+        "debug",
+        "definitions_describe_type_scope_tags_aliases_and_decorators",
+    );
+}
+
+#[test]
+fn bundle_services_appear_in_debug_container() {
+    assert_app_test_passes("debug", "bundle_services_appear_in_debug_container");
 }
 
 #[test]

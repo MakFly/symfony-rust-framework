@@ -5,6 +5,7 @@ edition = "2024"
 publish = false
 
 [dependencies]
+symfony-config.workspace = true
 symfony-container.workspace = true
 symfony-container-fixture-bundle.workspace = true
 

@@ -1,11 +1,15 @@
-//! Build-script side of the container: service discovery and graph checks (US-3.1, DEV-SFR-13).
+//! Build-script side of the container: service discovery and graph checks, trait aliases, tags, decorators, autowired values, bundles, service metadata (US-3.1 to US-3.7, DEV-SFR-13 to DEV-SFR-19).
 //!
 //! Discovery uses Cargo `links` metadata (decision of the US-3.0 spike,
 //! DEV-SFR-12):
 //! - a provider crate (framework component, bundle) declares
 //!   `links = "<unique name>"` and calls [`export_services`] from its build
-//!   script. It scans its own sources for `#[service]` structs, writes a
-//!   manifest in `OUT_DIR` and prints `cargo::metadata=services=<path>`,
+//!   script. It scans its own sources for `#[service]` structs (and their
+//!   `#[decorates]` and `#[autowire]` fields), `#[parameters]` structs, trait
+//!   declarations (and their `#[autoconfigure_tag]`) and
+//!   `impl Trait for Type` blocks (and their `#[as_alias]` and `#[tag]`),
+//!   writes a manifest in
+//!   `OUT_DIR` and prints `cargo::metadata=services=<path>`,
 //!   `package=<package>` and `crate=<library name>`;
 //! - Cargo hands those values to the build script of every direct dependent
 //!   as `DEP_<LINKS>_SERVICES`, `DEP_<LINKS>_PACKAGE` and `DEP_<LINKS>_CRATE`.
@@ -17,11 +21,17 @@
 //! An invalid declaration or build environment stops the build script with
 //! `cargo::error=`; an invalid graph (a dependency nobody provides, a cycle,
 //! two services with the same name, a shared service depending on a
-//! request-scoped one) becomes a `compile_error!` in the generated container.
+//! request-scoped one, an `Arc<dyn Trait>` field with no implementation or
+//! several and none marked `#[as_alias]`, a `#[decorates]` of a trait no
+//! service implements, a parameter no `#[parameters]` struct declares or
+//! that two declare) becomes a `compile_error!` in the generated container.
 //!
-//! The generated code defines `Container` (shared services, built once) and
+//! The generated code defines `Container` (shared services, built once by
+//! `Container::build(&Environment)`, which first reads the parameters and
+//! every `#[autowire(env = ...)]` value, request-scoped ones included) and
 //! `RequestScope` (request-scoped services, built at most once per scope),
-//! both looked up by type through `symfony_container::Provide<T>`.
+//! both looked up by type through `symfony_container::Provide<T>`, and
+//! `Container::definitions()`, the metadata `debug:container` lists.
 //!
 //! Limits:
 //! - the scanner starts at `src/lib.rs` (or `src/main.rs` when there is no
@@ -40,7 +50,13 @@
 //!   build script cannot resolve `use` paths in general. `use ... as Alias`
 //!   in the service's own module (and `use self::Alias as Other`) applies to
 //!   a bare type name, and `Arc<Self>` is followed; a `type` alias is not.
-//!   Two services with the same name are rejected;
+//!   Two services with the same name are rejected. Traits and the two sides
+//!   of `impl Trait for Type` are matched the same way, and the generated
+//!   code names a trait by its module path, so a trait used as
+//!   `Arc<dyn Trait>`, `Tagged<dyn Trait>` or with `#[as_alias]` must be
+//!   reachable from its crate root like a service. A tag is the name of a
+//!   trait, so `Tagged<dyn Trait>` on a trait that is not declared is an
+//!   error rather than an empty collection;
 //! - every scanned file is watched as written and resolved, so editing a
 //!   file or a symlink on its way reruns the build script. Cargo compares
 //!   modification times: pointing a symlink at a file older than the last
@@ -74,11 +90,15 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::{env, fs};
 
-pub use declaration::{Scope, parse_service_args, service_dependencies};
+pub use declaration::{
+    FieldKind, Scope, ServiceField, parameter_names, parse_as_alias_args,
+    parse_autoconfigure_tag_args, parse_decorates_args, parse_parameters_args, parse_service_args,
+    parse_tag_args, service_fields,
+};
 
 use cargo_toml::Document;
 use cfg::Cfg;
-use scan::ServiceInfo;
+use scan::{Declarations, Dependency, ImplInfo, ParametersInfo, ServiceInfo, TraitInfo};
 
 /// Called by a provider crate's build script: exports its services to the
 /// build scripts of the crates that depend on it.
@@ -120,20 +140,9 @@ fn try_export_services(cfgs: &[&str]) -> Result<(), String> {
     let crate_name = manifest
         .string(&["lib", "name"])
         .map_or_else(|| package.replace('-', "_"), str::to_owned);
-    let services = scan_current_crate(&crate_name, &cfg)?;
+    let found = scan_current_crate(&crate_name, &cfg)?;
     let path = Path::new(&env_var("OUT_DIR")?).join("services.manifest");
-    let text: String = services
-        .iter()
-        .map(|s| {
-            format!(
-                "{}\t{}\t{}\t{}\n",
-                s.path,
-                s.location,
-                s.scope.as_str(),
-                s.dependencies.join(",")
-            )
-        })
-        .collect();
+    let text = manifest_text(&found);
     fs::write(&path, text).map_err(|error| format!("cannot write {}: {error}", path.display()))?;
     println!("cargo::metadata=services={}", path.display());
     println!("cargo::metadata=package={package}");
@@ -144,7 +153,7 @@ fn try_export_services(cfgs: &[&str]) -> Result<(), String> {
 fn try_generate_container(cfgs: &[&str]) -> Result<(), String> {
     let extra = parse_cfgs(cfgs)?;
     let cfg = |name: &str, value: Option<&str>| is_set(&extra, name, value);
-    let mut services = scan_current_crate("crate", &cfg)?;
+    let mut found = scan_current_crate("crate", &cfg)?;
     let manifest = cargo_toml(&manifest_path()?)?;
     check_runtime_name(&manifest, &cfg)?;
     let mut workspace = None;
@@ -167,16 +176,16 @@ fn try_generate_container(cfgs: &[&str]) -> Result<(), String> {
             _ => format!("cannot read {}: {error}", provider.manifest),
         })?;
         for line in text.lines() {
-            services.push(parse_manifest_line(line).ok_or_else(|| {
+            parse_manifest_line(line, &mut found).ok_or_else(|| {
                 format!(
                     "malformed line in {}: {line:?}; run `cargo clean -p {}`",
                     provider.manifest, provider.package
                 )
-            })?);
+            })?;
         }
     }
     let path = Path::new(&env_var("OUT_DIR")?).join("container.rs");
-    fs::write(&path, graph::render(&services))
+    fs::write(&path, graph::render(&found))
         .map_err(|error| format!("cannot write {}: {error}", path.display()))
 }
 
@@ -318,7 +327,7 @@ fn target_active(target: &str, cfg: Cfg) -> Result<bool, String> {
     Ok(predicate.holds(cfg))
 }
 
-fn scan_current_crate(crate_path: &str, cfg: Cfg) -> Result<Vec<ServiceInfo>, String> {
+fn scan_current_crate(crate_path: &str, cfg: Cfg) -> Result<Declarations, String> {
     let manifest_dir = PathBuf::from(env_var("CARGO_MANIFEST_DIR")?);
     let package = env_var("CARGO_PKG_NAME")?;
     let lib = manifest_dir.join("src/lib.rs");
@@ -332,11 +341,11 @@ fn scan_current_crate(crate_path: &str, cfg: Cfg) -> Result<Vec<ServiceInfo>, St
     // and a symlink on the way are watched too.
     println!("cargo::rerun-if-changed=Cargo.toml");
     println!("cargo::rerun-if-changed=src");
-    let (services, files) = scan::scan_crate(&manifest_dir, &package, &root, crate_path, cfg)?;
+    let (found, files) = scan::scan_crate(&manifest_dir, &package, &root, crate_path, cfg)?;
     for file in &files {
         println!("cargo::rerun-if-changed={}", file.display());
     }
-    Ok(services)
+    Ok(found)
 }
 
 /// `cfgs` given to `*_with_cfg`: `name` or `name="value"`.
@@ -385,23 +394,134 @@ fn cargo_toml(path: &Path) -> Result<Document, String> {
     cargo_toml::parse(&text).map_err(|error| format!("{}: {error}", path.display()))
 }
 
-fn parse_manifest_line(line: &str) -> Option<ServiceInfo> {
-    let mut parts = line.split('\t');
-    let (path, location, scope, dependencies) =
-        (parts.next()?, parts.next()?, parts.next()?, parts.next()?);
-    if parts.next().is_some() {
-        return None;
+/// The manifest a provider exports: one tab-separated record per line,
+/// its kind first.
+fn manifest_text(found: &Declarations) -> String {
+    let mut text = String::new();
+    for service in &found.services {
+        let dependencies: Vec<String> = service
+            .dependencies
+            .iter()
+            .map(|dependency| match dependency {
+                Dependency::Service(name) => format!("service:{name}"),
+                Dependency::Trait(name) => format!("trait:{name}"),
+                Dependency::Tagged(name) => format!("tagged:{name}"),
+                Dependency::Env(name) => format!("env:{name}"),
+                Dependency::Param(name) => format!("param:{name}"),
+            })
+            .collect();
+        text += &format!(
+            "service\t{}\t{}\t{}\t{}\t{}\n",
+            service.path,
+            service.location,
+            service.scope.as_str(),
+            dependencies.join(","),
+            service.decorates.as_ref().map_or_else(
+                || "-".to_owned(),
+                |(name, priority)| format!("{name}:{priority}")
+            )
+        );
     }
-    Some(ServiceInfo {
-        path: path.to_owned(),
-        location: location.to_owned(),
-        scope: Scope::from_manifest(scope)?,
-        dependencies: dependencies
-            .split(',')
-            .filter(|d| !d.is_empty())
-            .map(str::to_owned)
-            .collect(),
-    })
+    for declared in &found.traits {
+        text += &format!(
+            "trait\t{}\t{}\t{}\n",
+            declared.path,
+            declared.location,
+            if declared.autoconfigure {
+                "autoconfigure"
+            } else {
+                "-"
+            }
+        );
+    }
+    for found in &found.impls {
+        text += &format!(
+            "impl\t{}\t{}\t{}\t{}\t{}\n",
+            found.trait_name,
+            found.self_name,
+            found.location,
+            if found.alias { "alias" } else { "-" },
+            found
+                .tag
+                .map_or_else(|| "-".to_owned(), |priority| priority.to_string())
+        );
+    }
+    for parameters in &found.parameters {
+        text += &format!(
+            "parameters\t{}\t{}\t{}\n",
+            parameters.path,
+            parameters.location,
+            parameters.fields.join(",")
+        );
+    }
+    text
+}
+
+/// Reads one line of [`manifest_text`] into `found`.
+fn parse_manifest_line(line: &str, found: &mut Declarations) -> Option<()> {
+    let fields: Vec<&str> = line.split('\t').collect();
+    match fields.as_slice() {
+        ["service", path, location, scope, dependencies, decorates] => {
+            found.services.push(ServiceInfo {
+                path: (*path).to_owned(),
+                location: (*location).to_owned(),
+                scope: Scope::from_manifest(scope)?,
+                dependencies: dependencies
+                    .split(',')
+                    .filter(|d| !d.is_empty())
+                    .map(|dependency| match dependency.split_once(':')? {
+                        ("service", name) => Some(Dependency::Service(name.to_owned())),
+                        ("trait", name) => Some(Dependency::Trait(name.to_owned())),
+                        ("tagged", name) => Some(Dependency::Tagged(name.to_owned())),
+                        ("env", name) => Some(Dependency::Env(name.to_owned())),
+                        ("param", name) => Some(Dependency::Param(name.to_owned())),
+                        _ => None,
+                    })
+                    .collect::<Option<_>>()?,
+                decorates: match *decorates {
+                    "-" => None,
+                    decorates => {
+                        let (name, priority) = decorates.split_once(':')?;
+                        Some((name.to_owned(), priority.parse().ok()?))
+                    }
+                },
+            });
+        }
+        ["trait", path, location, autoconfigure] => found.traits.push(TraitInfo {
+            path: (*path).to_owned(),
+            location: (*location).to_owned(),
+            autoconfigure: match *autoconfigure {
+                "autoconfigure" => true,
+                "-" => false,
+                _ => return None,
+            },
+        }),
+        ["impl", trait_name, self_name, location, alias, tag] => found.impls.push(ImplInfo {
+            trait_name: (*trait_name).to_owned(),
+            self_name: (*self_name).to_owned(),
+            location: (*location).to_owned(),
+            alias: match *alias {
+                "alias" => true,
+                "-" => false,
+                _ => return None,
+            },
+            tag: match *tag {
+                "-" => None,
+                priority => Some(priority.parse().ok()?),
+            },
+        }),
+        ["parameters", path, location, fields] => found.parameters.push(ParametersInfo {
+            path: (*path).to_owned(),
+            location: (*location).to_owned(),
+            fields: fields
+                .split(',')
+                .filter(|f| !f.is_empty())
+                .map(str::to_owned)
+                .collect(),
+        }),
+        _ => return None,
+    }
+    Some(())
 }
 
 fn env_var(key: &str) -> Result<String, String> {
@@ -527,14 +647,58 @@ mod tests {
 
     #[test]
     fn manifest_lines_round_trip_and_reject_garbage() {
-        let service =
-            parse_manifest_line("bundle::log::Logger\tbundle/src/log.rs:3\trequest\tClock,Format")
-                .unwrap();
-        assert_eq!(service.path, "bundle::log::Logger");
-        assert_eq!(service.scope, Scope::Request);
-        assert_eq!(service.dependencies, ["Clock", "Format"]);
-        assert!(parse_manifest_line("bundle::log::Logger\tbundle/src/log.rs:3\t").is_none());
-        assert!(parse_manifest_line("a\tb\tsession\t").is_none());
+        let found = Declarations {
+            services: vec![ServiceInfo {
+                path: "bundle::log::Logger".to_owned(),
+                location: "bundle/src/log.rs:3".to_owned(),
+                scope: Scope::Request,
+                dependencies: vec![
+                    Dependency::Service("Clock".to_owned()),
+                    Dependency::Trait("Format".to_owned()),
+                    Dependency::Tagged("Format".to_owned()),
+                    Dependency::Env("LOG_LEVEL".to_owned()),
+                    Dependency::Param("channel".to_owned()),
+                ],
+                decorates: Some(("Format".to_owned(), -7)),
+            }],
+            traits: vec![TraitInfo {
+                path: "bundle::Format".to_owned(),
+                location: "bundle/src/lib.rs:1".to_owned(),
+                autoconfigure: true,
+            }],
+            impls: vec![ImplInfo {
+                trait_name: "Format".to_owned(),
+                self_name: "Plain".to_owned(),
+                location: "bundle/src/lib.rs:9".to_owned(),
+                alias: true,
+                tag: Some(-2),
+            }],
+            parameters: vec![ParametersInfo {
+                path: "bundle::Parameters".to_owned(),
+                location: "bundle/src/lib.rs:12".to_owned(),
+                fields: vec!["channel".to_owned(), "r#type".to_owned()],
+            }],
+        };
+        let mut read = Declarations::default();
+        for line in manifest_text(&found).lines() {
+            parse_manifest_line(line, &mut read).unwrap();
+        }
+        assert_eq!(read, found);
+        let mut ignored = Declarations::default();
+        for garbage in [
+            "service\tbundle::log::Logger\tbundle/src/log.rs:3\t",
+            "service\ta\tb\tsession\t",
+            "service\ta\tb\tshared\tarc:Clock\t-",
+            "service\ta\tb\tshared\t\tFormat",
+            "impl\tFormat\tPlain\tbundle/src/lib.rs:9\tyes\t-",
+            "impl\tFormat\tPlain\tbundle/src/lib.rs:9\talias\thigh",
+            "bundle::log::Logger\tbundle/src/log.rs:3\tshared\t",
+        ] {
+            assert!(
+                parse_manifest_line(garbage, &mut ignored).is_none(),
+                "{garbage}"
+            );
+        }
     }
 
     #[test]

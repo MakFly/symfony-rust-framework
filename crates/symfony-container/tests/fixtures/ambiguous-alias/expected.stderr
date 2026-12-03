@@ -1,0 +1,7 @@
+error: service `crate::Notifier` (symfony-container-fixture-ambiguous-alias/src/lib.rs:21) depends on `dyn Mailer`, which several services implement: `crate::SendmailMailer` (symfony-container-fixture-ambiguous-alias/src/lib.rs:16), `crate::SmtpMailer` (symfony-container-fixture-ambiguous-alias/src/lib.rs:11); mark the one to inject with `#[as_alias]` on its `impl Mailer for ...` block
+ --> $OUT_DIR/container.rs:1:1
+  |
+1 | compile_error!("service `crate::Notifier` (sy..._alias]` on its `impl Mailer for ...` block");
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^...^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: could not compile `symfony-container-fixture-ambiguous-alias` (lib) due to 1 previous error

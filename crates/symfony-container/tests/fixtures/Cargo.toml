@@ -6,11 +6,14 @@
 [workspace]
 resolver = "3"
 members = [
+    "ambiguous-alias",
     "app",
     "bundle",
     "cfg-test-alias",
     "cfg-test-service",
     "cycle",
+    "decorates-missing",
+    "duplicate-parameter",
     "invalid-field",
     "missing-dependency",
     "name-conflict",
@@ -23,11 +26,13 @@ members = [
     "scope-widening",
     "tuple-struct",
     "unexported",
+    "unknown-parameter",
 ]
 
 [workspace.dependencies]
 # Renamed on purpose: only `renamed-workspace-provider` inherits it.
 mailer = { package = "symfony-container-fixture-bundle", path = "bundle" }
+symfony-config = { path = "../../../symfony-config" }
 symfony-container = { path = "../.." }
 symfony-container-codegen = { path = "../../../symfony-container-codegen" }
 symfony-container-fixture-bundle = { path = "bundle" }

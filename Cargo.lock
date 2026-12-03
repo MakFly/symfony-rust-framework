@@ -701,6 +701,8 @@ dependencies = [
 name = "symfony-container"
 version = "0.0.0"
 dependencies = [
+ "http",
+ "symfony-config",
  "symfony-container-macros",
  "trybuild",
 ]
@@ -711,6 +713,16 @@ version = "0.0.0"
 dependencies = [
  "proc-macro2",
  "syn 3.0.10",
+]
+
+[[package]]
+name = "symfony-container-console"
+version = "0.0.0"
+dependencies = [
+ "clap",
+ "symfony-console",
+ "symfony-container",
+ "tokio",
 ]
 
 [[package]]

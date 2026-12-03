@@ -16,7 +16,7 @@
 //! - every frozen case found under `crates/` is listed exactly once, either
 //!   in [`GUARANTEES`] or in [`EXTRAS`], so a new case cannot go unaccounted.
 //!
-//! To add a guarantee (for example when DEV-SFR-7 or DEV-SFR-14 to 19 land):
+//! To add a guarantee (when a story with a "ne compile pas" criterion lands):
 //! 1. freeze the case in its crate, run by a test of that crate: a
 //!    `trybuild::TestCases::compile_fail("tests/ui/...")` glob for a
 //!    `trybuild` case, an `assert_frozen("<fixture>")` call in
@@ -118,6 +118,11 @@ const GRAPH_DOC: &str =
     "crates/symfony-container-codegen/src/lib.rs: an invalid graph becomes a compile_error!";
 const NOT_A_SERVICE: &str = "crates/symfony-container-macros/src/lib.rs: a field whose type is not a service fails to compile";
 const PROVIDE: &str = "crates/symfony-container/src/lib.rs: get::<T>() only compiles when T is a service they provide";
+const AMBIGUOUS_ALIAS: &str = "commit 2bc90d2 (DEV-SFR-14): two implementations of a trait without #[as_alias] fail to compile, listing both";
+const MISSING_DECORATED: &str =
+    "commit 1a760bf (DEV-SFR-16): decorating a service that does not exist fails to compile";
+const UNKNOWN_PARAMETER: &str =
+    "commit 06d6a47 (DEV-SFR-17): an unknown parameter fails to compile";
 const SQL_PARAMS: &str =
     "crates/symfony-telemetry/src/sql.rs: the trace_query future cannot print its parameters";
 
@@ -244,6 +249,24 @@ pub const GUARANTEES: &[Guarantee] = &[
         Fixture("crates/symfony-container/tests/fixtures/request-service-from-container"),
     ),
     guarantee(
+        "DEV-SFR-14",
+        "Two implementations of an injected trait without #[as_alias] fail the build, listing both",
+        Criterion(AMBIGUOUS_ALIAS),
+        Fixture("crates/symfony-container/tests/fixtures/ambiguous-alias"),
+    ),
+    guarantee(
+        "DEV-SFR-16",
+        "Decorating a trait that no service implements fails the build",
+        Criterion(MISSING_DECORATED),
+        Fixture("crates/symfony-container/tests/fixtures/decorates-missing"),
+    ),
+    guarantee(
+        "DEV-SFR-17",
+        "Injecting a parameter that no #[parameters] struct declares fails the build",
+        Criterion(UNKNOWN_PARAMETER),
+        Fixture("crates/symfony-container/tests/fixtures/unknown-parameter"),
+    ),
+    guarantee(
         "DEV-SFR-63",
         "Formatting the trace_query future with Debug does not compile",
         Contract(SQL_PARAMS),
@@ -253,6 +276,8 @@ pub const GUARANTEES: &[Guarantee] = &[
 
 const MACRO_INPUT: &str = "checks the attribute's own input, not a promise of the story";
 const BUILD_ENV: &str = "checks the build environment of the container, not a promise of the story";
+const GRAPH_RULE: &str =
+    "checks a documented rule of the container graph that no criterion of the story states";
 
 /// Frozen cases that are not guarantees.
 pub const EXTRAS: &[Extra] = &[
@@ -360,6 +385,11 @@ pub const EXTRAS: &[Extra] = &[
         "DEV-SFR-13",
         BUILD_ENV,
         Fixture("crates/symfony-container/tests/fixtures/renamed-workspace-provider"),
+    ),
+    extra(
+        "DEV-SFR-17",
+        GRAPH_RULE,
+        Fixture("crates/symfony-container/tests/fixtures/duplicate-parameter"),
     ),
     extra(
         "DEV-SFR-57",

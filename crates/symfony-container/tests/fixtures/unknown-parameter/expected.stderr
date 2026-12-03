@@ -1,0 +1,7 @@
+error: service `crate::Mailer` (symfony-container-fixture-unknown-parameter/src/lib.rs:15) injects parameter `sender_address`, which no `#[parameters]` struct declares; parameters are the fields of `#[parameters]` structs in this crate and in its direct dependencies that export services
+ --> $OUT_DIR/container.rs:1:1
+  |
+1 | compile_error!("service `crate::Mailer` (symf...ts direct dependencies that export services");
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^...^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: could not compile `symfony-container-fixture-unknown-parameter` (lib) due to 1 previous error

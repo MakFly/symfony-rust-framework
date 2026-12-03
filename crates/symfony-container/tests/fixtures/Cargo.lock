@@ -3,6 +3,28 @@
 version = 4
 
 [[package]]
+name = "bytes"
+version = "1.12.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
+
+[[package]]
+name = "http"
+version = "1.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a07dc2d082802d1782faa5b3c8ac252f3a4fc89f51e76c3f37dc2d1a5b857c05"
+dependencies = [
+ "bytes",
+ "itoa",
+]
+
+[[package]]
+name = "itoa"
+version = "1.0.19"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
+
+[[package]]
 name = "proc-macro2"
 version = "1.0.107"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -21,9 +43,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "symfony-config"
+version = "0.0.0"
+dependencies = [
+ "symfony-config-macros",
+ "thiserror",
+]
+
+[[package]]
+name = "symfony-config-macros"
+version = "0.0.0"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn",
+]
+
+[[package]]
 name = "symfony-container"
 version = "0.0.0"
 dependencies = [
+ "http",
+ "symfony-config",
  "symfony-container-macros",
 ]
 
@@ -36,9 +77,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "symfony-container-fixture-ambiguous-alias"
+version = "0.0.0"
+dependencies = [
+ "symfony-container",
+ "symfony-container-codegen",
+]
+
+[[package]]
 name = "symfony-container-fixture-app"
 version = "0.0.0"
 dependencies = [
+ "symfony-config",
  "symfony-container",
  "symfony-container-codegen",
  "symfony-container-fixture-bundle",
@@ -72,6 +122,23 @@ dependencies = [
 name = "symfony-container-fixture-cycle"
 version = "0.0.0"
 dependencies = [
+ "symfony-container",
+ "symfony-container-codegen",
+]
+
+[[package]]
+name = "symfony-container-fixture-decorates-missing"
+version = "0.0.0"
+dependencies = [
+ "symfony-container",
+ "symfony-container-codegen",
+]
+
+[[package]]
+name = "symfony-container-fixture-duplicate-parameter"
+version = "0.0.0"
+dependencies = [
+ "symfony-config",
  "symfony-container",
  "symfony-container-codegen",
 ]
@@ -177,6 +244,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "symfony-container-fixture-unknown-parameter"
+version = "0.0.0"
+dependencies = [
+ "symfony-config",
+ "symfony-container",
+ "symfony-container-codegen",
+]
+
+[[package]]
 name = "symfony-container-macros"
 version = "0.0.0"
 dependencies = [
@@ -195,6 +271,26 @@ dependencies = [
  "proc-macro2",
  "quote",
  "unicode-ident",
+]
+
+[[package]]
+name = "thiserror"
+version = "2.0.21"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "09e52cb86a36cede5cb101bf8908837b3e4c6e5e59fe7fd85c23fb56200d189e"
+dependencies = [
+ "thiserror-impl",
+]
+
+[[package]]
+name = "thiserror-impl"
+version = "2.0.21"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fe5197923287db20a58125f0bc85c062f7f2c892de97b18c356f9efb14b28524"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn",
 ]
 
 [[package]]
