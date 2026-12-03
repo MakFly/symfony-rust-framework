@@ -1,0 +1,90 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex">
+<title>Page not found</title>
+<style>
+:root {
+    color-scheme: light dark;
+    --paper: #EEF1F6;
+    --ink: #1A2233;
+    --muted: #5B6577;
+    --line: #2F6690;
+    --rule: #C9D1DD;
+    --sans: Seravek, "Gill Sans Nova", Ubuntu, Calibri, "DejaVu Sans", source-sans-pro, sans-serif;
+    --mono: ui-monospace, "Cascadia Code", "Source Code Pro", Menlo, Consolas, "DejaVu Sans Mono", monospace;
+}
+@media (prefers-color-scheme: dark) {
+    :root {
+        --paper: #141A24;
+        --ink: #E6EBF3;
+        --muted: #9AA5B8;
+        --line: #6FA8D6;
+        --rule: #2A3444;
+    }
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; }
+body {
+    min-height: 100vh;
+    display: grid;
+    align-items: center;
+    padding: clamp(1.5rem, 7vw, 6rem);
+    background: var(--paper);
+    color: var(--ink);
+    font: 400 1.0625rem/1.6 var(--sans);
+}
+main { width: 100%; max-width: 40rem; }
+.status { margin: 0 0 2.5rem; color: var(--muted); font-size: .9375rem; }
+.route { display: flex; align-items: center; margin: 0 0 2.5rem; }
+.route::before {
+    content: "";
+    flex: 0 0 clamp(2.5rem, 14vw, 8rem);
+    height: 3px;
+    background: var(--line);
+    transform-origin: left center;
+}
+.route .stop { flex: none; width: 3px; height: 2.75em; margin-right: .6em; background: var(--line); }
+.route code {
+    min-width: 0;
+    font: 600 clamp(1.75rem, 6vw, 3.25rem)/1.1 var(--mono);
+    letter-spacing: -.02em;
+    overflow-wrap: anywhere;
+}
+h1 { margin: 0 0 .75rem; font-size: 1.75rem; font-weight: 600; line-height: 1.25; letter-spacing: -.01em; }
+p { margin: 0 0 1.75rem; max-width: 34rem; color: var(--muted); }
+p code { font-family: var(--mono); font-size: .9em; color: var(--ink); overflow-wrap: anywhere; }
+a.home {
+    display: inline-block;
+    padding: .7rem 1.15rem;
+    border-radius: 6px;
+    background: var(--ink);
+    color: var(--paper);
+    font-weight: 600;
+    text-decoration: none;
+}
+a.home:hover { background: var(--line); }
+a:focus-visible { outline: 3px solid var(--line); outline-offset: 3px; }
+.details { margin-top: 3rem; padding-top: 1.25rem; border-top: 1px solid var(--rule); font-size: .9375rem; color: var(--muted); }
+.details dl { display: grid; grid-template-columns: max-content 1fr; gap: .35rem 1.25rem; margin: 0 0 1rem; }
+.details dt { color: var(--ink); font-weight: 600; }
+.details dd { margin: 0; font-family: var(--mono); overflow-wrap: anywhere; }
+.details a { color: var(--line); }
+@media (prefers-reduced-motion: no-preference) {
+    .route::before { animation: draw .45s ease-out both; }
+    @keyframes draw { from { transform: scaleX(0); } }
+}
+</style>
+</head>
+<body>
+<main>
+    <p class="status">Error 404</p>
+    <div class="route" aria-hidden="true"><span class="stop"></span><code>{path}</code></div>
+    <h1>No page at this address</h1>
+    <p>Nothing is served at <code>{path}</code>. Check the address for a typo, or start again from the home page.</p>
+    <a class="home" href="/">Go to the home page</a>{details}
+</main>
+</body>
+</html>

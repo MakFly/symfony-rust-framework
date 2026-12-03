@@ -34,6 +34,9 @@ cargo run --bin console -- debug:container  # the services
 - `src/security/`: authentication and authorization.
 - `tests/`: integration tests with `#[symfony::test(app = ...)]` and the
   test client.
+- `templates/error404.html` (optional): replaces the framework's 404 page,
+  the HTML a browser gets for a path no route matches. API clients get a
+  `404` problem+json either way.
 
 `config/` is outside `src/`: `src/lib.rs` includes its files with
 `#[path]`. A new file there needs a `#[path]` module in `src/lib.rs`.

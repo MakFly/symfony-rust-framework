@@ -6,11 +6,8 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use axum::Router;
-#[cfg(feature = "monolog")]
 use axum::extract::Request;
-#[cfg(feature = "monolog")]
 use axum::middleware::Next;
-#[cfg(feature = "monolog")]
 use axum::response::Response;
 use symfony_clock::Clock;
 #[cfg(any(feature = "monolog", feature = "profiler"))]
@@ -183,6 +180,22 @@ impl<C: AppContainer> Kernel<C> {
         } else {
             router
         };
+        // An unmatched route's bare 404 becomes the 404 page (HTML for a
+        // browser, a problem otherwise), outside the HTTP kernel so the
+        // page can link the request's profile.
+        let not_found = Arc::new(not_found_page(env.debug()));
+        let router = router.layer(axum::middleware::from_fn(
+            move |request: Request, next: Next| {
+                let page = Arc::clone(&not_found);
+                async move {
+                    let method = request.method().clone();
+                    let path = request.uri().path().to_owned();
+                    let headers = request.headers().clone();
+                    let response = next.run(request).await;
+                    page.respond(&method, &path, &headers, response)
+                }
+            },
+        ));
         // Outermost: the request span encloses the whole request, the
         // stopwatch kernel included.
         #[cfg(feature = "monolog")]
@@ -296,6 +309,17 @@ impl<C: AppContainer> Kernel<C> {
             application = application.register(Arc::clone(command))?;
         }
         Ok(application)
+    }
+}
+
+/// The framework's 404 page, or the application's own
+/// `templates/error404.html` when it has one (Symfony's
+/// `templates/bundles/TwigBundle/Exception/error404.html.twig`).
+fn not_found_page(debug: bool) -> symfony_error::NotFoundPage {
+    let page = symfony_error::NotFoundPage::new(debug);
+    match std::fs::read_to_string("templates/error404.html") {
+        Ok(html) => page.with_custom(html),
+        Err(_) => page,
     }
 }
 
