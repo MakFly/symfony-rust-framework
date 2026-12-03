@@ -1,4 +1,6 @@
-//! Route table, matching with requirements, 404 and 405 handling (US-2.1, DEV-SFR-6).
+//! Route table, matching with requirements, 404 and 405 handling (US-2.1,
+//! DEV-SFR-6); URL generation from the handler with [`path!`] and [`url!`]
+//! (US-2.2, DEV-SFR-7).
 //!
 //! Declare routes on axum handlers with [`route`], prefix an inline module
 //! with [`route_prefix`], and build the table with [`routes!`]:
@@ -25,6 +27,34 @@
 //! in the listed order, as in Symfony: when the requirements reject the
 //! request it is a 404, when only the method differs it is a 405 with an
 //! `Allow` header. Requirements see the decoded value the handler receives.
+//!
+//! # URL generation
+//!
+//! [`path!`] and [`url!`] take the handler, not the route name, so renaming
+//! or moving a route updates every link and a link to a removed handler does
+//! not compile:
+//!
+//! ```ignore
+//! let path = symfony_routing::path!(blog::show, id = post.id); // "/blog/posts/42"
+//! let context = symfony_routing::UrlContext::parse("https://example.com")?;
+//! let url = symfony_routing::url!(context, blog::show, id = post.id);
+//! ```
+//!
+//! Parameters are checked at compile time: a missing placeholder or an
+//! unknown name is a compile error. A placeholder's Rust type is the one the
+//! handler extracts it as, read from its `Path<T>` argument (`Path<u32>` for
+//! one placeholder, `Path<(u32, String)>` for several, in path order): a
+//! value of another type does not compile. `String` placeholders take any
+//! `&str`. When the handler does not show the type (no `Path` argument, or a
+//! `Path<SomeStruct>`), the placeholder takes any `Display` value.
+//! Requirements are not checked again at generation time.
+//!
+//! A placeholder with a default may be omitted; trailing placeholders equal
+//! to their default are left out of the path, as in Symfony. Each value is
+//! percent-encoded as one path segment. Parameters that are not
+//! placeholders do not compile: there is no query string generation, append
+//! it to the generated path. Generation works inside the crate that declares
+//! the routes (the route's macro is `pub(crate)` at most).
 
 use std::convert::Infallible;
 use std::future::Future;
@@ -40,6 +70,9 @@ use axum::routing::{MethodFilter, MethodRouter, on};
 use regex::Regex;
 
 pub use symfony_routing_macros::{route, route_prefix};
+
+#[doc(hidden)]
+pub use symfony_routing_macros::__generate_path;
 
 /// One path segment of a route, produced by `#[route]` at compile time.
 #[derive(Debug)]
@@ -89,9 +122,140 @@ macro_rules! routes {
     }};
 }
 
+/// The path of a route, from its handler: `path!(blog::show, id = 42)`
+/// returns `"/blog/posts/42"`. See the [crate docs](crate#url-generation).
+#[macro_export]
+macro_rules! path {
+    // `self::` keeps a handler named like a prelude macro (`file`, `line`)
+    // from being ambiguous with it.
+    ($route:ident $(, $($args:tt)*)?) => {
+        self::$route!([$route] $($($args)*)?)
+    };
+    ($($route:ident)::+ $(, $($args:tt)*)?) => {
+        $($route)::+!([$($route)::+] $($($args)*)?)
+    };
+}
+
+/// The absolute URL of a route, from a [`UrlContext`] and its handler:
+/// `url!(context, blog::show, id = 42)` returns
+/// `"https://example.com/blog/posts/42"`.
+#[macro_export]
+macro_rules! url {
+    ($context:expr, $($route:ident)::+ $(, $($args:tt)*)?) => {
+        $crate::UrlContext::url(&$context, &$crate::path!($($route)::+ $(, $($args)*)?))
+    };
+}
+
+/// Scheme, host and port that [`url!`] puts before a generated path, like
+/// Symfony's `framework.router.default_uri`. Build it once from
+/// configuration and pass it in, or keep it in the router state.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UrlContext {
+    /// `https://example.com` or `http://localhost:8080`, without trailing slash.
+    base: String,
+}
+
+/// A base URI that [`UrlContext::parse`] refuses, with the reason.
+#[derive(Debug, PartialEq, Eq)]
+pub struct InvalidUrlContext(String);
+
+impl std::fmt::Display for InvalidUrlContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for InvalidUrlContext {}
+
+impl UrlContext {
+    /// Parses `scheme://host[:port]` (an `http` or `https` scheme, no path,
+    /// query or user info). The default port of the scheme is dropped.
+    pub fn parse(base: &str) -> Result<Self, InvalidUrlContext> {
+        let invalid =
+            |reason: &str| InvalidUrlContext(format!("invalid base URI `{base}`: {reason}"));
+        let uri: Uri = base.parse().map_err(|_| invalid("not a URI"))?;
+        let scheme = match uri.scheme_str() {
+            Some("http") => "http",
+            Some("https") => "https",
+            _ => return Err(invalid("the scheme must be `http` or `https`")),
+        };
+        let authority = uri.authority().ok_or_else(|| invalid("missing host"))?;
+        if authority.as_str().contains('@') {
+            return Err(invalid("user info is not allowed"));
+        }
+        if authority.host().is_empty() {
+            return Err(invalid("missing host"));
+        }
+        if !matches!(uri.path(), "" | "/") || uri.query().is_some() {
+            return Err(invalid("a path or query is not allowed"));
+        }
+        let default_port = if scheme == "https" { 443 } else { 80 };
+        let host = authority.host();
+        let base = match authority.port_u16() {
+            Some(port) if port != default_port => format!("{scheme}://{host}:{port}"),
+            _ => format!("{scheme}://{host}"),
+        };
+        Ok(UrlContext { base })
+    }
+
+    /// The absolute URL of a path generated by [`path!`].
+    pub fn url(&self, path: &str) -> String {
+        format!("{}{path}", self.base)
+    }
+}
+
 #[doc(hidden)]
 pub mod __private {
-    use super::{RouteInfo, Segment};
+    use super::{RouteInfo, Segment, percent_encode};
+
+    /// Builds the path of a route from one value per placeholder, in path
+    /// order (`None` for an omitted placeholder with a default). Trailing
+    /// placeholders whose value is their default are left out.
+    pub fn generate_path(segments: &[Segment], values: &[Option<String>]) -> String {
+        let mut placeholder = 0;
+        let mut parts: Vec<(&Segment, Option<&str>)> = Vec::with_capacity(segments.len());
+        for segment in segments {
+            let value = match segment {
+                Segment::Param { .. } => {
+                    placeholder += 1;
+                    values[placeholder - 1].as_deref()
+                }
+                Segment::Static(_) => None,
+            };
+            parts.push((segment, value));
+        }
+        while let Some((
+            Segment::Param {
+                default: Some(default),
+                ..
+            },
+            value,
+        )) = parts.last()
+        {
+            if value.is_some_and(|v| v != *default) {
+                break;
+            }
+            parts.pop();
+        }
+        let parts: Vec<String> = parts
+            .into_iter()
+            .map(|(segment, value)| match (segment, value) {
+                (Segment::Static(text), _) => (*text).to_string(),
+                (Segment::Param { default, .. }, value) => {
+                    let value = value
+                        .or(*default)
+                        .expect("required placeholders have a value");
+                    // A segment of dots would be resolved away by clients.
+                    match percent_encode(value).as_str() {
+                        "." => "%2E".to_string(),
+                        ".." => "%2E%2E".to_string(),
+                        encoded => encoded.to_string(),
+                    }
+                }
+            })
+            .collect();
+        format!("/{}", parts.join("/"))
+    }
 
     const fn same(a: &str, b: &str) -> bool {
         let (a, b) = (a.as_bytes(), b.as_bytes());
