@@ -138,6 +138,7 @@ dependencies = [
  "spike-buildrs-bundle",
  "spike-buildrs-codegen",
  "spike-buildrs-framework",
+ "trybuild",
 ]
 
 [[package]]
