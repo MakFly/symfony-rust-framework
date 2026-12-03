@@ -1,34 +1,118 @@
 //! Boots the application: container, router, log layer and console.
 
+#[cfg(feature = "monolog")]
 use std::env::VarError;
 use std::process::ExitCode;
 use std::sync::Arc;
 
 use axum::Router;
+#[cfg(feature = "monolog")]
+use axum::extract::Request;
+#[cfg(feature = "monolog")]
+use axum::middleware::Next;
+#[cfg(feature = "monolog")]
+use axum::response::Response;
 use symfony_clock::Clock;
-use symfony_config::{AppEnv, ConfigError, Environment};
+#[cfg(any(feature = "monolog", feature = "profiler"))]
+use symfony_config::AppEnv;
+use symfony_config::{ConfigError, Environment};
 use symfony_console::clap::{self, ArgMatches};
 use symfony_console::{Application, Command, CommandFuture, Commands, ConsoleError, ServeCommand};
 use symfony_container::{CompiledContainer, Overrides, Provide};
 use symfony_container_console::DebugContainerCommand;
-use symfony_log::{LogError, LogFormat};
+#[cfg(feature = "monolog")]
+use symfony_log::{LogError, LogGuard, Monolog, Stream};
+#[cfg(all(feature = "profiler", feature = "monolog"))]
+use symfony_profiler::DebugLogLayer;
 use symfony_routing::Routes;
 use symfony_server::with_error_handling;
 use tokio::io::AsyncWriteExt;
+#[cfg(feature = "monolog")]
+use tracing::Instrument;
+#[cfg(feature = "monolog")]
 use tracing::Subscriber;
+#[cfg(feature = "monolog")]
 use tracing_subscriber::Layer;
-use tracing_subscriber::fmt::MakeWriter;
+#[cfg(feature = "monolog")]
 use tracing_subscriber::layer::SubscriberExt;
+#[cfg(feature = "monolog")]
 use tracing_subscriber::registry::LookupSpan;
+#[cfg(feature = "profiler")]
+use {
+    std::path::PathBuf,
+    symfony_profiler::{DataCollectors, DebugProfilerCommand, FileProfilerStorage, Profiler},
+};
+#[cfg(feature = "stopwatch")]
+use {
+    symfony_http_kernel::{EventDispatcher, Kernel as HttpKernel, Terminations},
+    symfony_stopwatch::Stopwatch,
+};
+
+/// The services the `profiler` feature needs from the application's
+/// container; every container without it.
+#[cfg(feature = "profiler")]
+pub trait ProfilerServices: Provide<DataCollectors> {}
+
+#[cfg(feature = "profiler")]
+impl<C: Provide<DataCollectors>> ProfilerServices for C {}
+
+/// The services the `profiler` feature needs from the application's
+/// container; every container without it.
+#[cfg(not(feature = "profiler"))]
+pub trait ProfilerServices {}
+
+#[cfg(not(feature = "profiler"))]
+impl<C> ProfilerServices for C {}
 
 /// What the kernel needs from the application's generated `Container`.
+#[cfg(not(feature = "stopwatch"))]
 pub trait AppContainer:
-    CompiledContainer + Provide<dyn Clock> + Provide<Commands> + Send + Sync + 'static
+    CompiledContainer
+    + Provide<dyn Clock>
+    + Provide<Commands>
+    + ProfilerServices
+    + Send
+    + Sync
+    + 'static
 {
 }
 
+#[cfg(not(feature = "stopwatch"))]
 impl<C> AppContainer for C where
-    C: CompiledContainer + Provide<dyn Clock> + Provide<Commands> + Send + Sync + 'static
+    C: CompiledContainer
+        + Provide<dyn Clock>
+        + Provide<Commands>
+        + ProfilerServices
+        + Send
+        + Sync
+        + 'static
+{
+}
+
+/// What the kernel needs from the application's generated `Container`.
+#[cfg(feature = "stopwatch")]
+pub trait AppContainer:
+    CompiledContainer
+    + Provide<dyn Clock>
+    + Provide<Commands>
+    + Provide<Stopwatch>
+    + ProfilerServices
+    + Send
+    + Sync
+    + 'static
+{
+}
+
+#[cfg(feature = "stopwatch")]
+impl<C> AppContainer for C where
+    C: CompiledContainer
+        + Provide<dyn Clock>
+        + Provide<Commands>
+        + Provide<Stopwatch>
+        + ProfilerServices
+        + Send
+        + Sync
+        + 'static
 {
 }
 
@@ -38,6 +122,16 @@ pub struct Kernel<C> {
     container: Arc<C>,
     router: Router,
     route_table: String,
+    /// The debug HTTP kernel's pending `kernel.terminate` listeners, which
+    /// `serve` waits for before returning.
+    #[cfg(feature = "stopwatch")]
+    terminations: Option<Terminations>,
+    /// Where profiles are stored, read by `debug:profiler`.
+    #[cfg(feature = "profiler")]
+    profiles: Arc<FileProfilerStorage>,
+    /// The profiler, in debug mode.
+    #[cfg(feature = "profiler")]
+    profiler: Option<Arc<Profiler>>,
 }
 
 impl<C: AppContainer> Kernel<C> {
@@ -58,11 +152,52 @@ impl<C: AppContainer> Kernel<C> {
         let container = Arc::new(C::build_with(&env, overrides)?);
         let route_table = routes.debug_router();
         let router = with_error_handling(routes.with_state(Arc::clone(&container)), env.debug());
+        #[cfg(feature = "profiler")]
+        let profiles = Arc::new(FileProfilerStorage::new(profiler_dir(&env)));
+        #[cfg(feature = "profiler")]
+        let mut profiler = None;
+        #[cfg(feature = "stopwatch")]
+        let mut terminations = None;
+        #[cfg(feature = "stopwatch")]
+        let router = if env.debug() {
+            let stopwatch: Arc<Stopwatch> = Provide::<Stopwatch>::provide(&*container);
+            #[cfg_attr(not(feature = "profiler"), allow(unused_mut))]
+            let mut dispatcher = EventDispatcher::new();
+            #[cfg(feature = "profiler")]
+            {
+                let collectors: Arc<DataCollectors> =
+                    Provide::<DataCollectors>::provide(&*container);
+                let enabled = Arc::new(Profiler::new(
+                    profiles.clone(),
+                    collectors.iter().cloned().collect(),
+                    Arc::clone(&stopwatch),
+                    Provide::<dyn Clock>::provide(&*container),
+                    env.app_env() != AppEnv::Test,
+                ));
+                dispatcher = enabled.subscribe(dispatcher);
+                profiler = Some(enabled);
+            }
+            let kernel = HttpKernel::new(router, dispatcher).with_stopwatch(stopwatch);
+            terminations = Some(kernel.terminations());
+            Router::new().fallback_service(kernel)
+        } else {
+            router
+        };
+        // Outermost: the request span encloses the whole request, the
+        // stopwatch kernel included.
+        #[cfg(feature = "monolog")]
+        let router = router.layer(axum::middleware::from_fn(request_span));
         Ok(Self {
             env,
             container,
             router,
             route_table,
+            #[cfg(feature = "stopwatch")]
+            terminations,
+            #[cfg(feature = "profiler")]
+            profiles,
+            #[cfg(feature = "profiler")]
+            profiler,
         })
     }
 
@@ -74,23 +209,45 @@ impl<C: AppContainer> Kernel<C> {
         &self.container
     }
 
+    /// The profiler, in debug mode only.
+    #[cfg(feature = "profiler")]
+    pub fn profiler(&self) -> Option<&Arc<Profiler>> {
+        self.profiler.as_ref()
+    }
+
     /// The application's routes behind the error handling of the server,
-    /// in debug mode when `APP_DEBUG` is on. The test client drives it.
+    /// in debug mode when `APP_DEBUG` is on. The test client drives it. In
+    /// debug mode with the `stopwatch` feature, the HTTP kernel wraps them
+    /// and times each request with the container's `Stopwatch`.
     pub fn router(&self) -> Router {
         self.router.clone()
     }
 
-    /// The log layer: JSON lines in `prod`, text elsewhere, filtered by
-    /// `LOG_LEVEL`, timestamped by the container's `dyn Clock`.
-    pub fn log_layer<S, W>(&self, writer: W) -> Result<Box<dyn Layer<S> + Send + Sync>, LogError>
+    /// The Monolog recipe of `APP_ENV`, writing to stderr:
+    /// [`Monolog::dev`], [`Monolog::test`] or [`Monolog::prod`].
+    #[cfg(feature = "monolog")]
+    pub fn monolog(&self) -> Monolog {
+        let stream = Stream::Stderr;
+        match self.env.app_env() {
+            AppEnv::Dev => Monolog::dev(stream),
+            AppEnv::Test => Monolog::test(stream),
+            AppEnv::Prod => Monolog::prod(stream),
+        }
+    }
+
+    /// The layer of `monolog`, filtered by `LOG_LEVEL`, timestamped by the
+    /// container's `dyn Clock`, and the guard that flushes its outputs
+    /// when dropped. When the profiler runs (`profiler` feature, debug
+    /// mode), it also keeps each request's records from `debug` up for
+    /// the profile's `logger` collector, whatever `LOG_LEVEL` says.
+    #[cfg(feature = "monolog")]
+    pub fn log_layer<S>(
+        &self,
+        monolog: Monolog,
+    ) -> Result<(Box<dyn Layer<S> + Send + Sync>, LogGuard), LogError>
     where
         S: Subscriber + for<'a> LookupSpan<'a>,
-        W: for<'w> MakeWriter<'w> + Send + Sync + 'static,
     {
-        let format = match self.env.app_env() {
-            AppEnv::Prod => LogFormat::Json,
-            AppEnv::Dev | AppEnv::Test => LogFormat::Text,
-        };
         let filter = symfony_log::filter(|name| {
             self.env
                 .get(name)
@@ -98,7 +255,28 @@ impl<C: AppContainer> Kernel<C> {
                 .ok_or(VarError::NotPresent)
         })?;
         let clock: Arc<dyn Clock> = Provide::<dyn Clock>::provide(&*self.container);
-        Ok(symfony_log::layer(format, filter, writer, clock))
+        #[cfg(feature = "profiler")]
+        if self.profiler.is_some() {
+            use tracing_subscriber::filter::LevelFilter;
+            let (layer, guard) = monolog.layer(filter, Arc::clone(&clock))?;
+            let debug = DebugLogLayer::new(clock).with_filter(LevelFilter::DEBUG);
+            return Ok((layer.and_then(debug).boxed(), guard));
+        }
+        monolog.layer(filter, clock)
+    }
+
+    /// `serve`, waiting for the debug kernel's `kernel.terminate`
+    /// listeners (profile writes) before it returns.
+    fn serve_command(&self) -> ServeCommand {
+        let serve = ServeCommand::new(self.router(), Vec::new());
+        #[cfg(feature = "stopwatch")]
+        if let Some(terminations) = self.terminations.clone() {
+            return serve.with_drain(move || {
+                let terminations = terminations.clone();
+                Box::pin(async move { terminations.wait().await })
+            });
+        }
+        serve
     }
 
     /// The console: `serve`, `debug:container`, `debug:router` and every
@@ -106,9 +284,14 @@ impl<C: AppContainer> Kernel<C> {
     pub fn console(&self) -> Result<Application, ConsoleError> {
         let commands: Arc<Commands> = Provide::<Commands>::provide(&*self.container);
         let mut application = Application::new("console")
-            .register(Arc::new(ServeCommand::new(self.router(), Vec::new())))?
+            .register(Arc::new(self.serve_command()))?
             .register(Arc::new(DebugContainerCommand::new(C::definitions())))?
             .register(Arc::new(DebugRouterCommand::new(self.route_table.clone())))?;
+        #[cfg(feature = "profiler")]
+        {
+            application =
+                application.register(Arc::new(DebugProfilerCommand::new(self.profiles.clone())))?;
+        }
         for command in commands.iter() {
             application = application.register(Arc::clone(command))?;
         }
@@ -116,17 +299,38 @@ impl<C: AppContainer> Kernel<C> {
     }
 }
 
+/// `$APP_CACHE_DIR/<env>/profiler`, else `var/cache/<env>/profiler`, as
+/// Symfony's `MicroKernelTrait::getCacheDir()` and `framework.profiler.dsn`.
+#[cfg(feature = "profiler")]
+fn profiler_dir(env: &Environment) -> PathBuf {
+    PathBuf::from(env.get("APP_CACHE_DIR").unwrap_or("var/cache"))
+        .join(env.app_env().as_str())
+        .join("profiler")
+}
+
+/// Runs each request in its own [`symfony_log::request_span`]: the log
+/// layer keeps per-request state (`fingers_crossed` buffers, request ids)
+/// on it.
+#[cfg(feature = "monolog")]
+async fn request_span(request: Request, next: Next) -> Response {
+    next.run(request)
+        .instrument(symfony_log::request_span())
+        .await
+}
+
 /// The application's `main`: boots the kernel from the environment, logs
-/// to stderr through [`Kernel::log_layer`], and runs the command named on
-/// the command line.
+/// through [`Kernel::log_layer`] with the recipe of `APP_ENV`
+/// ([`Kernel::monolog`], to stderr), and runs the command named on the
+/// command line.
 ///
-/// Logs go through [`symfony_log::non_blocking`], so a slow or stopped
-/// reader of stderr never blocks a request: a full queue drops new lines.
-/// The queue is flushed when `run` returns, waiting at most about 1.1 s;
-/// lines still queued after that are lost.
+/// Logs go through non-blocking queues, so a slow or stopped reader of
+/// stderr never blocks a request: a full queue drops new lines. The queues
+/// are flushed when `run` returns, waiting at most about 1.1 s; lines
+/// still queued after that are lost.
 pub fn run<C: AppContainer>(routes: Routes<Arc<C>>) -> ExitCode {
-    // Dropped when `run` returns, after the runtime: flushes the queue.
-    let (log_writer, _log_guard) = symfony_log::non_blocking(std::io::stderr());
+    // Dropped when `run` returns, after the runtime: flushes the queues.
+    #[cfg(feature = "monolog")]
+    let mut _log_guard = None;
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -145,16 +349,22 @@ pub fn run<C: AppContainer>(routes: Routes<Arc<C>>) -> ExitCode {
                 return ExitCode::FAILURE;
             }
         };
-        let subscriber = match kernel.log_layer(log_writer) {
-            Ok(layer) => tracing_subscriber::registry().with(layer),
-            Err(error) => {
-                eprintln!("{error}");
+        #[cfg(feature = "monolog")]
+        {
+            let subscriber = match kernel.log_layer(kernel.monolog()) {
+                Ok((layer, guard)) => {
+                    _log_guard = Some(guard);
+                    tracing_subscriber::registry().with(layer)
+                }
+                Err(error) => {
+                    eprintln!("{error}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            if tracing::subscriber::set_global_default(subscriber).is_err() {
+                eprintln!("a global tracing subscriber is already installed");
                 return ExitCode::FAILURE;
             }
-        };
-        if tracing::subscriber::set_global_default(subscriber).is_err() {
-            eprintln!("a global tracing subscriber is already installed");
-            return ExitCode::FAILURE;
         }
         match kernel.console() {
             Ok(console) => console.run_from_env().await,

@@ -1,2 +1,2 @@
-error: symfony-container-fixture-invalid-field@0.0.0: symfony-container-fixture-invalid-field/src/lib.rs:7: fields of `Reporter` must be `Arc<T>` where `T` is a service, `Arc<dyn Trait>`, `Tagged<dyn Trait>`, or a value marked `#[autowire(env = "NAME")]` or `#[autowire(param = "name")]`
+error: symfony-container-fixture-invalid-field@0.0.0: symfony-container-fixture-invalid-field/src/lib.rs:7: fields of `Reporter` must be `Arc<T>` where `T` is a service, `Arc<dyn Trait>`, `Tagged<dyn Trait>`, a value marked `#[autowire(env = "NAME")]`, `#[autowire(param = "name")]` or `#[autowire(channel = "name")]`, or a field marked `#[autowire(default)]`
 error: build script logged errors

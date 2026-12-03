@@ -23,6 +23,12 @@ impl KernelError {
     pub fn error(&self) -> &(dyn Error + Send + Sync + 'static) {
         &*self.error
     }
+
+    /// The Rust type of the error, as it was converted: what a profiler
+    /// shows as the exception's class.
+    pub fn type_name(&self) -> &'static str {
+        self.type_name
+    }
 }
 
 impl<E: Error + Send + Sync + 'static> From<E> for KernelError {

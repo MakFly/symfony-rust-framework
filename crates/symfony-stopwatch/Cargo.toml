@@ -3,7 +3,17 @@ name = "symfony-stopwatch"
 version = "0.0.0"
 edition.workspace = true
 publish.workspace = true
+links = "symfony_stopwatch"
 
 [dependencies]
 symfony-clock = { path = "../symfony-clock" }
+symfony-container = { path = "../symfony-container" }
 thiserror.workspace = true
+tokio = { version = "1.54.1", default-features = false, features = ["rt"] }
+
+[build-dependencies]
+symfony-container-codegen = { path = "../symfony-container-codegen" }
+
+[dev-dependencies]
+tokio = { version = "1.54.1", features = ["macros", "rt", "sync"] }
+trybuild.workspace = true

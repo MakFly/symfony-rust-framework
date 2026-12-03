@@ -1,9 +1,11 @@
 # Not part of the root workspace: `symfony/tests/facade.rs` runs Cargo on
 # these crates. `app` depends on `symfony` alone, builds a container and has
-# its own tests; `dev-only` uses `symfony` in its tests only.
+# its own tests; `dev-only` uses `symfony` in its tests only;
+# `profiler-app` turns on the `profiler` feature, and `no-profiler` must not
+# compile without it.
 [workspace]
 resolver = "3"
-members = ["app", "dev-only"]
+members = ["app", "dev-only", "no-profiler", "profiler-app"]
 
 [profile.dev]
 debug = false

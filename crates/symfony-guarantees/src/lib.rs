@@ -121,8 +121,11 @@ const PROVIDE: &str = "crates/symfony-container/src/lib.rs: get::<T>() only comp
 const AMBIGUOUS_ALIAS: &str = "commit 2bc90d2 (DEV-SFR-14): two implementations of a trait without #[as_alias] fail to compile, listing both";
 const MISSING_DECORATED: &str =
     "commit 1a760bf (DEV-SFR-16): decorating a service that does not exist fails to compile";
+const NO_PROFILER: &str = "DEV-SFR-81 criterion 1: without the profiler feature the module symfony::profiler does not exist";
 const UNKNOWN_PARAMETER: &str =
     "commit 06d6a47 (DEV-SFR-17): an unknown parameter fails to compile";
+const UNDECLARED_CHANNEL: &str =
+    "commit c33ad97 (DEV-SFR-80): a logger of an undeclared channel does not compile";
 
 /// Every compile-time promise of the merged stories, in story order.
 pub const GUARANTEES: &[Guarantee] = &[
@@ -263,6 +266,18 @@ pub const GUARANTEES: &[Guarantee] = &[
         "Injecting a parameter that no #[parameters] struct declares fails the build",
         Criterion(UNKNOWN_PARAMETER),
         Fixture("crates/symfony-container/tests/fixtures/unknown-parameter"),
+    ),
+    guarantee(
+        "DEV-SFR-80",
+        "Injecting the logger of a channel that no channels! declares fails the build",
+        Criterion(UNDECLARED_CHANNEL),
+        Fixture("crates/symfony-log/tests/fixtures/undeclared-channel"),
+    ),
+    guarantee(
+        "DEV-SFR-81",
+        "Without the profiler feature of symfony, symfony::profiler does not exist (also DEV-SFR-78 criterion 2: an optional feature's module does not exist without it)",
+        Criterion(NO_PROFILER),
+        Fixture("crates/symfony/tests/fixtures/no-profiler"),
     ),
 ];
 
@@ -407,5 +422,10 @@ pub const EXTRAS: &[Extra] = &[
         "DEV-SFR-57",
         MACRO_INPUT,
         Ui("crates/symfony-test/tests/ui/wrong_arity.rs"),
+    ),
+    extra(
+        "DEV-SFR-79",
+        "review of DEV-SFR-79: a stopwatch scope cannot be dropped while code runs in it, not a criterion of the story",
+        Ui("crates/symfony-stopwatch/tests/ui/scope_dropped_while_running.rs"),
     ),
 ];

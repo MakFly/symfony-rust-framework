@@ -69,12 +69,19 @@ pub enum FieldKind<'a> {
     Env(String),
     /// `#[autowire(param = "name")]`: a field of a `#[parameters]` struct.
     Param(String),
+    /// `#[autowire(default)]`: `Default::default()`, the service's own
+    /// state (a cache, a lock). No dependency.
+    Default,
+    /// `#[autowire(channel = "name")]`: the logger of a declared log
+    /// channel (Symfony's `#[WithMonologChannel]`), built from the channel
+    /// name with `From<&'static str>`.
+    Channel(String),
 }
 
 impl FieldKind<'_> {
     /// Whether the field is a value (`#[autowire]`) rather than a service.
     pub fn is_value(&self) -> bool {
-        matches!(self, Self::Env(_) | Self::Param(_))
+        matches!(self, Self::Env(_) | Self::Param(_) | Self::Channel(_))
     }
 }
 
@@ -89,8 +96,8 @@ pub struct ServiceField<'a> {
 ///
 /// A service has named fields only, no generic parameters, and every field
 /// is `Arc<T>` where `T` is a service, `Arc<dyn Trait>`, `Tagged<dyn Trait>`
-/// or a value marked `#[autowire(env = "NAME")]` or
-/// `#[autowire(param = "name")]`.
+/// a value marked `#[autowire(env = "NAME")]` or
+/// `#[autowire(param = "name")]`, or a field marked `#[autowire(default)]`.
 pub fn service_fields(item: &ItemStruct) -> syn::Result<Vec<ServiceField<'_>>> {
     let name = &item.ident;
     if !item.generics.params.is_empty() {
@@ -126,7 +133,7 @@ pub fn service_fields(item: &ItemStruct) -> syn::Result<Vec<ServiceField<'_>>> {
                 syn::Error::new_spanned(
                     &field.ty,
                     format!(
-                        "fields of `{name}` must be `Arc<T>` where `T` is a service, `Arc<dyn Trait>`, `Tagged<dyn Trait>`, or a value marked `#[autowire(env = \"NAME\")]` or `#[autowire(param = \"name\")]`"
+                        "fields of `{name}` must be `Arc<T>` where `T` is a service, `Arc<dyn Trait>`, `Tagged<dyn Trait>`, a value marked `#[autowire(env = \"NAME\")]`, `#[autowire(param = \"name\")]` or `#[autowire(channel = \"name\")]`, or a field marked `#[autowire(default)]`"
                     ),
                 )
             })?;
@@ -135,16 +142,23 @@ pub fn service_fields(item: &ItemStruct) -> syn::Result<Vec<ServiceField<'_>>> {
         .collect()
 }
 
-/// `#[autowire(env = "NAME")]` or `#[autowire(param = "name")]`.
+/// `#[autowire(env = "NAME")]`, `#[autowire(param = "name")]` or
+/// `#[autowire(default)]` or `#[autowire(channel = "name")]`.
 fn parse_autowire(attr: &syn::Attribute) -> syn::Result<FieldKind<'static>> {
-    let expected = "expected `#[autowire(env = \"NAME\")]` or `#[autowire(param = \"name\")]`";
+    let expected = "expected `#[autowire(env = \"NAME\")]`, `#[autowire(param = \"name\")]`, `#[autowire(default)]` or `#[autowire(channel = \"name\")]`";
     let mut kind = None;
     let syn::Meta::List(list) = &attr.meta else {
         return Err(syn::Error::new_spanned(attr, expected));
     };
     let parser = syn::meta::parser(|meta| {
         if kind.is_some() {
-            return Err(meta.error("`#[autowire]` takes one of `env` or `param`"));
+            return Err(
+                meta.error("`#[autowire]` takes one of `env`, `param`, `default` or `channel`")
+            );
+        }
+        if meta.path.is_ident("default") {
+            kind = Some(FieldKind::Default);
+            return Ok(());
         }
         let value: syn::LitStr = meta.value()?.parse()?;
         let name = value.value();
@@ -166,6 +180,11 @@ fn parse_autowire(attr: &syn::Attribute) -> syn::Result<FieldKind<'static>> {
                 ));
             }
             kind = Some(FieldKind::Param(name));
+        } else if meta.path.is_ident("channel") {
+            if !is_channel_name(&name) {
+                return Err(syn::Error::new(value.span(), CHANNEL_NAME));
+            }
+            kind = Some(FieldKind::Channel(name));
         } else {
             return Err(meta.error(expected));
         }
@@ -173,6 +192,18 @@ fn parse_autowire(attr: &syn::Attribute) -> syn::Result<FieldKind<'static>> {
     });
     syn::parse::Parser::parse2(parser, list.tokens.clone())?;
     kind.ok_or_else(|| syn::Error::new_spanned(attr, expected))
+}
+
+/// What a log channel name may hold.
+pub(crate) const CHANNEL_NAME: &str =
+    "a log channel name has lowercase letters, digits and `_`, and starts with a letter";
+
+/// Whether `name` is a valid log channel name: `mailer`, `http_client`.
+pub(crate) fn is_channel_name(name: &str) -> bool {
+    name.starts_with(|c: char| c.is_ascii_lowercase())
+        && name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
 }
 
 /// The parameter names of a `#[parameters]` struct: its named fields.
@@ -358,6 +389,8 @@ mod tests {
                         FieldKind::Tagged(path) => format!("tagged {}", path_name(path)),
                         FieldKind::Env(name) => format!("env {name}"),
                         FieldKind::Param(name) => format!("param {name}"),
+                        FieldKind::Default => "default".to_owned(),
+                        FieldKind::Channel(name) => format!("channel {name}"),
                     })
                     .collect()
             })
@@ -368,7 +401,7 @@ mod tests {
     fn named_arc_fields_are_dependencies() {
         assert_eq!(
             dependencies(
-                "struct A { b: Arc<crate::b::B>, c: std::sync::Arc<C>, d: Arc<dyn mail::Mailer>, e: Tagged<dyn Exporter>, #[autowire(env = \"SMTP_PORT\")] f: u16, #[autowire(param = \"sender\")] g: String }"
+                "struct A { b: Arc<crate::b::B>, c: std::sync::Arc<C>, d: Arc<dyn mail::Mailer>, e: Tagged<dyn Exporter>, #[autowire(env = \"SMTP_PORT\")] f: u16, #[autowire(param = \"sender\")] g: String, #[autowire(channel = \"mailer\")] h: Logger }"
             )
             .unwrap(),
             [
@@ -377,10 +410,24 @@ mod tests {
                 "dyn Mailer",
                 "tagged Exporter",
                 "env SMTP_PORT",
-                "param sender"
+                "param sender",
+                "channel mailer"
             ]
         );
         assert_eq!(dependencies("struct A;").unwrap(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn autowire_default_field_is_no_dependency() {
+        let item: ItemStruct =
+            syn::parse_str("struct A { b: Arc<B>, #[autowire(default)] state: Mutex<u8> }")
+                .unwrap();
+        let fields = service_fields(&item).unwrap();
+        assert!(matches!(fields[1].kind, FieldKind::Default));
+        assert!(!fields[1].kind.is_value());
+        let item: ItemStruct =
+            syn::parse_str("struct A { #[autowire(default, env = \"A\")] state: u8 }").unwrap();
+        assert!(service_fields(&item).is_err());
     }
 
     #[test]
@@ -391,7 +438,7 @@ mod tests {
         );
         assert_eq!(
             dependencies("struct A { b: B }").unwrap_err(),
-            "fields of `A` must be `Arc<T>` where `T` is a service, `Arc<dyn Trait>`, `Tagged<dyn Trait>`, or a value marked `#[autowire(env = \"NAME\")]` or `#[autowire(param = \"name\")]`"
+            "fields of `A` must be `Arc<T>` where `T` is a service, `Arc<dyn Trait>`, `Tagged<dyn Trait>`, a value marked `#[autowire(env = \"NAME\")]`, `#[autowire(param = \"name\")]` or `#[autowire(channel = \"name\")]`, or a field marked `#[autowire(default)]`"
         );
         for (field, error) in [
             (
@@ -404,11 +451,15 @@ mod tests {
             ),
             (
                 "#[autowire(service = \"x\")] p: u16",
-                "expected `#[autowire(env = \"NAME\")]` or `#[autowire(param = \"name\")]`",
+                "expected `#[autowire(env = \"NAME\")]`, `#[autowire(param = \"name\")]`, `#[autowire(default)]` or `#[autowire(channel = \"name\")]`",
             ),
             (
                 "#[autowire(env = \"A\", param = \"b\")] p: u16",
-                "`#[autowire]` takes one of `env` or `param`",
+                "`#[autowire]` takes one of `env`, `param`, `default` or `channel`",
+            ),
+            (
+                "#[autowire(channel = \"Mailer\")] l: Logger",
+                "a log channel name has lowercase letters, digits and `_`, and starts with a letter",
             ),
         ] {
             assert_eq!(

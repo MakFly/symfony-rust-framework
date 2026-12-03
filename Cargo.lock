@@ -677,8 +677,10 @@ dependencies = [
  "symfony-error",
  "symfony-http-kernel",
  "symfony-log",
+ "symfony-profiler",
  "symfony-routing",
  "symfony-server",
+ "symfony-stopwatch",
  "symfony-test",
  "tokio",
  "tracing",
@@ -799,7 +801,9 @@ version = "0.0.0"
 dependencies = [
  "axum",
  "hyper",
+ "symfony-clock",
  "symfony-http-kernel-macros",
+ "symfony-stopwatch",
  "tokio",
  "tower",
  "trybuild",
@@ -827,12 +831,39 @@ dependencies = [
 name = "symfony-log"
 version = "0.0.0"
 dependencies = [
+ "http",
  "serde_json",
  "symfony-clock",
  "thiserror",
  "tracing",
  "tracing-appender",
  "tracing-subscriber",
+ "uuid",
+]
+
+[[package]]
+name = "symfony-profiler"
+version = "0.0.0"
+dependencies = [
+ "axum",
+ "clap",
+ "serde",
+ "serde_json",
+ "symfony-clock",
+ "symfony-console",
+ "symfony-container",
+ "symfony-container-codegen",
+ "symfony-error",
+ "symfony-http-kernel",
+ "symfony-log",
+ "symfony-routing",
+ "symfony-stopwatch",
+ "thiserror",
+ "tokio",
+ "tower",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
 ]
 
 [[package]]
@@ -876,7 +907,11 @@ name = "symfony-stopwatch"
 version = "0.0.0"
 dependencies = [
  "symfony-clock",
+ "symfony-container",
+ "symfony-container-codegen",
  "thiserror",
+ "tokio",
+ "trybuild",
 ]
 
 [[package]]
@@ -888,6 +923,7 @@ dependencies = [
  "serde",
  "serde_json",
  "symfony-http-kernel",
+ "symfony-profiler",
  "symfony-test-macros",
  "thiserror",
  "tokio",

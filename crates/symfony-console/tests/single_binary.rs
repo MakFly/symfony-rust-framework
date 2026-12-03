@@ -47,10 +47,16 @@ fn fixture() -> ExitCode {
         .route("/", get(|| async { "home" }))
         .route("/health", get(|| async { "app health" }));
     let application = Application::new("app")
-        .register(Arc::new(ServeCommand::new(
-            app,
-            vec![Arc::new(DownDatabase)],
-        )))
+        .register(Arc::new(
+            ServeCommand::new(app, vec![Arc::new(DownDatabase)]).with_drain(|| {
+                // Work still running once the server stopped, such as the
+                // kernel's `kernel.terminate` listeners.
+                Box::pin(async {
+                    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                    eprintln!("drained");
+                })
+            }),
+        ))
         .unwrap()
         .register(Arc::new(FailCommand))
         .unwrap();
@@ -143,6 +149,29 @@ mod serve {
 
             let failed = console(&["app:fail"]).output().await.unwrap();
             assert_eq!(failed.status.code(), Some(1));
+        });
+    }
+
+    pub fn serve_waits_for_its_drain_before_returning() {
+        block_on(async {
+            let mut child = console(&["serve", "--listen", "127.0.0.1:0"])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+            timeout(WAIT, lines.next_line())
+                .await
+                .expect("serve never printed its address")
+                .unwrap()
+                .expect("serve exited before listening");
+            sigterm(&child);
+            let output = timeout(WAIT, child.wait_with_output())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(output.status.success(), "{}", output.status);
+            assert_eq!(String::from_utf8(output.stderr).unwrap(), "drained\n");
         });
     }
 
@@ -260,6 +289,11 @@ fn main() -> ExitCode {
         (
             "serve_and_registered_commands_are_subcommands_of_one_binary",
             serve::serve_and_registered_commands_are_subcommands_of_one_binary,
+        ),
+        #[cfg(unix)]
+        (
+            "serve_waits_for_its_drain_before_returning",
+            serve::serve_waits_for_its_drain_before_returning,
         ),
         #[cfg(unix)]
         (

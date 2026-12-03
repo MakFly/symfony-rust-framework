@@ -1,0 +1,16 @@
+error[E0432]: unresolved import `symfony::profiler`
+  --> no-profiler/src/lib.rs:LL:CC
+   |
+LL | pub use symfony::profiler::Profiler;
+   |                  ^^^^^^^^ could not find `profiler` in `symfony`
+   |
+note: found an item that was configured out
+  --> $SYMFONY/src/lib.rs:LL:CC
+   |
+LL | #[cfg(feature = "profiler")]
+   |       -------------------- the item is gated behind the `profiler` feature
+LL | pub use symfony_profiler as profiler;
+   |                             ^^^^^^^^
+
+For more information about this error, try `rustc --explain E0432`.
+error: could not compile `facade-no-profiler` (lib) due to 1 previous error

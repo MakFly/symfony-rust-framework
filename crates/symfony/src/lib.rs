@@ -4,7 +4,10 @@
 //! of this crate ([`container`], [`routing`], [`http_kernel`], [`config`],
 //! [`console`], [`clock`], [`log`], [`error`], [`server`], and [`test`] for
 //! tests). An optional brick is a Cargo feature whose module does not exist
-//! without it; the first one, `profiler`, comes with DEV-SFR-81.
+//! without it: `monolog` (on by default) gives [`log`], Monolog-style
+//! channels, handlers and processors (DEV-SFR-80); `stopwatch` (on by
+//! default, DEV-SFR-79) adds [`stopwatch`]; `profiler` (off by default,
+//! DEV-SFR-81) adds `profiler`.
 //!
 //! ```toml
 //! [dependencies]
@@ -43,13 +46,31 @@
 //! Default wiring, with no line in the application:
 //! - `Arc<dyn Clock>` is [`clock::NativeClock`]; a test replaces it through
 //!   [`container::Overrides`] given to [`Kernel::boot_with`];
-//! - the log layer ([`Kernel::log_layer`]) timestamps with that clock;
+//! - the log layer ([`Kernel::log_layer`]) timestamps with that clock; `run`
+//!   installs the Monolog recipe of `APP_ENV` ([`Kernel::monolog`]), and
+//!   each HTTP request runs in its own span, so `fingers_crossed` buffers
+//!   and request ids are per request;
 //! - the console ([`Kernel::console`]) has `serve`, `debug:container`,
 //!   `debug:router` and every `#[service]` implementing
 //!   [`console::Command`], which is tagged by autoconfiguration;
 //! - `APP_DEBUG` sets the server's debug mode
 //!   ([`server::with_error_handling`]): the detail, class and trace of a 500
-//!   error are shown only in debug mode.
+//!   error are shown only in debug mode;
+//! - with the `stopwatch` feature, `Arc<Stopwatch>` is a service reading
+//!   the container's `Arc<dyn Clock>`, and in debug mode the kernel
+//!   ([`http_kernel::Kernel::with_stopwatch`]) times each request in a
+//!   section of it: the event dispatches, the listeners and the handler.
+//!   Outside debug mode nothing is timed.
+//! - with the `profiler` feature, in debug mode, the kernel profiles each
+//!   request (`symfony::profiler`): every response carries `X-Debug-Token`
+//!   and its profile is written under `$APP_CACHE_DIR/<env>/profiler`
+//!   (`var/cache/<env>/profiler` without `APP_CACHE_DIR`, as Symfony's
+//!   `MicroKernelTrait`). In the `test` environment only the requests the
+//!   test client enabled are profiled. `debug:profiler` shows a profile by
+//!   its token or lists the latest. Outside debug mode nothing is
+//!   collected. Profiles store full URLs, query strings, non-credential
+//!   headers, error messages and log fields: never enable the profiler in
+//!   production.
 
 #[cfg(feature = "runtime")]
 pub use symfony_clock as clock;
@@ -63,12 +84,16 @@ pub use symfony_container as container;
 pub use symfony_error as error;
 #[cfg(feature = "runtime")]
 pub use symfony_http_kernel as http_kernel;
-#[cfg(feature = "runtime")]
+#[cfg(feature = "monolog")]
 pub use symfony_log as log;
+#[cfg(feature = "profiler")]
+pub use symfony_profiler as profiler;
 #[cfg(feature = "runtime")]
 pub use symfony_routing as routing;
 #[cfg(feature = "runtime")]
 pub use symfony_server as server;
+#[cfg(feature = "stopwatch")]
+pub use symfony_stopwatch as stopwatch;
 /// The test client and assertions; `#[symfony::test]` is the test attribute.
 #[cfg(feature = "runtime")]
 pub use symfony_test as test;

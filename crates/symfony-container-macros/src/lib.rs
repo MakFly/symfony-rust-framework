@@ -21,7 +21,11 @@ use syn::{ItemImpl, ItemStruct, ItemTrait, parse_macro_input};
 ///
 /// A field marked `#[autowire(env = "NAME")]` receives an environment
 /// variable converted to its type; `#[autowire(param = "name")]` receives
-/// the field `name` of a [`macro@parameters`] struct.
+/// the field `name` of a [`macro@parameters`] struct;
+/// `#[autowire(channel = "name")]` receives the logger of a log channel
+/// (Symfony's `#[WithMonologChannel]`), which `channels!` must declare. A
+/// field marked `#[autowire(default)]` is the service's own state, built
+/// with `Default::default()`: a lock or a cache, no dependency.
 #[proc_macro_attribute]
 pub fn service(args: TokenStream, item: TokenStream) -> TokenStream {
     let input = parse_macro_input!(item as ItemStruct);
@@ -52,7 +56,12 @@ fn expand(
     let (values, deps): (Vec<_>, Vec<_>) = dependencies
         .iter()
         .zip(&input.fields)
+        .filter(|(field, _)| !matches!(field.kind, FieldKind::Default))
         .partition(|(field, _)| field.kind.is_value());
+    let default_fields = dependencies
+        .iter()
+        .filter(|field| matches!(field.kind, FieldKind::Default))
+        .map(|field| field.ident);
     let dep_fields = deps.iter().map(|(field, _)| field.ident);
     let dep_types = deps.iter().map(|(_, field)| &field.ty);
     let value_fields = values.iter().map(|(field, _)| field.ident);
@@ -76,6 +85,7 @@ fn expand(
                 #(#requires)*
                 let (#(#dep_fields,)*) = deps;
                 let (#(#value_fields,)*) = values;
+                #(let #default_fields = ::core::default::Default::default();)*
                 Self { #(#all_fields),* }
             }
         }
