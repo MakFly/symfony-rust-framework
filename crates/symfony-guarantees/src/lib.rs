@@ -19,8 +19,9 @@
 //! To add a guarantee (when a story with a "ne compile pas" criterion lands):
 //! 1. freeze the case in its crate, run by a test of that crate: a
 //!    `trybuild::TestCases::compile_fail("tests/ui/...")` glob for a
-//!    `trybuild` case, an `assert_frozen("<fixture>")` call in
-//!    `crates/symfony-container/tests/fixtures.rs` for a build-script fixture;
+//!    `trybuild` case, an `assert_frozen("<fixture>")` call in a test of
+//!    the crate (`crates/symfony-container/tests/fixtures.rs`,
+//!    `crates/symfony/tests/facade.rs`) for a fixture crate checked with Cargo;
 //! 2. add one [`Guarantee`] below per case, in story order, with the story id,
 //!    the promise, where it is stated ([`Basis`]) and the case path relative
 //!    to the workspace root;
@@ -123,6 +124,8 @@ const MISSING_DECORATED: &str =
     "commit 1a760bf (DEV-SFR-16): decorating a service that does not exist fails to compile";
 const UNKNOWN_PARAMETER: &str =
     "commit 06d6a47 (DEV-SFR-17): an unknown parameter fails to compile";
+const FEATURE_MODULE: &str =
+    "commit 6af4d1b (DEV-SFR-78): without the telemetry feature, symfony::telemetry does not exist";
 const SQL_PARAMS: &str =
     "crates/symfony-telemetry/src/sql.rs: the trace_query future cannot print its parameters";
 
@@ -271,6 +274,12 @@ pub const GUARANTEES: &[Guarantee] = &[
         "Formatting the trace_query future with Debug does not compile",
         Contract(SQL_PARAMS),
         Ui("crates/symfony-telemetry/tests/ui/trace_query_not_debug.rs"),
+    ),
+    guarantee(
+        "DEV-SFR-78",
+        "Using symfony::telemetry without the telemetry feature does not compile",
+        Criterion(FEATURE_MODULE),
+        Fixture("crates/symfony/tests/fixtures/no-telemetry"),
     ),
 ];
 
