@@ -244,6 +244,26 @@ fn new_does_not_copy_local_files() {
     assert_eq!(read(&project.join(".env")), "APP_ENV=dev\n");
 }
 
+/// A checkout with CRLF line endings (Git's `core.autocrlf` on Windows):
+/// the framework's workspace tables must go all the same, or the project
+/// lists members it does not have and Cargo refuses its manifest.
+#[test]
+fn new_drops_the_workspace_tables_of_a_crlf_manifest() {
+    let dir = tmp().join("crlf");
+    let skeleton = skeleton_with_local_files(&dir);
+    let root = read(&Path::new(symfony_installer::SKELETON_DIR).join("Cargo.toml"));
+    fs::write(skeleton.join("Cargo.toml"), root.replace('\n', "\r\n"))
+        .expect("write a CRLF manifest");
+    let project = dir.join("crlf-api");
+    symfony_installer::new_project_from(&skeleton, &project).expect("generate");
+    let manifest = read(&project.join("Cargo.toml"));
+    assert!(manifest.ends_with("\r\n[workspace]\r\n"), "{manifest}");
+    assert!(
+        !manifest.contains("members") && !manifest.contains("[workspace."),
+        "{manifest}"
+    );
+}
+
 /// Sixteen runs race on one path, fifty times: the check and the creation
 /// of the directory must be one step, or a loser removes the winner's
 /// project (it did in every run before the fix).
