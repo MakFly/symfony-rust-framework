@@ -9,6 +9,7 @@ members = [
     "crates/symfony-container-codegen",
     "crates/symfony-container-macros",
     "crates/symfony-error",
+    "crates/symfony-guarantees",
     "crates/symfony-http-kernel",
     "crates/symfony-http-kernel-macros",
     "crates/symfony-log",
