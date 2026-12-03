@@ -187,3 +187,11 @@ fn handler_imported_inside_a_function_resolves_as_written() {
     use crate::blog::show;
     assert_eq!(path!(show, id = 42), "/blog/posts/42");
 }
+
+#[test]
+fn temporary_argument_lives_until_the_path_is_built() {
+    assert_eq!(
+        path!(blog::index, category = format!("news{}", 42)),
+        "/blog/news42"
+    );
+}

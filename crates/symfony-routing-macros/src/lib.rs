@@ -728,11 +728,14 @@ fn expand_generate_path(input: GenerateInput) -> syn::Result<TokenStream2> {
                 quote!(::core::option::Option::Some(::std::string::ToString::to_string(#name)))
             }
         });
-    Ok(quote!({
-        let (#(#names,)*) = <#route>::__symfony_params(#(#args),*);
-        ::symfony_routing::__private::generate_path(
-            <#route as ::symfony_routing::Route>::INFO.segments,
-            &[#(#rendered),*],
-        )
-    }))
+    // A `match` keeps the temporaries of its scrutinee (`format!(..)` as a
+    // value) alive until the values are rendered; a `let` would drop them.
+    Ok(quote!(
+        match <#route>::__symfony_params(#(#args),*) {
+            (#(#names,)*) => ::symfony_routing::__private::generate_path(
+                <#route as ::symfony_routing::Route>::INFO.segments,
+                &[#(#rendered),*],
+            ),
+        }
+    ))
 }
