@@ -10,7 +10,7 @@ help: the trait `symfony_container::__private::Injectable<Reporter>` is not impl
 5 | pub struct Mailer;
   | ^^^^^^^^^^^^^^^^^
   = note: add `#[service]` to `Mailer`, or remove this dependency from `Reporter`
-help: the trait `symfony_container::__private::Injectable<S>` is implemented for `Reporter`
+help: the trait `symfony_container::__private::Injectable<__SymfonyRequester>` is implemented for `Reporter`
  --> tests/ui/dependency_not_a_service.rs:7:1
   |
 7 | #[service]

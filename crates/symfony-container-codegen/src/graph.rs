@@ -82,6 +82,8 @@ impl Walk<'_> {
                     service.path, service.location
                 )
             })?;
+            // Visited first, so a cycle through both scopes shows its path.
+            self.visit(provider)?;
             if service.scope == Scope::Shared && services[provider].scope == Scope::Request {
                 return Err(format!(
                     "shared service `{}` ({}) depends on request-scoped `{}` ({}); a shared service is built once and cannot hold a per-request instance",
@@ -91,7 +93,6 @@ impl Walk<'_> {
                     services[provider].location
                 ));
             }
-            self.visit(provider)?;
             providers.push(provider);
         }
         self.path.pop();
@@ -147,7 +148,7 @@ fn emit(services: &[ServiceInfo], order: &Plan) -> String {
     let _ = writeln!(code, "        Self {{ {} }}\n    }}\n", fields.join(", "));
     code.push_str(
         "    /// The shared instance of `T`.\n\
-         \x20   pub fn get<T>(&self) -> ::std::sync::Arc<T>\n\
+         \x20   pub fn get<T: ?Sized>(&self) -> ::std::sync::Arc<T>\n\
          \x20   where\n\
          \x20       Self: ::symfony_container::Provide<T>,\n\
          \x20   {\n\
@@ -178,7 +179,7 @@ fn emit(services: &[ServiceInfo], order: &Plan) -> String {
     code.push_str(
         "}\n\nimpl RequestScope {\n\
          \x20   /// The instance of `T` for this scope.\n\
-         \x20   pub fn get<T>(&self) -> ::std::sync::Arc<T>\n\
+         \x20   pub fn get<T: ?Sized>(&self) -> ::std::sync::Arc<T>\n\
          \x20   where\n\
          \x20       Self: ::symfony_container::Provide<T>,\n\
          \x20   {\n\
@@ -255,5 +256,26 @@ mod tests {
             "{code}"
         );
         assert!(!code.contains("compile_error!"), "{code}");
+    }
+
+    #[test]
+    fn cycle_across_scopes_shows_its_path() {
+        let services = [
+            service("crate::A", Scope::Shared, &["B"]),
+            service("crate::B", Scope::Request, &["A"]),
+        ];
+        assert_eq!(
+            plan(&services).unwrap_err(),
+            "circular dependency: crate::A -> crate::B -> crate::A"
+        );
+    }
+
+    #[test]
+    fn service_depending_on_itself_is_a_cycle() {
+        let services = [service("crate::A", Scope::Shared, &["A"])];
+        assert_eq!(
+            plan(&services).unwrap_err(),
+            "circular dependency: crate::A -> crate::A"
+        );
     }
 }

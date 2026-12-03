@@ -33,7 +33,9 @@ pub trait Service: Send + Sync + 'static {
     label = "`{Self}` does not provide `{T}`",
     note = "a container provides the `#[service]` types of its crate and of its direct dependencies that export services; request-scoped services come from `RequestScope`"
 )]
-pub trait Provide<T> {
+/// `T` may be unsized, so a container can provide a trait object
+/// (`Provide<dyn Logger>`).
+pub trait Provide<T: ?Sized> {
     fn provide(&self) -> Arc<T>;
 }
 

@@ -1,11 +1,13 @@
 //! Finds the `#[service]` structs of a crate by walking its module tree from
 //! the crate root, the way rustc resolves `mod` declarations.
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use syn::ext::IdentExt;
-use syn::{Attribute, Item, ItemStruct, Meta};
+use syn::punctuated::Punctuated;
+use syn::{Attribute, Item, ItemStruct, Meta, UseTree};
 
 use crate::declaration::{Scope, parse_service_args, service_dependencies, type_name};
 
@@ -29,18 +31,25 @@ impl ServiceInfo {
     }
 }
 
+/// Answers a `#[cfg]` predicate: `(name, None)` for `unix`, `(name,
+/// Some(value))` for `feature = "x"`.
+pub(crate) type Cfg<'a> = &'a dyn Fn(&str, Option<&str>) -> bool;
+
 /// Scans the crate rooted at `root` (a `src/lib.rs` or `src/main.rs`).
-/// `crate_path` prefixes every service path. Returns the services and every
-/// file read.
+/// `crate_path` prefixes every service path; items whose `#[cfg]` is false
+/// for `cfg` are skipped. Returns the services and every file read, with
+/// `..` and symlinks resolved.
 pub(crate) fn scan_crate(
     manifest_dir: &Path,
     package: &str,
     root: &Path,
     crate_path: &str,
+    cfg: Cfg,
 ) -> Result<(Vec<ServiceInfo>, Vec<PathBuf>), String> {
     let mut walker = Walker {
         manifest_dir,
         package,
+        cfg,
         services: Vec::new(),
         files: Vec::new(),
     };
@@ -52,6 +61,7 @@ pub(crate) fn scan_crate(
 struct Walker<'a> {
     manifest_dir: &'a Path,
     package: &'a str,
+    cfg: Cfg<'a>,
     services: Vec<ServiceInfo>,
     files: Vec<PathBuf>,
 }
@@ -79,7 +89,9 @@ impl Walker<'_> {
         let source = fs::read_to_string(file)
             .map_err(|error| format!("cannot read {}: {error}", file.display()))?;
         let ast = syn::parse_file(&source).map_err(|error| located(&label, &error))?;
-        self.files.push(file.to_path_buf());
+        let canonical = fs::canonicalize(file)
+            .map_err(|error| format!("cannot resolve {}: {error}", file.display()))?;
+        self.files.push(canonical);
         let file_dir = file.parent().unwrap_or(self.manifest_dir);
         self.items(
             &ast.items,
@@ -94,16 +106,23 @@ impl Walker<'_> {
     }
 
     fn items(&mut self, items: &[Item], context: &Context) -> Result<(), String> {
+        let renames = use_renames(items);
         for item in items {
             match item {
                 Item::Struct(item) => {
-                    if let Some(attr) = service_attr(&item.attrs) {
-                        let service = service(item, attr, context)
+                    if !self.enabled(&item.attrs, context)? {
+                        continue;
+                    }
+                    if let Some(attr) = service_attr(&item.attrs, &renames) {
+                        let service = service(item, attr, &renames, context)
                             .map_err(|error| located(context.label, &error))?;
                         self.services.push(service);
                     }
                 }
                 Item::Mod(item) => {
+                    if !self.enabled(&item.attrs, context)? {
+                        continue;
+                    }
                     let name = item.ident.unraw().to_string();
                     let module = format!("{}::{}", context.module, item.ident);
                     if let Some((_, items)) = &item.content {
@@ -151,9 +170,78 @@ impl Walker<'_> {
         }
         Ok(())
     }
+
+    /// Whether every `#[cfg]` of an item holds.
+    fn enabled(&self, attrs: &[Attribute], context: &Context) -> Result<bool, String> {
+        for attr in attrs.iter().filter(|attr| attr.path().is_ident("cfg")) {
+            let predicate: Meta = attr
+                .parse_args()
+                .map_err(|error| located(context.label, &error))?;
+            if !evaluate(&predicate, self.cfg).map_err(|error| located(context.label, &error))? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
 }
 
-fn service(item: &ItemStruct, attr: &Attribute, context: &Context) -> syn::Result<ServiceInfo> {
+/// Evaluates a `#[cfg]` predicate: `all`, `any`, `not`, `name`, `name = "value"`.
+fn evaluate(predicate: &Meta, cfg: Cfg) -> syn::Result<bool> {
+    let name = predicate
+        .path()
+        .get_ident()
+        .ok_or_else(|| syn::Error::new_spanned(predicate.path(), "unsupported `cfg` predicate"))?
+        .to_string();
+    match predicate {
+        Meta::Path(_) => Ok(cfg(&name, None)),
+        Meta::NameValue(meta) => match &meta.value {
+            syn::Expr::Lit(syn::ExprLit {
+                lit: syn::Lit::Str(value),
+                ..
+            }) => Ok(cfg(&name, Some(&value.value()))),
+            value => Err(syn::Error::new_spanned(value, "expected a string")),
+        },
+        Meta::List(list) => {
+            let nested =
+                list.parse_args_with(Punctuated::<Meta, syn::Token![,]>::parse_terminated)?;
+            let mut results = nested.iter().map(|meta| evaluate(meta, cfg));
+            match name.as_str() {
+                "all" => results.try_fold(true, |all, result| Ok(all && result?)),
+                "any" => results.try_fold(false, |any, result| Ok(any || result?)),
+                "not" if nested.len() == 1 => Ok(!evaluate(&nested[0], cfg)?),
+                _ => Err(syn::Error::new_spanned(list, "unsupported `cfg` predicate")),
+            }
+        }
+    }
+}
+
+/// `alias -> original name` for every `use ... as alias` among `items`.
+fn use_renames(items: &[Item]) -> HashMap<String, String> {
+    fn walk(tree: &UseTree, renames: &mut HashMap<String, String>) {
+        match tree {
+            UseTree::Path(path) => walk(&path.tree, renames),
+            UseTree::Rename(rename) => {
+                renames.insert(rename.rename.to_string(), rename.ident.to_string());
+            }
+            UseTree::Group(group) => group.items.iter().for_each(|tree| walk(tree, renames)),
+            UseTree::Name(_) | UseTree::Glob(_) => {}
+        }
+    }
+    let mut renames = HashMap::new();
+    for item in items {
+        if let Item::Use(item) = item {
+            walk(&item.tree, &mut renames);
+        }
+    }
+    renames
+}
+
+fn service(
+    item: &ItemStruct,
+    attr: &Attribute,
+    renames: &HashMap<String, String>,
+    context: &Context,
+) -> syn::Result<ServiceInfo> {
     let scope = match &attr.meta {
         Meta::Path(_) => Scope::Shared,
         Meta::List(list) => parse_service_args(list.tokens.clone())?,
@@ -166,7 +254,14 @@ fn service(item: &ItemStruct, attr: &Attribute, context: &Context) -> syn::Resul
     };
     let dependencies = service_dependencies(item)?
         .into_iter()
-        .map(|(_, ty)| type_name(ty))
+        .map(|(_, ty)| {
+            let name = type_name(ty);
+            if name == "Self" {
+                item.ident.to_string()
+            } else {
+                renames.get(&name).cloned().unwrap_or(name)
+            }
+        })
         .collect();
     Ok(ServiceInfo {
         path: format!("{}::{}", context.module, item.ident),
@@ -176,13 +271,16 @@ fn service(item: &ItemStruct, attr: &Attribute, context: &Context) -> syn::Resul
     })
 }
 
-/// The `#[service]` attribute, whatever path it is imported under.
-fn service_attr(attrs: &[Attribute]) -> Option<&Attribute> {
+/// The `#[service]` attribute, whatever path or alias it is imported under.
+fn service_attr<'a>(
+    attrs: &'a [Attribute],
+    renames: &HashMap<String, String>,
+) -> Option<&'a Attribute> {
     attrs.iter().find(|attr| {
-        attr.path()
-            .segments
-            .last()
-            .is_some_and(|segment| segment.ident == "service")
+        attr.path().segments.last().is_some_and(|segment| {
+            let name = segment.ident.to_string();
+            renames.get(&name).unwrap_or(&name) == "service"
+        })
     })
 }
 
@@ -222,8 +320,17 @@ mod tests {
         dir
     }
 
+    /// `unix` and the feature `on` are enabled, nothing else.
+    fn cfg(name: &str, value: Option<&str>) -> bool {
+        matches!((name, value), ("unix", None) | ("feature", Some("on")))
+    }
+
+    fn scan_files(dir: &Path) -> Result<(Vec<ServiceInfo>, Vec<PathBuf>), String> {
+        scan_crate(dir, "app", &dir.join("src/lib.rs"), "crate", &cfg)
+    }
+
     fn scan(dir: &Path) -> Result<Vec<ServiceInfo>, String> {
-        scan_crate(dir, "app", &dir.join("src/lib.rs"), "crate").map(|(services, _)| services)
+        scan_files(dir).map(|(services, _)| services)
     }
 
     fn found(path: &str, location: &str, scope: Scope, deps: &[&str]) -> ServiceInfo {
@@ -312,5 +419,67 @@ mod tests {
             &[("src/lib.rs", "#[cfg(feature = \"x\")]\nmod x;\n")],
         );
         assert_eq!(scan(&dir).unwrap(), []);
+    }
+
+    #[test]
+    fn items_disabled_by_cfg_are_skipped() {
+        let dir = write_crate(
+            "cfg",
+            &[(
+                "src/lib.rs",
+                "#[cfg(test)]\nmod tests {\n    #[service]\n    pub struct TestOnly;\n}\n\
+                 #[cfg(all(unix, not(feature = \"off\")))]\n#[service]\npub struct Unix;\n\
+                 #[cfg(any(windows, feature = \"off\"))]\n#[service]\npub struct Windows;\n\
+                 #[cfg(feature = \"on\")]\nmod on {\n    #[service]\n    pub struct On;\n}\n",
+            )],
+        );
+        assert_eq!(
+            scan(&dir).unwrap(),
+            [
+                found("crate::Unix", "app/src/lib.rs:8", Scope::Shared, &[]),
+                found("crate::on::On", "app/src/lib.rs:15", Scope::Shared, &[]),
+            ]
+        );
+    }
+
+    #[test]
+    fn use_aliases_and_self_name_the_original_service() {
+        let dir = write_crate(
+            "aliases",
+            &[(
+                "src/lib.rs",
+                "use bundle::{Mailer as Outbound, log::Logger};\nuse symfony_container::service as wired;\n\
+                 #[wired]\npub struct Reporter { a: Arc<Outbound>, b: Arc<Logger>, c: Arc<Self> }\n",
+            )],
+        );
+        assert_eq!(
+            scan(&dir).unwrap(),
+            [found(
+                "crate::Reporter",
+                "app/src/lib.rs:4",
+                Scope::Shared,
+                &["Mailer", "Logger", "Reporter"]
+            )]
+        );
+    }
+
+    #[test]
+    fn files_reached_through_parent_dirs_are_resolved() {
+        let dir = write_crate(
+            "parent",
+            &[
+                (
+                    "src/lib.rs",
+                    "#[path = \"../shared/session.rs\"]\nmod session;\n",
+                ),
+                ("shared/session.rs", "#[service]\npub struct Session;\n"),
+            ],
+        );
+        let (_, files) = scan_files(&dir).unwrap();
+        let dir = fs::canonicalize(&dir).unwrap();
+        assert_eq!(
+            files,
+            [dir.join("src/lib.rs"), dir.join("shared/session.rs")]
+        );
     }
 }

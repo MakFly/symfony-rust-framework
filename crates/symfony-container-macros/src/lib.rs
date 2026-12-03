@@ -55,6 +55,7 @@ fn expand(
             }
         }
 
-        impl<S> ::symfony_container::__private::Injectable<S> for #name {}
+        // Not `S`: a service may itself be named `S`.
+        impl<__SymfonyRequester> ::symfony_container::__private::Injectable<__SymfonyRequester> for #name {}
     })
 }

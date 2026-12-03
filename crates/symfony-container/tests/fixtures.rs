@@ -158,6 +158,16 @@ fn request_scoped_service_is_built_once_per_scope() {
 }
 
 #[test]
+fn trait_object_is_resolved_by_get() {
+    assert_app_test_passes("trait_object_is_resolved_by_get");
+}
+
+#[test]
+fn request_service_is_not_provided_by_the_container() {
+    assert_frozen("request-service-from-container");
+}
+
+#[test]
 fn shared_service_depending_on_a_request_service_fails() {
     assert_frozen("scope-widening");
 }
@@ -180,6 +190,16 @@ fn tuple_struct_fails_in_the_build_script() {
 #[test]
 fn renamed_provider_fails() {
     assert_frozen("renamed-provider");
+}
+
+#[test]
+fn provider_renamed_under_the_key_package_fails() {
+    assert_frozen("renamed-provider-key-package");
+}
+
+#[test]
+fn renamed_runtime_fails() {
+    assert_frozen("renamed-runtime");
 }
 
 #[test]

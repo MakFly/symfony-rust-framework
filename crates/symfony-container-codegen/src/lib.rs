@@ -26,26 +26,29 @@
 //! Limits:
 //! - the scanner starts at `src/lib.rs` (or `src/main.rs` when there is no
 //!   library) and follows `mod` declarations: inline modules, `x.rs`,
-//!   `x/mod.rs` and `#[path]`. It does not evaluate `#[cfg]`: a `#[service]`
-//!   struct in a disabled module or behind a false `#[cfg]` is still
-//!   registered, and the generated code then names a type that does not
-//!   exist. Items produced by macros are not seen;
+//!   `x/mod.rs` and `#[path]`. It evaluates `#[cfg]` on structs and modules
+//!   from the `CARGO_CFG_*` and `CARGO_FEATURE_*` variables; `cfg(test)` is
+//!   false, since the library and its tests share one build script run, so
+//!   a service declared only for tests is not in the container. `cfg_attr`
+//!   and items produced by macros are not seen;
 //! - only direct dependencies are seen: a service of a crate the application
 //!   does not depend on directly is reported as provided by no service;
 //! - dependencies are matched by the last segment of the type name, since a
-//!   build script cannot resolve `use` paths; two services with the same
-//!   name are rejected;
+//!   build script cannot resolve `use` paths in general. `use ... as Alias`
+//!   in the service's own module and `Arc<Self>` are followed; a `type`
+//!   alias is not. Two services with the same name are rejected;
 //! - generated code names a service by its module path, so the struct and
 //!   its modules must be visible from the crate root (public for providers);
 //! - only the application validates the graph: a provider whose service
 //!   depends on a type nobody provides compiles on its own, and the error
 //!   shows up in the first application that builds a container with it;
-//! - a provider renamed in the application's dependencies (directly, or in
-//!   `[workspace.dependencies]` and inherited with `workspace = true`) is
-//!   rejected with an error naming the package and the key, because the
-//!   generated code names providers by their library name. The workspace
-//!   root is the nearest parent `Cargo.toml` with a `[workspace]` table;
-//!   `package.workspace = "<path>"` is not followed;
+//! - a provider or `symfony-container` itself renamed in the dependencies
+//!   (directly, or in `[workspace.dependencies]` and inherited with
+//!   `workspace = true`) is rejected with an error naming the package and the
+//!   key, because the generated code names them by their library name. The
+//!   workspace root is `package.workspace` when set, else the nearest parent
+//!   `Cargo.toml` with a `[workspace]` table. A crate without a build script
+//!   that renames `symfony-container` gets rustc's unresolved path error;
 //! - when a provider's manifest is deleted while Cargo still holds the
 //!   provider as fresh, the application's build script stops with an error
 //!   naming the manifest and `cargo clean -p <provider>`. Making the provider
@@ -87,6 +90,7 @@ fn try_export_services() -> Result<(), String> {
     // set while rustc compiles a crate), so the library name comes from
     // `[lib] name`, else from the package name.
     let manifest = cargo_toml(&manifest_path()?)?;
+    check_runtime_name(&manifest)?;
     let crate_name = manifest
         .string(&["lib", "name"])
         .map_or_else(|| package.replace('-', "_"), str::to_owned);
@@ -114,9 +118,15 @@ fn try_export_services() -> Result<(), String> {
 fn try_generate_container() -> Result<(), String> {
     let mut services = scan_current_crate("crate")?;
     let manifest = cargo_toml(&manifest_path()?)?;
+    check_runtime_name(&manifest)?;
     let mut workspace = None;
     for provider in providers()? {
-        if let Some(error) = rename_error(&manifest, &mut workspace, &provider)? {
+        if let Some(error) = rename_error(
+            &manifest,
+            &mut workspace,
+            &provider.package,
+            &provider.crate_name,
+        )? {
             return Err(error);
         }
         println!("cargo::rerun-if-changed={}", provider.manifest);
@@ -172,17 +182,33 @@ fn providers() -> Result<Vec<Provider>, String> {
     Ok(providers)
 }
 
-/// The error for a dependency key that renames `provider`, if there is one.
-/// `workspace` caches the workspace root manifest, read on first need.
+/// `#[service]` and the generated code name the runtime `::symfony_container`.
+fn check_runtime_name(manifest: &Document) -> Result<(), String> {
+    match rename_error(
+        manifest,
+        &mut None,
+        "symfony-container",
+        "symfony_container",
+    )? {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
+}
+
+/// The error for a dependency key that renames `package`, whose library is
+/// `crate_name`, if there is one. `workspace` caches the workspace root
+/// manifest, read on first need.
 fn rename_error(
     manifest: &Document,
     workspace: &mut Option<Document>,
-    provider: &Provider,
+    package_name: &str,
+    crate_name: &str,
 ) -> Result<Option<String>, String> {
     for dependency in manifest.dependencies() {
         let (package, inherited) = if dependency.workspace {
             if workspace.is_none() {
-                *workspace = Some(workspace_root()?);
+                let manifest_dir = PathBuf::from(env_var("CARGO_MANIFEST_DIR")?);
+                *workspace = Some(workspace_root(&manifest_dir, manifest)?);
             }
             let package = workspace.as_ref().and_then(|root| {
                 root.workspace_dependencies()
@@ -195,8 +221,8 @@ fn rename_error(
             (dependency.package, false)
         };
         // Without `package`, the extern name is the library name already.
-        if package.as_deref() != Some(provider.package.as_str())
-            || dependency.key.replace('-', "_") == provider.crate_name
+        if package.as_deref() != Some(package_name)
+            || dependency.key.replace('-', "_") == crate_name
         {
             continue;
         }
@@ -206,16 +232,21 @@ fn rename_error(
             "in Cargo.toml"
         };
         return Ok(Some(format!(
-            "`{}` is renamed to `{}` {place}; the container names providers by their library name `{}`, so remove the rename",
-            provider.package, dependency.key, provider.crate_name
+            "`{package_name}` is renamed to `{}` {place}; the generated code names it by its library name `{crate_name}`, so remove the rename",
+            dependency.key
         )));
     }
     Ok(None)
 }
 
-/// The nearest `Cargo.toml` with a `[workspace]` table, from the package up.
-fn workspace_root() -> Result<Document, String> {
-    let manifest_dir = PathBuf::from(env_var("CARGO_MANIFEST_DIR")?);
+/// The workspace root manifest: the one `package.workspace` points to, else
+/// the nearest `Cargo.toml` with a `[workspace]` table, from the package up.
+fn workspace_root(manifest_dir: &Path, manifest: &Document) -> Result<Document, String> {
+    if let Some(root) = manifest.string(&["package", "workspace"]) {
+        let path = manifest_dir.join(root).join("Cargo.toml");
+        println!("cargo::rerun-if-changed={}", path.display());
+        return cargo_toml(&path);
+    }
     for dir in manifest_dir.ancestors() {
         let path = dir.join("Cargo.toml");
         if !path.is_file() {
@@ -246,14 +277,35 @@ fn scan_current_crate(crate_path: &str) -> Result<Vec<ServiceInfo>, String> {
     // are listed one by one.
     println!("cargo::rerun-if-changed=Cargo.toml");
     println!("cargo::rerun-if-changed=src");
-    let (services, files) = scan::scan_crate(&manifest_dir, &package, &root, crate_path)?;
-    for file in files
-        .iter()
-        .filter(|file| !file.starts_with(manifest_dir.join("src")))
-    {
+    let (services, files) = scan::scan_crate(&manifest_dir, &package, &root, crate_path, &cfg)?;
+    // Scanned files are canonical: compare them with the canonical `src`.
+    let src = fs::canonicalize(manifest_dir.join("src"))
+        .map_err(|error| format!("cannot resolve {}/src: {error}", manifest_dir.display()))?;
+    for file in files.iter().filter(|file| !file.starts_with(&src)) {
         println!("cargo::rerun-if-changed={}", file.display());
     }
     Ok(services)
+}
+
+/// Answers a `#[cfg]` predicate for the crate being built, from the
+/// `CARGO_CFG_*` and `CARGO_FEATURE_*` variables Cargo gives build scripts.
+/// `test` is false: the container is shared by the library and its tests.
+fn cfg(name: &str, value: Option<&str>) -> bool {
+    match (name, value) {
+        ("test", _) => false,
+        ("feature", Some(feature)) => env::var_os(format!(
+            "CARGO_FEATURE_{}",
+            feature.to_uppercase().replace('-', "_")
+        ))
+        .is_some(),
+        (name, value) => {
+            let set = env::var(format!("CARGO_CFG_{}", name.to_uppercase()));
+            match value {
+                None => set.is_ok(),
+                Some(value) => set.is_ok_and(|values| values.split(',').any(|v| v == value)),
+            }
+        }
+    }
 }
 
 fn manifest_path() -> Result<PathBuf, String> {
@@ -293,14 +345,6 @@ fn env_var(key: &str) -> Result<String, String> {
 mod tests {
     use super::*;
 
-    fn provider(package: &str, crate_name: &str) -> Provider {
-        Provider {
-            package: package.to_owned(),
-            crate_name: crate_name.to_owned(),
-            manifest: String::new(),
-        }
-    }
-
     fn rename(
         app: &str,
         workspace: Option<&str>,
@@ -309,12 +353,12 @@ mod tests {
     ) -> Option<String> {
         let app = cargo_toml::parse(app).unwrap();
         let mut workspace = workspace.map(|text| cargo_toml::parse(text).unwrap());
-        rename_error(&app, &mut workspace, &provider(package, crate_name)).unwrap()
+        rename_error(&app, &mut workspace, package, crate_name).unwrap()
     }
 
     #[test]
     fn renamed_provider_is_found_by_its_key() {
-        let message = "`my-bundle` is renamed to `mailer` in Cargo.toml; the container names providers by their library name `my_bundle`, so remove the rename";
+        let message = "`my-bundle` is renamed to `mailer` in Cargo.toml; the generated code names it by its library name `my_bundle`, so remove the rename";
         for app in [
             "[dependencies]\nmailer = { package = \"my-bundle\", path = \"../b\" }\n",
             "[dependencies.mailer]\npackage = \"my-bundle\"\n",
@@ -334,7 +378,7 @@ mod tests {
         assert_eq!(
             rename(app, None, "my-bundle", "my_bundle").as_deref(),
             Some(
-                "`my-bundle` is renamed to `package` in Cargo.toml; the container names providers by their library name `my_bundle`, so remove the rename"
+                "`my-bundle` is renamed to `package` in Cargo.toml; the generated code names it by its library name `my_bundle`, so remove the rename"
             )
         );
     }
@@ -351,7 +395,7 @@ mod tests {
             )
             .as_deref(),
             Some(
-                "`my-bundle` is renamed to `mailer` in `[workspace.dependencies]` and inherited with `workspace = true`; the container names providers by their library name `my_bundle`, so remove the rename"
+                "`my-bundle` is renamed to `mailer` in `[workspace.dependencies]` and inherited with `workspace = true`; the generated code names it by its library name `my_bundle`, so remove the rename"
             )
         );
         let plain = "[workspace]\n[workspace.dependencies]\nmy-bundle = { path = \"b\" }\n";
@@ -398,5 +442,28 @@ mod tests {
         assert_eq!(service.dependencies, ["Clock", "Format"]);
         assert!(parse_manifest_line("bundle::log::Logger\tbundle/src/log.rs:3\t").is_none());
         assert!(parse_manifest_line("a\tb\tsession\t").is_none());
+    }
+
+    #[test]
+    fn workspace_root_follows_package_workspace() {
+        let dir = env::temp_dir().join(format!(
+            "symfony-container-codegen-root-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("root")).unwrap();
+        fs::create_dir_all(dir.join("member")).unwrap();
+        fs::write(
+            dir.join("root/Cargo.toml"),
+            "[workspace]\nmembers = [\"../member\"]\n[workspace.dependencies]\nmailer = { package = \"my-bundle\", path = \"b\" }\n",
+        )
+        .unwrap();
+        let member =
+            cargo_toml::parse("[package]\nname = \"app\"\nworkspace = \"../root\"\n").unwrap();
+        let root = workspace_root(&dir.join("member"), &member).unwrap();
+        assert_eq!(
+            root.workspace_dependencies()[0].package.as_deref(),
+            Some("my-bundle")
+        );
     }
 }

@@ -4,7 +4,7 @@
 //! No TOML crate is allowed in this workspace, so this is a small parser of
 //! TOML 1.0 documents: tables, array tables, dotted and quoted keys, every
 //! string form, arrays and inline tables (both may span lines). It keeps
-//! strings and booleans and flattens everything into full key paths, so
+//! strings (multi-line ones too) and booleans and flattens everything into full key paths, so
 //! `[dependencies.mailer] package = "x"`, `[dependencies] mailer.package =
 //! "x"` and `mailer = { package = "x" }` all give
 //! `dependencies.mailer.package = "x"`. Cargo has already validated the file
@@ -239,8 +239,8 @@ impl Parser {
 
     fn value(&mut self, path: Vec<String>) -> Result<(), String> {
         let value = match self.peek() {
-            Some('"') if self.starts_with("\"\"\"") => self.multiline_string('"')?,
-            Some('\'') if self.starts_with("'''") => self.multiline_string('\'')?,
+            Some('"') if self.starts_with("\"\"\"") => Value::Str(self.multiline_string('"')?),
+            Some('\'') if self.starts_with("'''") => Value::Str(self.multiline_string('\'')?),
             Some('"') => Value::Str(self.basic_string()?),
             Some('\'') => Value::Str(self.literal_string()?),
             Some('{') => return self.inline_table(path),
@@ -312,27 +312,48 @@ impl Parser {
         Ok(value)
     }
 
-    /// Skips a `"""` or `'''` string; no dependency field is written that way.
-    fn multiline_string(&mut self, quote: char) -> Result<Value, String> {
-        let delimiter: String = [quote; 3].iter().collect();
+    /// A `"""` (with escapes) or `'''` (raw) string.
+    fn multiline_string(&mut self, quote: char) -> Result<String, String> {
         self.pos += 3;
+        // A line break right after the opening delimiter is not content.
+        if self.starts_with("\r\n") {
+            self.pos += 2;
+        } else if self.peek() == Some('\n') {
+            self.pos += 1;
+        }
+        let mut value = String::new();
         loop {
-            if self.pos >= self.chars.len() {
-                return Err("unterminated multi-line string".to_owned());
-            }
-            if quote == '"' && self.peek() == Some('\\') {
-                self.pos += 2;
-            } else if self.starts_with(&delimiter) {
-                self.pos += 3;
-                // Up to two quotes may sit right before the closing delimiter.
-                for _ in 0..2 {
-                    if self.peek() == Some(quote) {
-                        self.pos += 1;
+            match self.peek() {
+                None => return Err("unterminated multi-line string".to_owned()),
+                Some(char) if char == quote => {
+                    let run = self.chars[self.pos..]
+                        .iter()
+                        .take_while(|&&c| c == quote)
+                        .count();
+                    if run >= 3 {
+                        // Up to two quotes may sit right before the closing delimiter.
+                        value.extend(std::iter::repeat_n(quote, (run - 3).min(2)));
+                        self.pos += 3 + (run - 3).min(2);
+                        return Ok(value);
+                    }
+                    value.extend(std::iter::repeat_n(quote, run));
+                    self.pos += run;
+                }
+                Some('\\') if quote == '"' => {
+                    self.pos += 1;
+                    // A backslash ending a line trims the whitespace that follows.
+                    let rest = &self.chars[self.pos..];
+                    let blank = rest.iter().take_while(|c| c.is_whitespace()).count();
+                    if rest[..blank].contains(&'\n') {
+                        self.pos += blank;
+                    } else {
+                        value.push(self.escape()?);
                     }
                 }
-                return Ok(Value::Other);
-            } else {
-                self.pos += 1;
+                Some(char) => {
+                    self.pos += 1;
+                    value.push(char);
+                }
             }
         }
     }
@@ -511,6 +532,27 @@ mod tests {
         assert_eq!(
             parse("[package]\nname = \"a\" \"b\"\n").unwrap_err(),
             "line 2: expected the end of the line"
+        );
+    }
+
+    #[test]
+    fn multi_line_strings_keep_their_value() {
+        let document = parse(
+            "[dependencies]\npackage = { package = '''my-bundle''', path = \"../b\" }\n\
+             mailer = { package = \"\"\"\nmy-\\\n   bundle\"\"\" }\n\
+             [package]\ndescription = \"\"\"say \"\"hi\"\"\"\"\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            document.dependencies(),
+            [
+                dependency("mailer", Some("my-bundle"), false),
+                dependency("package", Some("my-bundle"), false),
+            ]
+        );
+        assert_eq!(
+            document.string(&["package", "description"]),
+            Some("say \"\"hi\"\"")
         );
     }
 }

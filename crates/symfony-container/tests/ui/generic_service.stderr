@@ -1,0 +1,5 @@
+error: `Cache` cannot have generic parameters, the container builds one concrete type per service
+ --> tests/ui/generic_service.rs:6:17
+  |
+6 | pub struct Cache<T> {
+  |                 ^^^

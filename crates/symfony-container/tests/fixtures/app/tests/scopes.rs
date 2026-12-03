@@ -5,7 +5,7 @@ use std::sync::Arc;
 use bundle::greeting::Greeter;
 use bundle::log::Logger;
 use symfony_container_fixture_app::Container;
-use symfony_container_fixture_app::services::Welcome;
+use symfony_container_fixture_app::services::{Greeting, Welcome};
 use symfony_container_fixture_app::services::request::{Handler, RequestContext};
 
 #[test]
@@ -37,4 +37,12 @@ fn request_scoped_service_is_built_once_per_scope() {
         &second.get::<RequestContext>()
     ));
     assert!(Arc::ptr_eq(&handler.context.logger, &container.get::<Logger>()));
+}
+
+#[test]
+fn trait_object_is_resolved_by_get() {
+    let container = Container::build();
+    let greeting = container.get::<dyn Greeting>();
+
+    assert_eq!(greeting.hello(), "[log] Hello, you");
 }

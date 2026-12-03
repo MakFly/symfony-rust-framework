@@ -96,12 +96,37 @@ dependencies = [
 ]
 
 [[package]]
+name = "symfony-container-fixture-renamed-provider-key-package"
+version = "0.0.0"
+dependencies = [
+ "symfony-container",
+ "symfony-container-codegen",
+ "symfony-container-fixture-bundle",
+]
+
+[[package]]
+name = "symfony-container-fixture-renamed-runtime"
+version = "0.0.0"
+dependencies = [
+ "symfony-container",
+ "symfony-container-codegen",
+]
+
+[[package]]
 name = "symfony-container-fixture-renamed-workspace-provider"
 version = "0.0.0"
 dependencies = [
  "symfony-container",
  "symfony-container-codegen",
  "symfony-container-fixture-bundle",
+]
+
+[[package]]
+name = "symfony-container-fixture-request-service-from-container"
+version = "0.0.0"
+dependencies = [
+ "symfony-container",
+ "symfony-container-codegen",
 ]
 
 [[package]]

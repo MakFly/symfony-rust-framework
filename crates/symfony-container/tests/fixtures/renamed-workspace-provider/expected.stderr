@@ -1,2 +1,2 @@
-error: symfony-container-fixture-renamed-workspace-provider@0.0.0: `symfony-container-fixture-bundle` is renamed to `mailer` in `[workspace.dependencies]` and inherited with `workspace = true`; the container names providers by their library name `bundle`, so remove the rename
+error: symfony-container-fixture-renamed-workspace-provider@0.0.0: `symfony-container-fixture-bundle` is renamed to `mailer` in `[workspace.dependencies]` and inherited with `workspace = true`; the generated code names it by its library name `bundle`, so remove the rename
 error: build script logged errors
