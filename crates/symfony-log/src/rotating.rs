@@ -19,6 +19,9 @@ pub(crate) struct RotatingFile {
     extension: String,
     max_files: usize,
     current: Option<(String, File)>,
+    /// The old files were deleted since `current` was opened; a failed
+    /// deletion is retried on the next write.
+    pruned: bool,
 }
 
 impl RotatingFile {
@@ -44,11 +47,12 @@ impl RotatingFile {
             extension,
             max_files,
             current: None,
+            pruned: true,
         })
     }
 
-    /// The file of `date`, created if needed; opening a new one prunes the
-    /// oldest.
+    /// The file of `date`, created if needed; opening a new one marks the
+    /// oldest for deletion.
     fn file(&mut self, date: &str) -> io::Result<&mut File> {
         if self.current.as_ref().is_none_or(|(open, _)| open != date) {
             let path = self
@@ -56,7 +60,7 @@ impl RotatingFile {
                 .join(format!("{}-{date}{}", self.stem, self.extension));
             let file = OpenOptions::new().create(true).append(true).open(path)?;
             self.current = Some((date.to_owned(), file));
-            self.prune()?;
+            self.pruned = false;
         }
         Ok(&mut self.current.as_mut().expect("opened above").1)
     }
@@ -105,6 +109,10 @@ impl Write for RotatingFile {
         let date = std::str::from_utf8(&message[..split]).map_err(io::Error::other)?;
         let date = date.to_owned();
         self.file(&date)?.write_all(&message[split + 1..])?;
+        // After the line, best effort: a failed deletion never loses it.
+        if !self.pruned {
+            self.pruned = self.prune().is_ok();
+        }
         Ok(message.len())
     }
 
@@ -113,5 +121,34 @@ impl Write for RotatingFile {
             Some((_, file)) => file.flush(),
             None => Ok(()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_pruning_keeps_the_line_and_is_retried_on_the_next_write() {
+        let dir = std::env::temp_dir().join(format!("symfony-log-prune-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        // An old dated entry that `remove_file` cannot delete: a directory.
+        let old = dir.join("prod-2023-11-13.log");
+        fs::create_dir_all(&old).unwrap();
+        let mut file = RotatingFile::new(&dir.join("prod.log"), 1).unwrap();
+
+        file.write_all(b"2023-11-14\nfirst\n").unwrap();
+        assert!(old.is_dir());
+        // The deletion can succeed now: the next write of the day retries it.
+        fs::remove_dir(&old).unwrap();
+        fs::write(&old, "").unwrap();
+        file.write_all(b"2023-11-14\nsecond\n").unwrap();
+
+        assert!(!old.exists());
+        assert_eq!(
+            fs::read_to_string(dir.join("prod-2023-11-14.log")).unwrap(),
+            "first\nsecond\n"
+        );
+        fs::remove_dir_all(&dir).unwrap();
     }
 }
