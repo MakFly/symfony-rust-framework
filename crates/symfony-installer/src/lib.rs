@@ -7,9 +7,10 @@
 //! cargo run -p symfony-installer -- new mon-api --rust
 //! ```
 //!
-//! [`new_project`] copies `skeleton/` into the target directory, names the
-//! package after the directory, and points the `symfony` dependency at this
-//! checkout's `crates/symfony` with an absolute path. Nothing is published
+//! [`new_project`] copies `skeleton/`, without its local files, into the
+//! target directory, names the package after the directory, and points the
+//! `symfony` dependency at this checkout's `crates/symfony` with an absolute
+//! path. Nothing is published
 //! to crates.io, so a path dependency is the simplest way for the project to
 //! build: no registry, no `[patch]`, and moving the project elsewhere on the
 //! machine keeps it building. Both paths are fixed when this crate is
@@ -47,10 +48,21 @@ fn io_error(path: &Path) -> impl FnOnce(io::Error) -> InstallError + '_ {
     }
 }
 
-/// Creates the project `target` from the skeleton; its package is named
-/// after the last component of `target`, which must not exist yet. On
-/// failure, the directory is removed.
+/// Creates the project `target` from `skeleton/`; see [`new_project_from`].
 pub fn new_project(target: &Path) -> Result<(), InstallError> {
+    new_project_from(Path::new(SKELETON_DIR), target)
+}
+
+/// Creates the project `target` from the skeleton at `skeleton`; its
+/// package is named after the last component of `target`, which must not
+/// exist yet. Creating `target` is the existence check, so two runs on one
+/// path cannot both pass it; on a later failure, this call removes the
+/// directory it created.
+///
+/// Local files are not copied: `.env.local` and `.env.*.local` at any depth
+/// (they may hold secrets) and the root `target/`, the paths the skeleton's
+/// `.gitignore` lists.
+pub fn new_project_from(skeleton: &Path, target: &Path) -> Result<(), InstallError> {
     let name = target
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
@@ -58,14 +70,15 @@ pub fn new_project(target: &Path) -> Result<(), InstallError> {
     if !is_package_name(&name) {
         return Err(InstallError::InvalidName(name));
     }
-    if target.exists() {
-        return Err(InstallError::Exists(target.to_owned()));
-    }
     let framework = fs::canonicalize(FRAMEWORK_DIR).map_err(io_error(Path::new(FRAMEWORK_DIR)))?;
-    let result = copy_dir(Path::new(SKELETON_DIR), target, true)
-        .and_then(|()| rename_package(target, &name, &framework));
+    fs::create_dir(target).map_err(|source| match source.kind() {
+        io::ErrorKind::AlreadyExists => InstallError::Exists(target.to_owned()),
+        _ => io_error(target)(source),
+    })?;
+    let result =
+        copy_dir(skeleton, target, true).and_then(|()| rename_package(target, &name, &framework));
     if result.is_err() {
-        // Ours alone: `target` did not exist before this call.
+        // Created by this call above, so ours alone.
         let _ = fs::remove_dir_all(target);
     }
     result
@@ -81,18 +94,24 @@ fn is_package_name(name: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
-/// Copies `from` into the new directory `to`; at the root, skips the
-/// skeleton's own build output.
+/// A file or directory the skeleton's `.gitignore` ignores: `/target`,
+/// `.env.local` and `.env.*.local` (the second pattern covers the first).
+fn is_local(name: &str, root: bool) -> bool {
+    (root && name == "target") || (name.starts_with(".env.") && name.ends_with(".local"))
+}
+
+/// Copies the content of `from` into the existing directory `to`, except
+/// local files.
 fn copy_dir(from: &Path, to: &Path, root: bool) -> Result<(), InstallError> {
-    fs::create_dir(to).map_err(io_error(to))?;
     for entry in fs::read_dir(from).map_err(io_error(from))? {
         let entry = entry.map_err(io_error(from))?;
-        let source = entry.path();
-        let destination = to.join(entry.file_name());
-        if root && entry.file_name() == "target" {
+        if is_local(&entry.file_name().to_string_lossy(), root) {
             continue;
         }
+        let source = entry.path();
+        let destination = to.join(entry.file_name());
         if entry.file_type().map_err(io_error(&source))?.is_dir() {
+            fs::create_dir(&destination).map_err(io_error(&destination))?;
             copy_dir(&source, &destination, false)?;
         } else {
             fs::copy(&source, &destination).map_err(io_error(&source))?;
