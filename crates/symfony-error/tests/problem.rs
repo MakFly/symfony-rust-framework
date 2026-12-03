@@ -2,6 +2,8 @@
 //! review finding.
 
 use std::fmt;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context, Poll};
 
 use axum::body::{Body, to_bytes};
@@ -345,4 +347,129 @@ async fn question_mark_accepts_a_tower_box_error() {
         .layer(ProblemLayer::new(true));
     let body = problem_body(send(router, "GET", "/").await).await;
     assert_eq!(body["detail"], "upstream refused");
+}
+
+#[derive(Clone, Default)]
+struct FailsReady {
+    polls: Arc<AtomicUsize>,
+    calls: Arc<AtomicUsize>,
+}
+
+impl Service<Request<Body>> for FailsReady {
+    type Response = Response;
+    type Error = BoxError;
+    type Future = std::future::Ready<Result<Response, BoxError>>;
+
+    fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<Result<(), BoxError>> {
+        self.polls.fetch_add(1, Ordering::SeqCst);
+        Poll::Ready(Err("backend gone".into()))
+    }
+
+    fn call(&mut self, _: Request<Body>) -> Self::Future {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        std::future::ready(Ok(Response::new(Body::empty())))
+    }
+}
+
+// Round 2, finding 1: a `poll_ready` error is terminal, the inner service is
+// never polled or called afterwards.
+#[tokio::test]
+async fn poll_ready_error_is_terminal() {
+    let inner = FailsReady::default();
+    let (polls, calls) = (inner.polls.clone(), inner.calls.clone());
+    let mut service = ProblemLayer::new(false).layer(inner);
+    for _ in 0..2 {
+        let response = service
+            .ready()
+            .await
+            .unwrap()
+            .call(Request::new(Body::empty()))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    }
+    assert_eq!(polls.load(Ordering::SeqCst), 1);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+}
+
+// Round 2, finding 4: the debug body drops the old `Content-Encoding`.
+#[tokio::test]
+async fn dev_problem_drops_the_old_content_encoding() {
+    let router = Router::new()
+        .route(
+            "/",
+            get(|| async {
+                (
+                    [(header::CONTENT_ENCODING, "gzip")],
+                    Error::from(LoadFailed(DatabaseDown)),
+                )
+            }),
+        )
+        .layer(ProblemLayer::new(true));
+    let response = send(router, "GET", "/").await;
+    assert!(!response.headers().contains_key(header::CONTENT_ENCODING));
+    assert_eq!(
+        problem_body(response).await["detail"],
+        "could not load user 42"
+    );
+}
+
+async fn unavailable(mut response: Response) -> Response {
+    *response.status_mut() = StatusCode::SERVICE_UNAVAILABLE;
+    response
+        .headers_mut()
+        .insert(header::RETRY_AFTER, "30".parse().unwrap());
+    response
+}
+
+// Round 2, finding 5: debug mode keeps a status set by an inner middleware.
+#[tokio::test]
+async fn dev_problem_keeps_the_status_set_by_an_inner_middleware() {
+    let router = Router::new()
+        .route("/error", get(failing))
+        .layer(map_response(unavailable))
+        .layer(ProblemLayer::new(true));
+    let response = send(router, "GET", "/error").await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(response.headers()[header::RETRY_AFTER], "30");
+    let body = problem_body(response).await;
+    assert_eq!(body["status"], 503);
+    assert_eq!(body["detail"], "could not load user 42");
+}
+
+// Round 2, finding 6: a tower error keeps its concrete class.
+#[tokio::test]
+async fn tower_error_keeps_its_concrete_class() {
+    let failing = service_fn(|_: Request<Body>| async {
+        Err::<Response, LoadFailed>(LoadFailed(DatabaseDown))
+    });
+    let response = ProblemLayer::new(true)
+        .layer(failing)
+        .oneshot(Request::new(Body::empty()))
+        .await
+        .unwrap();
+    assert_eq!(problem_body(response).await["class"], "problem::LoadFailed");
+}
+
+// Round 2, finding 7: a handler-built 500 renders what the handler set, and
+// gets no `class` or `trace` (the documented rule).
+#[tokio::test]
+async fn dev_handler_built_500_has_its_detail_and_no_trace() {
+    let router = Router::new()
+        .route(
+            "/",
+            get(|| async {
+                Problem::new(StatusCode::INTERNAL_SERVER_ERROR).with_detail("cache warmup failed")
+            }),
+        )
+        .layer(ProblemLayer::new(true));
+    assert_eq!(
+        problem_body(send(router, "GET", "/").await).await,
+        json!({
+            "type": "https://tools.ietf.org/html/rfc2616#section-10",
+            "title": "An error occurred",
+            "status": 500,
+            "detail": "cache warmup failed",
+        })
+    );
 }

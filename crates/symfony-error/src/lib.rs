@@ -12,8 +12,10 @@
 //! - [`Error`]: what a handler returns with `?` for an error it does not
 //!   handle. It renders as a 500 problem that never leaks the message.
 //! - [`ProblemLayer`]: the `ErrorListener` equivalent. It turns panics and
-//!   tower errors into 500 problems and, when `debug` is on, adds the
-//!   message and the trace to every 500 problem.
+//!   tower errors into 500 problems and, when `debug` is on, renders the
+//!   full 500 problem: its `detail` and, for unhandled errors and panics,
+//!   `class` and `trace`. A 500 built by the handler keeps the fields it
+//!   set.
 //!
 //! Rules for what leaves the process:
 //!
@@ -24,11 +26,15 @@
 //!   `debug` on, a second log line carries the message under the same id.
 //! - The first [`ProblemLayer::new`] installs a process-wide panic hook that
 //!   wraps the previous one. A panic raised while a [`ProblemService`] polls
-//!   its inner service skips the previous hook (so nothing reaches stderr)
-//!   and records its location for the problem `trace`. Other panics go to
-//!   the previous hook unchanged. An application that replaces the hook
-//!   later loses both: panic messages reach stderr again and dev problems
-//!   have no location.
+//!   its inner service skips the previous hook (so nothing reaches stderr):
+//!   the hook logs `error.id` and `panic.location` instead, whether the
+//!   panic is then caught by the layer or by the handler itself, and records
+//!   both for the problem. Other panics, and every panic when built with
+//!   `panic = "abort"`, go to the previous hook unchanged. An application
+//!   that replaces the hook later loses this: panic messages reach stderr
+//!   again and dev problems have no location. Create the first layer before
+//!   spawning threads: std has no stable way to swap the hook atomically, so
+//!   a panic on another thread during the swap gets the default hook.
 //! - The `{{ value }}` violation parameter (the rejected input) is never
 //!   serialized.
 //! - [`empty_errors_as_problem`]: opt-in, renders axum's body-less 404 and
@@ -278,6 +284,12 @@ impl fmt::Debug for Error {
 
 impl IntoResponse for Error {
     fn into_response(self) -> Response {
+        self.render()
+    }
+}
+
+impl Error {
+    fn render(&self) -> Response {
         let id = Uuid::new_v4();
         tracing::error!(error.id = %id, error.class = self.class, "unhandled error");
         let mut trace = Vec::new();
@@ -324,7 +336,9 @@ impl<S> Layer<S> for ProblemLayer {
 }
 
 /// Service built by [`ProblemLayer`]. It never fails: a `poll_ready` or
-/// `call` error of the inner service becomes a 500 problem response.
+/// `call` error of the inner service becomes a 500 problem response. A
+/// `poll_ready` error is terminal: every later request gets a 500 and the
+/// inner service is never polled or called again.
 #[derive(Debug)]
 pub struct ProblemService<S> {
     inner: S,
@@ -356,15 +370,15 @@ where
         if self.ready_error.is_none()
             && let Err(error) = ready!(self.inner.poll_ready(cx))
         {
-            self.ready_error = Some(Error::from(error.into()));
+            self.ready_error = Some(Error::from(error));
         }
         Poll::Ready(Ok(()))
     }
 
     fn call(&mut self, request: Request<B>) -> Self::Future {
         let debug = self.debug;
-        if let Some(error) = self.ready_error.take() {
-            return Box::pin(std::future::ready(Ok(finish(error.into_response(), debug))));
+        if let Some(error) = &self.ready_error {
+            return Box::pin(std::future::ready(Ok(finish(error.render(), debug))));
         }
         let future = match catch_panic(|| self.inner.call(request)) {
             Ok(future) => future,
@@ -380,7 +394,7 @@ where
             .await;
             let response = match outcome {
                 Ok(Ok(response)) => response,
-                Ok(Err(error)) => Error::from(error.into()).into_response(),
+                Ok(Err(error)) => Error::from(error).into_response(),
                 Err(panic) => return Ok(panic.into_response(debug)),
             };
             Ok(finish(response, debug))
@@ -389,15 +403,18 @@ where
 }
 
 /// In debug mode, swaps the public 500 body for the full problem, keeping
-/// the response's status, headers and extensions.
+/// the response's status (an inner middleware may have changed it), headers
+/// and extensions.
 fn finish(response: Response, debug: bool) -> Response {
     if !debug {
         return response;
     }
-    let Some(DebugProblem { problem, id }) = response.extensions().get::<DebugProblem>().cloned()
+    let Some(DebugProblem { mut problem, id }) =
+        response.extensions().get::<DebugProblem>().cloned()
     else {
         return response;
     };
+    problem.status = response.status();
     if let (Some(id), Some(detail)) = (id, &problem.detail) {
         tracing::error!(error.id = %id, error.detail = %detail, "unhandled error detail");
     }
@@ -405,16 +422,17 @@ fn finish(response: Response, debug: bool) -> Response {
 }
 
 /// Replaces the body with the problem's JSON, keeping status, headers and
-/// extensions, and drops a stale `Content-Length`.
+/// extensions, and drops the old body's `Content-Length` and
+/// `Content-Encoding`.
 fn with_problem_body(response: Response, problem: &Problem) -> Response {
     let (mut parts, _) = response.into_parts();
-    let (problem_parts, body) = problem.render().into_parts();
+    let body = problem.render().into_body();
     parts.headers.remove(header::CONTENT_LENGTH);
+    parts.headers.remove(header::CONTENT_ENCODING);
     parts.headers.insert(
         header::CONTENT_TYPE,
         HeaderValue::from_static(PROBLEM_CONTENT_TYPE),
     );
-    parts.status = problem_parts.status;
     Response::from_parts(parts, body)
 }
 
@@ -423,16 +441,20 @@ static PANIC_HOOK: Once = Once::new();
 thread_local! {
     /// True while a [`ProblemService`] runs inner code on this thread.
     static CAPTURING: Cell<bool> = const { Cell::new(false) };
-    /// Location of the last panic captured on this thread.
-    static PANIC_LOCATION: Cell<Option<String>> = const { Cell::new(None) };
+    /// Correlation id and location of the last panic captured on this thread.
+    static CAPTURED_PANIC: Cell<Option<(Uuid, Option<String>)>> = const { Cell::new(None) };
 }
 
 fn install_panic_hook() {
     PANIC_HOOK.call_once(|| {
         let previous = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
-            if CAPTURING.get() {
-                PANIC_LOCATION.set(info.location().map(ToString::to_string));
+            if CAPTURING.get() && cfg!(panic = "unwind") {
+                let id = Uuid::new_v4();
+                let location = info.location().map(ToString::to_string);
+                let logged = location.as_deref().unwrap_or("unknown");
+                tracing::error!(error.id = %id, panic.location = logged, "panic");
+                CAPTURED_PANIC.set(Some((id, location)));
             } else {
                 previous(info);
             }
@@ -442,28 +464,27 @@ fn install_panic_hook() {
 
 /// A panic caught by [`ProblemService`]. The hook runs on the panicking
 /// thread before unwinding, and `catch_unwind` returns on that same thread,
-/// so the thread-local location belongs to this panic.
+/// so the thread-local id and location belong to this panic. Both are
+/// missing when the application replaced the hook.
 struct Panic {
     payload: Box<dyn Any + Send>,
-    location: Option<String>,
+    captured: Option<(Uuid, Option<String>)>,
 }
 
 fn catch_panic<R>(f: impl FnOnce() -> R) -> Result<R, Panic> {
     let was_capturing = CAPTURING.replace(true);
-    PANIC_LOCATION.set(None);
+    CAPTURED_PANIC.set(None);
     let result = catch_unwind(AssertUnwindSafe(f));
     CAPTURING.set(was_capturing);
     result.map_err(|payload| Panic {
         payload,
-        location: PANIC_LOCATION.take(),
+        captured: CAPTURED_PANIC.take(),
     })
 }
 
 impl Panic {
     fn into_response(self, debug: bool) -> Response {
-        let id = Uuid::new_v4();
-        let location = self.location.as_deref().unwrap_or("unknown");
-        tracing::error!(error.id = %id, panic.location = location, "panic");
+        let (id, location) = self.captured.unwrap_or_else(|| (Uuid::new_v4(), None));
         let detail = self
             .payload
             .downcast_ref::<&str>()
@@ -472,7 +493,7 @@ impl Panic {
             .unwrap_or_else(|| "panic with a non-string payload".to_owned());
         let problem = Problem {
             detail: Some(detail),
-            trace: Some(self.location.into_iter().collect()),
+            trace: Some(location.into_iter().collect()),
             ..Problem::new(StatusCode::INTERNAL_SERVER_ERROR)
         };
         finish(problem.into_response_with_id(Some(id)), debug)
