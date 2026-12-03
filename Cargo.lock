@@ -664,14 +664,28 @@ dependencies = [
 [[package]]
 name = "symfony-container"
 version = "0.0.0"
+dependencies = [
+ "symfony-container-macros",
+ "trybuild",
+]
 
 [[package]]
 name = "symfony-container-codegen"
 version = "0.0.0"
+dependencies = [
+ "proc-macro2",
+ "syn 3.0.10",
+]
 
 [[package]]
 name = "symfony-container-macros"
 version = "0.0.0"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "symfony-container-codegen",
+ "syn 3.0.10",
+]
 
 [[package]]
 name = "symfony-error"

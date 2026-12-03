@@ -1,0 +1,12 @@
+[package]
+name = "symfony-container-fixture-name-conflict"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+symfony-container.workspace = true
+symfony-container-fixture-bundle.workspace = true
+
+[build-dependencies]
+symfony-container-codegen.workspace = true

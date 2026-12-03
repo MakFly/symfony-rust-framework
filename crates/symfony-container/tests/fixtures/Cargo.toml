@@ -1,0 +1,36 @@
+# Not part of the root workspace: `symfony-container/tests/fixtures.rs` runs
+# Cargo on these crates. `bundle` exports services, `unexported` declares one
+# without exporting it, `app` builds a container and has its own tests; every
+# other member must fail `cargo check` with the `expected.stderr` frozen next
+# to it.
+[workspace]
+resolver = "3"
+members = [
+    "app",
+    "bundle",
+    "cfg-test-alias",
+    "cfg-test-service",
+    "cycle",
+    "invalid-field",
+    "missing-dependency",
+    "name-conflict",
+    "own-cfg",
+    "renamed-provider",
+    "renamed-provider-key-package",
+    "renamed-runtime",
+    "renamed-workspace-provider",
+    "request-service-from-container",
+    "scope-widening",
+    "tuple-struct",
+    "unexported",
+]
+
+[workspace.dependencies]
+# Renamed on purpose: only `renamed-workspace-provider` inherits it.
+mailer = { package = "symfony-container-fixture-bundle", path = "bundle" }
+symfony-container = { path = "../.." }
+symfony-container-codegen = { path = "../../../symfony-container-codegen" }
+symfony-container-fixture-bundle = { path = "bundle" }
+
+[profile.dev]
+debug = false

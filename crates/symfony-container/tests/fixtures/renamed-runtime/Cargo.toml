@@ -1,0 +1,11 @@
+[package]
+name = "symfony-container-fixture-renamed-runtime"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+di = { package = "symfony-container", path = "../../.." }
+
+[build-dependencies]
+symfony-container-codegen.workspace = true

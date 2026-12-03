@@ -1,0 +1,12 @@
+[package]
+name = "symfony-container-fixture-renamed-provider-key-package"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+package = { package = "symfony-container-fixture-bundle", path = "../bundle" }
+symfony-container.workspace = true
+
+[build-dependencies]
+symfony-container-codegen.workspace = true

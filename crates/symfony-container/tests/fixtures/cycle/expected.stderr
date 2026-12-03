@@ -1,0 +1,7 @@
+error: circular dependency: crate::First -> crate::Second -> crate::First
+ --> $OUT_DIR/container.rs:1:1
+  |
+1 | compile_error!("circular dependency: crate::First -> crate::Second -> crate::First");
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: could not compile `symfony-container-fixture-cycle` (lib) due to 1 previous error

@@ -1,0 +1,2 @@
+error: symfony-container-fixture-invalid-field@0.0.0: symfony-container-fixture-invalid-field/src/lib.rs:7: fields of `Reporter` must be `Arc<T>` where `T` is a service
+error: build script logged errors

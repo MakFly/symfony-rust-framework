@@ -1,0 +1,7 @@
+error: shared service `crate::Cart` (symfony-container-fixture-scope-widening/src/lib.rs:9) depends on request-scoped `crate::Session` (symfony-container-fixture-scope-widening/src/lib.rs:6); a shared service is built once and cannot hold a per-request instance
+ --> $OUT_DIR/container.rs:1:1
+  |
+1 | compile_error!("shared service `crate::Cart` (symfony-container-fixture-scope-widening/src/lib.rs:9) depends on request-scoped `crate::Session` (symfony-container-fixture-scope-widening/src/lib.rs:6); a shared service is built once and cannot hold a per-request instance");
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: could not compile `symfony-container-fixture-scope-widening` (lib) due to 1 previous error

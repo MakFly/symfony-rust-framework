@@ -1,0 +1,2 @@
+error: symfony-container-fixture-cfg-test-service@0.0.0: symfony-container-fixture-cfg-test-service/src/lib.rs:7: service `crate::live::LiveDb` sits under a `#[cfg]` that depends on `test`; the library and its unit tests share one generated container, so declare it outside that `#[cfg]`
+error: build script logged errors
