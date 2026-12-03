@@ -46,8 +46,14 @@ pub async fn fail() -> Result<String, KernelError> {
     Err(Rejected.into())
 }
 
+/// An error the error layer renders as a 500 problem.
+#[route(GET, "/broken", name = "broken")]
+pub async fn broken() -> Result<String, symfony::error::Error> {
+    Err(Rejected.into())
+}
+
 pub fn routes() -> Routes<Arc<Container>> {
-    routes![timed, fail]
+    routes![timed, fail, broken]
 }
 
 /// A collector of the application: autoconfigured, the profiler needs no

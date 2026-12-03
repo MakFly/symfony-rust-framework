@@ -7,6 +7,8 @@ use axum::http::{HeaderMap, HeaderName, header};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use symfony_container::service;
+use symfony_error::Problem;
+use symfony_routing::MatchedRoute;
 use symfony_stopwatch::SECTION_EVENT;
 
 use crate::{Collect, CollectorData, DataCollector};
@@ -96,6 +98,15 @@ pub struct RouterDataCollector;
 /// What [`RouterDataCollector`] stores, under `router`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RouterData {
+    /// The matched route's name (Symfony's `_route`), `None` when no route
+    /// matched.
+    pub route: Option<String>,
+    /// Its path as declared, prefix included.
+    pub path: Option<String>,
+    /// Its handler's module path.
+    pub handler: Option<String>,
+    /// Its placeholders, in path order (Symfony's `_route_params`).
+    pub params: Vec<(String, String)>,
     /// Whether the response redirects (a 3xx with a `Location`).
     pub redirect: bool,
     /// Where it redirects to.
@@ -120,7 +131,20 @@ impl DataCollector for RouterDataCollector {
             .flatten()
             .and_then(|value| value.to_str().ok())
             .map(str::to_owned);
+        let matched = response.extensions.get::<MatchedRoute>();
         serde_json::to_value(RouterData {
+            route: matched.map(|route| route.name().to_owned()),
+            path: matched.map(|route| route.info.path.to_owned()),
+            handler: matched.map(|route| route.info.handler.to_owned()),
+            params: matched
+                .map(|route| {
+                    route
+                        .params
+                        .iter()
+                        .map(|(name, value)| ((*name).to_owned(), value.clone()))
+                        .collect()
+                })
+                .unwrap_or_default(),
             redirect: url.is_some(),
             url,
         })
@@ -223,10 +247,10 @@ pub struct ExceptionData {
 /// An error as collected: Symfony's `FlattenException`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FlattenException {
-    /// The error's Rust type.
+    /// The error's Rust type; `panic` for a panic.
     pub class: String,
     pub message: String,
-    /// The messages of its sources, outermost first.
+    /// The messages of its sources, outermost first; a panic's location.
     pub trace: Vec<String>,
     /// The status of the response sent for it.
     pub status_code: u16,
@@ -242,19 +266,32 @@ impl DataCollector for ExceptionDataCollector {
     }
 
     fn collect(&self, collect: &Collect<'_>) -> serde_json::Result<Value> {
-        let exception = collect.exception().map(|error| {
-            let mut trace = Vec::new();
-            let mut cause = error.error().source();
-            while let Some(source) = cause {
-                trace.push(source.to_string());
-                cause = source.source();
-            }
-            FlattenException {
-                class: error.type_name().to_owned(),
-                message: error.to_string(),
-                trace,
-                status_code: collect.response().status.as_u16(),
-            }
+        let status_code = collect.response().status.as_u16();
+        // An error the error layer rendered (a handler's `symfony_error::Error`
+        // or a panic), readable in debug mode only, which is when the
+        // profiler runs; else one the kernel dispatched to `kernel.exception`.
+        let rendered =
+            Problem::unhandled(&collect.response().extensions).map(|problem| FlattenException {
+                class: problem.class().unwrap_or("panic").to_owned(),
+                message: problem.detail().unwrap_or_default().to_owned(),
+                trace: problem.trace().unwrap_or_default().to_vec(),
+                status_code,
+            });
+        let exception = rendered.or_else(|| {
+            collect.exception().map(|error| {
+                let mut trace = Vec::new();
+                let mut cause = error.error().source();
+                while let Some(source) = cause {
+                    trace.push(source.to_string());
+                    cause = source.source();
+                }
+                FlattenException {
+                    class: error.type_name().to_owned(),
+                    message: error.to_string(),
+                    trace,
+                    status_code,
+                }
+            })
         });
         serde_json::to_value(ExceptionData { exception })
     }

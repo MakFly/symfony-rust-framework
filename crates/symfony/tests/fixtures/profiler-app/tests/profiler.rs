@@ -177,6 +177,9 @@ async fn base_collectors_and_an_application_collector_fill_the_profile(client: C
     assert_eq!(request.status_text, "OK");
 
     let router = profile.collector::<RouterData>().unwrap();
+    assert_eq!(router.route.as_deref(), Some("timed"));
+    assert_eq!(router.path.as_deref(), Some("/timed/{id}"));
+    assert_eq!(router.params, [("id".to_owned(), "42".to_owned())]);
     assert!(!router.redirect);
 
     let time = profile.collector::<TimeData>().unwrap();
@@ -212,6 +215,17 @@ async fn base_collectors_and_an_application_collector_fill_the_profile(client: C
     assert_eq!(exception.message, "the payment was rejected");
     assert_eq!(exception.status_code, 500);
     assert_eq!(profile.collector::<CountingData>().unwrap().call, 2);
+
+    client
+        .request(Method::GET, "/broken")
+        .await
+        .assert_response_status_code_same(500);
+    let profile = client.get_profile().await.unwrap();
+    let exception = profile.collector::<ExceptionData>().unwrap().exception.unwrap();
+    assert_eq!(exception.class, "profiler_app::Rejected");
+    assert_eq!(exception.message, "the payment was rejected");
+    let router = profile.collector::<RouterData>().unwrap();
+    assert_eq!(router.route.as_deref(), Some("broken"));
 }
 
 static TEST_ENV: OnceLock<Booted> = OnceLock::new();

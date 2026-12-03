@@ -13,7 +13,9 @@ serde_json = "1.0.154"
 symfony-clock = { path = "../symfony-clock" }
 symfony-console = { path = "../symfony-console" }
 symfony-container = { path = "../symfony-container" }
+symfony-error = { path = "../symfony-error" }
 symfony-http-kernel = { path = "../symfony-http-kernel" }
+symfony-routing = { path = "../symfony-routing" }
 symfony-stopwatch = { path = "../symfony-stopwatch" }
 thiserror.workspace = true
 tokio = { version = "1.54.1", default-features = false, features = ["io-std", "io-util", "rt", "sync"] }

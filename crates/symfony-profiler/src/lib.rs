@@ -15,7 +15,9 @@
 //! - Base collectors, autoconfigured services: [`RequestDataCollector`]
 //!   (request and response), [`RouterDataCollector`] (matched route),
 //!   [`TimeDataCollector`] (the request's stopwatch events) and
-//!   [`ExceptionDataCollector`] (the controller's error). Another crate adds
+//!   [`ExceptionDataCollector`] (the controller's error: the 500 problem
+//!   the error layer rendered, or the `kernel.exception` error). Another
+//!   crate adds
 //!   its own (database, Messenger) by implementing [`DataCollector`] on a
 //!   `#[service]`: autoconfiguration tags it and [`DataCollectors`] holds it,
 //!   with no line in this crate.
