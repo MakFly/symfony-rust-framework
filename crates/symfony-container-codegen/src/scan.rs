@@ -298,18 +298,19 @@ impl Walker<'_> {
                             .last()
                             .is_some_and(|segment| segment.ident == "channels") =>
                 {
-                    if self.in_library(&item.attrs, context)? {
-                        let names =
-                            channel_names(item).map_err(|error| located(context.label, &error))?;
-                        self.found.channels.push(ChannelsInfo {
-                            location: format!(
-                                "{}:{}",
-                                context.label,
-                                item.mac.path.segments[0].ident.span().start().line
-                            ),
-                            names,
-                        });
+                    if !self.in_library(&item.attrs, context)? {
+                        continue;
                     }
+                    let names =
+                        channel_names(item).map_err(|error| located(context.label, &error))?;
+                    self.found.channels.push(ChannelsInfo {
+                        location: format!(
+                            "{}:{}",
+                            context.label,
+                            item.mac.path.segments[0].ident.span().start().line
+                        ),
+                        names,
+                    });
                 }
                 _ => {}
             }
