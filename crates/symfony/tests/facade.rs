@@ -208,6 +208,19 @@ fn fully_qualified_route_prefix_applies_to_its_routes() {
 }
 
 #[test]
+fn symfony_test_attribute_works_with_symfony_in_dev_dependencies_only() {
+    let output = cargo(
+        &["test", "-p", "facade-dev-only", "--test", "client"],
+        &[
+            "--exact",
+            "test_attribute_reaches_symfony_from_dev_dependencies",
+        ],
+    );
+    let stdout = assert_success(&output, "the dev-only fixture's test");
+    assert!(stdout.contains("1 passed"), "{stdout}");
+}
+
+#[test]
 fn app_debug_sets_the_server_debug_mode() {
     assert_app_test_passes("app_debug_on_shows_the_error_detail");
     assert_app_test_passes("app_debug_off_hides_the_error_detail");

@@ -196,6 +196,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "facade-dev-only"
+version = "0.0.0"
+dependencies = [
+ "symfony",
+]
+
+[[package]]
 name = "facade-no-telemetry"
 version = "0.0.0"
 dependencies = [
