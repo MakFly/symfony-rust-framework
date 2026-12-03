@@ -1,6 +1,7 @@
 //! `symfony new <directory> [--rust]`: generates a project from the
-//! skeleton. `--rust` is accepted so the command reads as documented for the
-//! Symfony CLI; this binary only generates Rust projects.
+//! skeleton at the repository root. `--rust` is accepted so the command
+//! reads as documented for the Symfony CLI; this binary only generates Rust
+//! projects.
 
 use std::path::PathBuf;
 use std::process::ExitCode;

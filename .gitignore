@@ -1,4 +1,5 @@
 /target
+/var/
 .env.local
 .env.*.local
 .worktrees/

@@ -38,8 +38,8 @@ impl Greeter {
     }
 }
 
-// The log channels of the application (`config/packages/monolog.rs` in the
-// skeleton).
+// The log channels of the application (`config/packages/monolog.rs` at the
+// repository root).
 symfony::log::channels!("mailer");
 
 /// Logs on the `mailer` channel, as `#[WithMonologChannel('mailer')]` does.
