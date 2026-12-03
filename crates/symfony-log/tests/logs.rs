@@ -8,6 +8,7 @@ use opentelemetry::Context;
 use opentelemetry::trace::{SpanContext, SpanId, TraceContextExt, TraceFlags, TraceId, TraceState};
 use serde_json::Value;
 use symfony_log::{LEVEL_VAR, LogError, LogFormat, filter, layer};
+use tracing::Span;
 use tracing_opentelemetry::OpenTelemetrySpanExt;
 use tracing_subscriber::fmt::MakeWriter;
 use tracing_subscriber::layer::SubscriberExt;
@@ -47,12 +48,12 @@ impl<'a> MakeWriter<'a> for Buffer {
     }
 }
 
-const TRACE_ID: &str = "4bf92f3577b34da6a3ce929d0e0e4736";
+const TRACE_A: &str = "4bf92f3577b34da6a3ce929d0e0e4736";
+const TRACE_B: &str = "0af7651916cd43dd8448eb211c80319c";
 
 /// Runs `body` under a registry with the OpenTelemetry layer and the log
-/// layer, inside a span whose parent is a remote trace (an incoming
-/// `traceparent`), plus one event outside any span. Returns the log lines.
-fn capture(format: LogFormat, level: &str) -> Vec<String> {
+/// layer at `level`, and returns the log lines.
+fn run(format: LogFormat, level: &str, body: impl FnOnce()) -> Vec<String> {
     let buffer = Buffer::default();
     let level = level.to_owned();
     let subscriber = Registry::default()
@@ -62,37 +63,51 @@ fn capture(format: LogFormat, level: &str) -> Vec<String> {
             filter(|_| Ok(level)).unwrap(),
             buffer.clone(),
         ));
-    tracing::subscriber::with_default(subscriber, || {
+    tracing::subscriber::with_default(subscriber, body);
+    buffer.lines()
+}
+
+/// A span whose parent is the remote trace `trace_id` (an incoming `traceparent`).
+fn request_span(trace_id: &str) -> Span {
+    let remote = SpanContext::new(
+        TraceId::from_hex(trace_id).unwrap(),
+        SpanId::from_hex("00f067aa0ba902b7").unwrap(),
+        TraceFlags::SAMPLED,
+        true,
+        TraceState::default(),
+    );
+    let span = tracing::info_span!("request", password = "hunter2");
+    span.set_parent(Context::new().with_remote_span_context(remote))
+        .unwrap();
+    span
+}
+
+/// One event outside any span, then two inside a request span of `TRACE_A`.
+fn capture(format: LogFormat, level: &str) -> Vec<String> {
+    run(format, level, || {
         tracing::info!("outside any span");
-        let remote = SpanContext::new(
-            TraceId::from_hex(TRACE_ID).unwrap(),
-            SpanId::from_hex("00f067aa0ba902b7").unwrap(),
-            TraceFlags::SAMPLED,
-            true,
-            TraceState::default(),
-        );
-        let span = tracing::info_span!("request");
-        span.set_parent(Context::new().with_remote_span_context(remote))
-            .unwrap();
-        let _entered = span.enter();
+        let _entered = request_span(TRACE_A).entered();
         tracing::info!(user = 42, "inside the request");
         tracing::debug!("debug detail");
-    });
-    buffer.lines()
+    })
+}
+
+fn parse(lines: &[String]) -> Vec<Value> {
+    lines
+        .iter()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
 }
 
 #[test]
 fn every_json_line_carries_the_trace_id() {
     let lines = capture(LogFormat::Json, "info");
-    let events: Vec<Value> = lines
-        .iter()
-        .map(|line| serde_json::from_str(line).unwrap())
-        .collect();
+    let events = parse(&lines);
 
     assert_eq!(events.len(), 2, "{lines:?}");
-    assert_eq!(events[0]["trace_id"], Value::Null);
+    assert_eq!(events[0].get("trace_id"), Some(&Value::Null));
     assert_eq!(events[0]["message"], "outside any span");
-    assert_eq!(events[1]["trace_id"], TRACE_ID);
+    assert_eq!(events[1]["trace_id"], TRACE_A);
     assert_eq!(events[1]["message"], "inside the request");
     assert_eq!(events[1]["user"], 42);
     assert_eq!(events[1]["level"], "INFO");
@@ -106,7 +121,7 @@ fn every_text_line_carries_the_trace_id() {
     assert!(lines[0].starts_with("trace_id=- "), "{}", lines[0]);
     assert!(lines[0].contains("outside any span"), "{}", lines[0]);
     assert!(
-        lines[1].starts_with(&format!("trace_id={TRACE_ID} ")),
+        lines[1].starts_with(&format!("trace_id={TRACE_A} ")),
         "{}",
         lines[1]
     );
@@ -117,22 +132,17 @@ fn every_text_line_carries_the_trace_id() {
 fn level_comes_from_the_environment_variable() {
     let mut asked = None;
     let parsed = filter(|name| {
-        asked = Some(name.to_owned());
+        asked = Some(name);
         Ok("debug".to_owned())
     });
     assert!(parsed.is_ok());
-    assert_eq!(asked.as_deref(), Some(LEVEL_VAR));
+    assert_eq!(asked, Some(LEVEL_VAR));
     assert_eq!(LEVEL_VAR, "LOG_LEVEL");
 
-    let messages = |level| -> Vec<String> {
-        capture(LogFormat::Json, level)
-            .iter()
-            .map(|line| {
-                serde_json::from_str::<Value>(line).unwrap()["message"]
-                    .as_str()
-                    .unwrap()
-                    .to_owned()
-            })
+    let messages = |level| -> Vec<Value> {
+        parse(&capture(LogFormat::Json, level))
+            .into_iter()
+            .map(|event| event["message"].clone())
             .collect()
     };
     assert_eq!(
@@ -149,11 +159,89 @@ fn unset_level_defaults_to_info_and_invalid_level_is_rejected() {
     assert_eq!(unset.to_string(), "info");
 
     let error = filter(|_| Ok("info,app=loud".to_owned())).unwrap_err();
-    assert!(matches!(error, LogError::InvalidFilter { ref value, .. } if value == "info,app=loud"));
+    assert!(matches!(error, LogError::InvalidFilter));
+}
+
+#[test]
+fn filter_accepts_std_env_var() {
+    // The documented call: it must compile. The process value is not asserted.
+    let _ = filter(std::env::var);
+}
+
+#[test]
+fn invalid_level_error_does_not_echo_the_value() {
+    let secret = "app=postgres://user:hunter2@db/app";
+    let error = filter(|_| Ok(secret.to_owned())).unwrap_err();
+
+    for shown in [error.to_string(), format!("{error:?}")] {
+        assert!(!shown.contains("hunter2"), "{shown}");
+    }
+}
+
+#[test]
+fn event_field_named_like_a_reserved_key_does_not_shadow_it() {
+    let lines = run(LogFormat::Json, "info", || {
+        let _entered = request_span(TRACE_A).entered();
+        tracing::info!(
+            trace_id = "forged",
+            level = "x",
+            "event with clashing fields"
+        );
+    });
+
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert_eq!(lines[0].matches("\"trace_id\"").count(), 1, "{}", lines[0]);
+    assert_eq!(lines[0].matches("\"level\"").count(), 1, "{}", lines[0]);
+    let event = &parse(&lines)[0];
+    assert_eq!(event["trace_id"], TRACE_A);
+    assert_eq!(event["level"], "INFO");
+    assert_eq!(event["field.trace_id"], "forged");
+    assert_eq!(event["field.level"], "x");
+}
+
+#[test]
+fn explicit_parent_span_gives_the_trace_id() {
+    let lines = run(LogFormat::Json, "info", || {
+        let span_b = request_span(TRACE_B);
+        let _entered = request_span(TRACE_A).entered();
+        tracing::info!(parent: &span_b, "event of request B");
+        tracing::info!(parent: None, "explicit root event");
+    });
+    let events = parse(&lines);
+
+    assert_eq!(events.len(), 2, "{lines:?}");
+    assert_eq!(events[0]["trace_id"], TRACE_B);
+    assert_eq!(events[1].get("trace_id"), Some(&Value::Null));
+}
+
+#[test]
+fn span_fields_are_not_written() {
+    for format in [LogFormat::Json, LogFormat::Text] {
+        let lines = capture(format, "info");
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        for line in &lines {
+            assert!(!line.contains("hunter2"), "{line}");
+            assert!(!line.contains("password"), "{line}");
+        }
+    }
+}
+
+#[test]
+fn multiline_text_event_stays_on_one_line() {
+    let lines = run(LogFormat::Text, "info", || {
+        let _entered = request_span(TRACE_A).entered();
+        tracing::info!(detail = "a\nb", "first line\nsecond line\r\nthird line");
+    });
+
+    assert_eq!(lines.len(), 1, "{lines:?}");
     assert!(
-        error
-            .to_string()
-            .starts_with("LOG_LEVEL=\"info,app=loud\" is not a valid log filter: "),
-        "{error}"
+        lines[0].starts_with(&format!("trace_id={TRACE_A} ")),
+        "{}",
+        lines[0]
+    );
+    assert!(
+        lines[0].contains("first line\\nsecond line\\r\\nthird line"),
+        "{}",
+        lines[0]
     );
 }

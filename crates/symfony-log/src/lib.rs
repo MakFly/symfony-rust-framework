@@ -5,27 +5,44 @@
 //! the OpenTelemetry layer of `symfony-telemetry`:
 //!
 //! - [`LogFormat::Json`] writes one JSON object per line (prod, for a log
-//!   collector); [`LogFormat::Text`] writes one compact human-readable line
-//!   per event (dev). The caller picks the format, usually from `APP_ENV`.
+//!   collector); [`LogFormat::Text`] writes one human-readable line per event
+//!   (dev), with newlines escaped as `\n` so an event never spans two lines.
+//!   The caller picks the format, usually from `APP_ENV`.
 //! - The level comes from the [`LEVEL_VAR`] environment variable (`LOG_LEVEL`),
 //!   in `RUST_LOG` filter syntax (`debug`, `info,sqlx=warn`, ...). Unset, it
 //!   is [`DEFAULT_LEVEL`]. [`filter`] takes the variable through an injectable
 //!   lookup: pass `std::env::var` in the application, a closure in tests.
-//! - Every line carries a `trace_id`: the trace id of the active OpenTelemetry
-//!   context (`opentelemetry::Context::current()`), which the
-//!   `tracing-opentelemetry` layer sets while one of its spans is entered.
-//!   When no valid OpenTelemetry context is active (no OpenTelemetry layer, or
-//!   an event outside any span), the field is still written, as `null` in JSON
-//!   and `-` in text. No id is invented: a line either names the real trace or
-//!   says it has none.
+//! - Every line carries a `trace_id`: the OpenTelemetry trace id of the
+//!   event's parent span (its explicit `parent:` when given, else the current
+//!   span), read from the `tracing-opentelemetry` layer. When there is no
+//!   such span or it has no valid trace (no OpenTelemetry layer, an event
+//!   outside any span), the key is still written, as `null` in JSON and `-`
+//!   in text. No id is invented.
+//! - A line holds `timestamp`, `level`, `target`, `trace_id` and the event's
+//!   own fields, nothing else. Span fields are never written, so an argument
+//!   captured by `#[tracing::instrument]` (a password, a token) does not leak
+//!   into the logs; the span is reached through `trace_id`. An event field
+//!   whose name is one of those four keys is written as `field.<name>`, so it
+//!   never shadows or duplicates them.
+//! - Each line is written with one call on the thread that emits the event.
+//!   Pass a writer that does not block: `std::io::stdout` stalls the emitting
+//!   thread (a Tokio worker) whenever the reader of the pipe is slow.
 
 use std::env::VarError;
-use std::fmt;
+use std::fmt::Write as _;
+use std::io::Write as _;
+use std::sync::OnceLock;
 
 use opentelemetry::trace::{TraceContextExt, TraceId};
-use tracing::{Event, Subscriber};
-use tracing_subscriber::fmt::format::{self, Format, Json, JsonFields, Writer};
-use tracing_subscriber::fmt::{FmtContext, FormatEvent, FormatFields, MakeWriter};
+use serde_json::{Map, Value};
+use tracing::dispatcher::WeakDispatch;
+use tracing::field::{Field, Visit};
+use tracing::span::Id;
+use tracing::{Dispatch, Event, Subscriber};
+use tracing_subscriber::fmt::MakeWriter;
+use tracing_subscriber::fmt::format::Writer;
+use tracing_subscriber::fmt::time::{FormatTime, SystemTime};
+use tracing_subscriber::layer::Context;
 use tracing_subscriber::registry::LookupSpan;
 use tracing_subscriber::{EnvFilter, Layer};
 
@@ -35,36 +52,39 @@ pub const LEVEL_VAR: &str = "LOG_LEVEL";
 /// Filter used when [`LEVEL_VAR`] is unset.
 pub const DEFAULT_LEVEL: &str = "info";
 
+/// Keys the logger writes itself; an event field with one of these names is
+/// written as `field.<name>`.
+const RESERVED: [&str; 4] = ["timestamp", "level", "target", "trace_id"];
+
 /// Output format of the log lines.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LogFormat {
     /// One JSON object per line, for a log collector (prod).
     Json,
-    /// One compact human-readable line per event (dev).
+    /// One human-readable line per event (dev).
     Text,
 }
 
 /// Error raised while reading the log configuration.
+///
+/// It never contains the rejected value, which may be a misplaced secret.
 #[derive(Debug, thiserror::Error)]
 pub enum LogError {
     /// The variable holds bytes that are not valid UTF-8.
     #[error("{LEVEL_VAR} is not valid UTF-8")]
     NotUnicode,
     /// The variable is not a valid filter.
-    #[error("{LEVEL_VAR}={value:?} is not a valid log filter: {reason}")]
-    InvalidFilter {
-        /// The rejected value.
-        value: String,
-        /// Why the parser rejected it.
-        reason: String,
-    },
+    #[error(
+        "{LEVEL_VAR} is not a valid log filter (expected RUST_LOG syntax, such as `info` or `info,app=debug`)"
+    )]
+    InvalidFilter,
 }
 
 /// Builds the log filter from [`LEVEL_VAR`], read through `lookup`.
 ///
 /// Pass `std::env::var` to read the process environment.
 pub fn filter(
-    lookup: impl FnOnce(&str) -> Result<String, VarError>,
+    lookup: impl FnOnce(&'static str) -> Result<String, VarError>,
 ) -> Result<EnvFilter, LogError> {
     let value = match lookup(LEVEL_VAR) {
         Ok(value) => value,
@@ -73,10 +93,7 @@ pub fn filter(
     };
     EnvFilter::builder()
         .parse(&value)
-        .map_err(|error| LogError::InvalidFilter {
-            reason: error.to_string(),
-            value,
-        })
+        .map_err(|_| LogError::InvalidFilter)
 }
 
 /// Builds the log layer: `format` lines, filtered by `filter`, written to `writer`.
@@ -92,71 +109,137 @@ where
     S: Subscriber + for<'a> LookupSpan<'a>,
     W: for<'w> MakeWriter<'w> + Send + Sync + 'static,
 {
-    let base = tracing_subscriber::fmt::layer().with_writer(writer);
-    match format {
-        LogFormat::Json => base
-            .fmt_fields(JsonFields::new())
-            .event_format(JsonWithTraceId(format::format().json().flatten_event(true)))
-            .with_filter(filter)
-            .boxed(),
-        LogFormat::Text => base
-            .event_format(TextWithTraceId(format::format().compact()))
-            .with_filter(filter)
-            .boxed(),
+    LogLayer {
+        format,
+        writer,
+        dispatch: OnceLock::new(),
+    }
+    .with_filter(filter)
+    .boxed()
+}
+
+struct LogLayer<W> {
+    format: LogFormat,
+    writer: W,
+    /// The subscriber this layer belongs to, needed to read a span's
+    /// OpenTelemetry context.
+    dispatch: OnceLock<WeakDispatch>,
+}
+
+impl<W> LogLayer<W> {
+    /// Trace id of the span `id`, if it has a valid OpenTelemetry context.
+    fn trace_id(&self, id: &Id) -> Option<TraceId> {
+        let dispatch = self.dispatch.get()?.upgrade()?;
+        let context = tracing_opentelemetry::get_otel_context(id, &dispatch)?;
+        let span_context = context.span().span_context().clone();
+        span_context.is_valid().then(|| span_context.trace_id())
     }
 }
 
-/// Trace id of the active OpenTelemetry context, if it is valid.
-fn current_trace_id() -> Option<TraceId> {
-    let context = opentelemetry::Context::current();
-    let span_context = context.span().span_context().clone();
-    span_context.is_valid().then(|| span_context.trace_id())
-}
-
-/// JSON formatter that adds `trace_id` as the first key of each object.
-struct JsonWithTraceId(Format<Json>);
-
-impl<S, N> FormatEvent<S, N> for JsonWithTraceId
+impl<S, W> Layer<S> for LogLayer<W>
 where
     S: Subscriber + for<'a> LookupSpan<'a>,
-    N: for<'a> FormatFields<'a> + 'static,
+    W: for<'w> MakeWriter<'w> + 'static,
 {
-    fn format_event(
-        &self,
-        ctx: &FmtContext<'_, S, N>,
-        mut writer: Writer<'_>,
-        event: &Event<'_>,
-    ) -> fmt::Result {
-        let mut line = String::new();
-        self.0.format_event(ctx, Writer::new(&mut line), event)?;
-        // The JSON formatter always writes one object, so the line starts with `{`.
-        let rest = line.strip_prefix('{').ok_or(fmt::Error)?;
-        match current_trace_id() {
-            Some(id) => write!(writer, "{{\"trace_id\":\"{id}\",")?,
-            None => write!(writer, "{{\"trace_id\":null,")?,
-        }
-        writer.write_str(rest)
+    fn on_register_dispatch(&self, dispatch: &Dispatch) {
+        // The layer belongs to a single subscriber, so it is set once.
+        let _ = self.dispatch.set(dispatch.downgrade());
+    }
+
+    fn on_event(&self, event: &Event<'_>, ctx: Context<'_, S>) {
+        let trace_id = ctx
+            .event_span(event)
+            .and_then(|span| self.trace_id(&span.id()));
+        let mut timestamp = String::new();
+        // SystemTime only fails when the writer fails; a String never does.
+        let _ = SystemTime.format_time(&mut Writer::new(&mut timestamp));
+        let mut fields = Fields::default();
+        event.record(&mut fields);
+        let metadata = event.metadata();
+
+        let mut line = match self.format {
+            LogFormat::Json => {
+                let mut object = Map::new();
+                object.insert("timestamp".into(), timestamp.into());
+                object.insert("level".into(), metadata.level().as_str().into());
+                object.insert("target".into(), metadata.target().into());
+                object.insert(
+                    "trace_id".into(),
+                    trace_id.map_or(Value::Null, |id| id.to_string().into()),
+                );
+                for (name, value) in fields.0 {
+                    object.insert(field_key(name), value);
+                }
+                Value::Object(object).to_string()
+            }
+            LogFormat::Text => {
+                let mut line = match trace_id {
+                    Some(id) => format!("trace_id={id}"),
+                    None => "trace_id=-".to_owned(),
+                };
+                let _ = write!(
+                    line,
+                    " {timestamp} {:>5} {}:",
+                    metadata.level(),
+                    metadata.target()
+                );
+                for (name, value) in fields.0 {
+                    match (name, value) {
+                        ("message", Value::String(message)) => {
+                            let _ = write!(line, " {message}");
+                        }
+                        (name, value) => {
+                            let _ = write!(line, " {}={value}", field_key(name));
+                        }
+                    }
+                }
+                line.replace('\r', "\\r").replace('\n', "\\n")
+            }
+        };
+        line.push('\n');
+        // A failing log sink must not take the application down.
+        let _ = self
+            .writer
+            .make_writer_for(metadata)
+            .write_all(line.as_bytes());
     }
 }
 
-/// Compact text formatter that starts each line with `trace_id=<id>`.
-struct TextWithTraceId(Format<format::Compact>);
+/// Output key of the event field `name`.
+fn field_key(name: &str) -> String {
+    if RESERVED.contains(&name) {
+        format!("field.{name}")
+    } else {
+        name.to_owned()
+    }
+}
 
-impl<S, N> FormatEvent<S, N> for TextWithTraceId
-where
-    S: Subscriber + for<'a> LookupSpan<'a>,
-    N: for<'a> FormatFields<'a> + 'static,
-{
-    fn format_event(
-        &self,
-        ctx: &FmtContext<'_, S, N>,
-        mut writer: Writer<'_>,
-        event: &Event<'_>,
-    ) -> fmt::Result {
-        match current_trace_id() {
-            Some(id) => write!(writer, "trace_id={id} ")?,
-            None => write!(writer, "trace_id=- ")?,
-        }
-        self.0.format_event(ctx, writer, event)
+/// The event's own fields, in declaration order.
+#[derive(Default)]
+struct Fields(Vec<(&'static str, Value)>);
+
+impl Visit for Fields {
+    fn record_f64(&mut self, field: &Field, value: f64) {
+        self.0.push((field.name(), value.into()));
+    }
+
+    fn record_i64(&mut self, field: &Field, value: i64) {
+        self.0.push((field.name(), value.into()));
+    }
+
+    fn record_u64(&mut self, field: &Field, value: u64) {
+        self.0.push((field.name(), value.into()));
+    }
+
+    fn record_bool(&mut self, field: &Field, value: bool) {
+        self.0.push((field.name(), value.into()));
+    }
+
+    fn record_str(&mut self, field: &Field, value: &str) {
+        self.0.push((field.name(), value.into()));
+    }
+
+    fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+        self.0.push((field.name(), format!("{value:?}").into()));
     }
 }
