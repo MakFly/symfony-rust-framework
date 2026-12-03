@@ -52,6 +52,12 @@ impl NotFoundPage {
         if !is_bare_404 {
             return response;
         }
+        // Symfony's RouterListener throws NotFoundHttpException, logged as
+        // an error on the request channel.
+        tracing::error!(
+            channel = "request",
+            "No route found for \"{method} {path}\""
+        );
         if !accepts_html(request) {
             return with_problem_body(response, &Problem::new(StatusCode::NOT_FOUND));
         }

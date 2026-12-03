@@ -735,6 +735,15 @@ impl tower::Service<Request> for Dispatcher {
                     continue;
                 }
                 let matched = MatchedRoute::new(candidate.info, params.as_ref());
+                // Symfony's RouterListener: one line per routed request.
+                tracing::info!(
+                    channel = "request",
+                    route = matched.name(),
+                    method = %req.method(),
+                    request_uri = %req.uri(),
+                    "Matched route \"{}\".",
+                    matched.name()
+                );
                 if let Some(RouteRecorder(slot)) = req.extensions().get::<RouteRecorder>() {
                     let _ = slot.set(matched.clone());
                 }

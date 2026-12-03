@@ -5,6 +5,7 @@ use std::fmt::Write as _;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{Map, Value};
+use tracing::Level;
 use tracing::field::{Field, Visit};
 
 use crate::Record;
@@ -20,6 +21,10 @@ pub enum Formatter {
     /// `level`, `channel`, `target`, the event's fields, and `extra` when a
     /// processor added something.
     Json,
+    /// Symfony's `ConsoleFormatter`, in ANSI colors for a terminal:
+    /// `<H:i:s> <LEVEL> [<channel>] <message> [<field> => <value>]`, the
+    /// level colored as Symfony colors it.
+    Console,
 }
 
 /// Keys the formatters write themselves; an event field with one of these
@@ -46,6 +51,38 @@ impl Formatter {
                 }
                 Value::Object(object).to_string()
             }
+            Self::Console => {
+                // Monolog's level names and Symfony's console colors.
+                let (name, color) = match record.level {
+                    Level::ERROR => ("ERROR", "33"),
+                    Level::WARN => ("WARNING", "36"),
+                    Level::INFO => ("INFO", "32"),
+                    _ => ("DEBUG", "37"),
+                };
+                let mut message = String::new();
+                let mut context = Vec::new();
+                for (name, value) in &record.fields {
+                    match (*name, value) {
+                        ("message", Value::String(text)) => message.push_str(text),
+                        (name, value) => {
+                            context.push(format!("\"{}\" => {value}", field_key(name)))
+                        }
+                    }
+                }
+                for (key, value) in &record.extra {
+                    context.push(format!("\"extra.{key}\" => {value}"));
+                }
+                let mut tail = message;
+                if !context.is_empty() {
+                    let _ = write!(tail, " [{}]", context.join(", "));
+                }
+                format!(
+                    "{} \x1b[{color}m{name:<9}\x1b[0m \x1b[33m[{}]\x1b[0m {}",
+                    &timestamp[11..19],
+                    escape_controls(&record.channel),
+                    escape_controls(&tail)
+                )
+            }
             Self::Line => {
                 let mut line = format!(
                     "{timestamp} {}.{} {}:",
@@ -64,20 +101,24 @@ impl Formatter {
                 for (key, value) in &record.extra {
                     let _ = write!(line, " extra.{key}={value}");
                 }
-                // Control characters escaped (`\n`, `\u{1b}`, ...): a record
-                // never spans two lines and cannot drive the terminal.
-                let mut escaped = String::with_capacity(line.len());
-                for c in line.chars() {
-                    if c.is_control() {
-                        escaped.extend(c.escape_default());
-                    } else {
-                        escaped.push(c);
-                    }
-                }
-                escaped
+                escape_controls(&line)
             }
         }
     }
+}
+
+/// Control characters escaped (`\n`, `\u{1b}`, ...): a record never spans
+/// two lines and cannot drive the terminal.
+fn escape_controls(text: &str) -> String {
+    let mut escaped = String::with_capacity(text.len());
+    for c in text.chars() {
+        if c.is_control() {
+            escaped.extend(c.escape_default());
+        } else {
+            escaped.push(c);
+        }
+    }
+    escaped
 }
 
 /// `time` as RFC 3339 in UTC with microseconds: `2023-11-14T22:13:20.000000Z`.
@@ -159,5 +200,41 @@ impl Visit for Fields {
 
     fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
         self.0.push((field.name(), format!("{value:?}").into()));
+    }
+}
+
+#[cfg(test)]
+mod console_tests {
+    use std::time::{Duration, UNIX_EPOCH};
+
+    use serde_json::{Map, Value};
+    use tracing::Level;
+
+    use super::Formatter;
+    use crate::Record;
+
+    /// Symfony's `ConsoleFormatter`: time, colored padded level, yellow
+    /// channel, message, context; a control character cannot reach the
+    /// terminal.
+    #[test]
+    fn console_lines_are_symfony_console_lines_in_color() {
+        let record = Record {
+            timestamp: UNIX_EPOCH + Duration::from_secs(1_700_000_000),
+            level: Level::WARN,
+            channel: "billing".to_owned(),
+            target: "app",
+            fields: vec![
+                (
+                    "message",
+                    Value::String("card about\u{1b}[2J to expire".to_owned()),
+                ),
+                ("order", Value::from(7)),
+            ],
+            extra: Map::new(),
+        };
+        assert_eq!(
+            Formatter::Console.format(&record),
+            "22:13:20 \u{1b}[36mWARNING  \u{1b}[0m \u{1b}[33m[billing]\u{1b}[0m card about\\u{1b}[2J to expire [\"order\" => 7]"
+        );
     }
 }

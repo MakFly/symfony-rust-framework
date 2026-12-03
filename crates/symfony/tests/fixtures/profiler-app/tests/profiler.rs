@@ -334,13 +334,15 @@ async fn logger_collector_keeps_the_request_records(client: Client) {
     assert_eq!(
         seen,
         [
+            // The router's line, as Symfony's RouterListener logs it.
+            ("INFO", "request", "Matched route \"logged\"."),
             ("INFO", "app", "order received"),
             ("WARN", "billing", "card about to expire"),
         ]
     );
-    assert_eq!(logs.logs[0].context["order"], 7);
+    assert_eq!(logs.logs[1].context["order"], 7);
     assert_eq!(
-        logs.logs[0].timestamp,
+        logs.logs[1].timestamp,
         UNIX_EPOCH + Duration::from_secs(FROZEN)
     );
     assert_eq!((logs.warning_count, logs.error_count), (1, 0));

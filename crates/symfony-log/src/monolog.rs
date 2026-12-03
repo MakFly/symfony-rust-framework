@@ -97,6 +97,18 @@ impl Stream {
     pub fn writer(writer: impl Write + Send + 'static) -> Self {
         Self::Writer(Box::new(writer))
     }
+
+    /// Whether the stream is a terminal that takes colors: stdout or
+    /// stderr on a TTY, `NO_COLOR` unset (<https://no-color.org>).
+    fn is_color_terminal(&self) -> bool {
+        use std::io::IsTerminal;
+        let tty = match self {
+            Self::Stdout => std::io::stdout().is_terminal(),
+            Self::Stderr => std::io::stderr().is_terminal(),
+            Self::File(_) | Self::Writer(_) => false,
+        };
+        tty && std::env::var_os("NO_COLOR").is_none()
+    }
 }
 
 /// The channels a handler accepts (Monolog's `channels: ['mailer']` and
@@ -256,12 +268,20 @@ impl Monolog {
     }
 
     /// The `dev` recipe of `symfony/monolog-bundle`: readable lines of
-    /// every level to `stream`, the `event` channel excluded.
+    /// every level to `stream`, the `event` channel excluded. On a
+    /// terminal (stdout or stderr) they are in Symfony's console colors
+    /// ([`Formatter::Console`]), unless `NO_COLOR` is set.
     pub fn dev(stream: Stream) -> Self {
+        let formatter = if stream.is_color_terminal() {
+            Formatter::Console
+        } else {
+            Formatter::Line
+        };
         Self::new().handler(
             Handler::stream(stream)
                 .level(Level::DEBUG)
-                .channels(Channels::except(["event"])),
+                .channels(Channels::except(["event"]))
+                .formatter(formatter),
         )
     }
 
