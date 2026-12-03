@@ -11,8 +11,8 @@ use syn::{Attribute, Item, ItemImpl, ItemStruct, Meta, Path as SynPath, Type, Us
 
 use crate::cfg::{self, Cfg, Presence};
 use crate::declaration::{
-    FieldKind, Scope, parameter_names, parse_decorates_args, parse_service_args, parse_tag_args,
-    path_name, service_fields,
+    CHANNEL_NAME, FieldKind, Scope, is_channel_name, parameter_names, parse_decorates_args,
+    parse_service_args, parse_tag_args, path_name, service_fields,
 };
 
 /// One `#[service]` struct.
@@ -50,6 +50,16 @@ pub(crate) enum Dependency {
     Env(String),
     /// `#[autowire(param = "sender")]`.
     Param(String),
+    /// `#[autowire(channel = "mailer")]`.
+    Channel(String),
+}
+
+/// A `channels!("mailer", "payment")` invocation: the log channels it
+/// declares (Symfony's `monolog.channels`).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ChannelsInfo {
+    pub location: String,
+    pub names: Vec<String>,
 }
 
 /// A `#[parameters]` struct: each field is a parameter.
@@ -96,6 +106,7 @@ pub(crate) struct Declarations {
     pub traits: Vec<TraitInfo>,
     pub impls: Vec<ImplInfo>,
     pub parameters: Vec<ParametersInfo>,
+    pub channels: Vec<ChannelsInfo>,
 }
 
 impl Declarations {
@@ -105,6 +116,7 @@ impl Declarations {
         self.traits.append(&mut other.traits);
         self.impls.append(&mut other.impls);
         self.parameters.append(&mut other.parameters);
+        self.channels.append(&mut other.channels);
     }
 }
 
@@ -276,6 +288,28 @@ impl Walker<'_> {
                 Item::Mod(item) => {
                     let presence = self.presence(&item.attrs, context)?;
                     self.guarded(presence, |walker| walker.module(item, context))?;
+                }
+                Item::Macro(item)
+                    if item.ident.is_none()
+                        && item
+                            .mac
+                            .path
+                            .segments
+                            .last()
+                            .is_some_and(|segment| segment.ident == "channels") =>
+                {
+                    if self.in_library(&item.attrs, context)? {
+                        let names =
+                            channel_names(item).map_err(|error| located(context.label, &error))?;
+                        self.found.channels.push(ChannelsInfo {
+                            location: format!(
+                                "{}:{}",
+                                context.label,
+                                item.mac.path.segments[0].ident.span().start().line
+                            ),
+                            names,
+                        });
+                    }
                 }
                 _ => {}
             }
@@ -467,6 +501,7 @@ fn service(
             FieldKind::Tagged(path) => Dependency::Tagged(local_name(path, renames, None)),
             FieldKind::Env(name) => Dependency::Env(name),
             FieldKind::Param(name) => Dependency::Param(name),
+            FieldKind::Channel(name) => Dependency::Channel(name),
         })
         .collect();
     let decorates = match named_attr(&item.attrs, renames, "decorates").map(|(attr, _)| &attr.meta)
@@ -490,6 +525,25 @@ fn service(
         dependencies,
         decorates,
     })
+}
+
+/// The channels of `channels!("mailer", "payment")`: string literals,
+/// separated by commas, each a valid channel name.
+fn channel_names(item: &syn::ItemMacro) -> syn::Result<Vec<String>> {
+    let literals = item.mac.parse_body_with(
+        syn::punctuated::Punctuated::<syn::LitStr, syn::Token![,]>::parse_terminated,
+    )?;
+    literals
+        .iter()
+        .map(|literal| {
+            let name = literal.value();
+            if is_channel_name(&name) {
+                Ok(name)
+            } else {
+                Err(syn::Error::new(literal.span(), CHANNEL_NAME))
+            }
+        })
+        .collect()
 }
 
 /// The name a type or trait path stands for in its module: a bare name
@@ -937,6 +991,39 @@ mod tests {
                 Dependency::Env("SMTP_PORT".to_owned()),
                 Dependency::Param("sender".to_owned())
             ]
+        );
+    }
+
+    #[test]
+    fn channels_and_channel_loggers_are_found() {
+        let dir = write_crate(
+            "channels",
+            &[(
+                "src/lib.rs",
+                "symfony::log::channels!(\"mailer\", \"payment\");\n\
+                 #[cfg(windows)]\nchannels!(\"windows\");\n\
+                 #[service]\npub struct Mailer {\n    #[autowire(channel = \"mailer\")]\n    logger: Logger,\n}\n",
+            )],
+        );
+        let (found, _) = scan_files(&dir).unwrap();
+        assert_eq!(
+            found.channels,
+            [ChannelsInfo {
+                location: "app/src/lib.rs:1".to_owned(),
+                names: vec!["mailer".to_owned(), "payment".to_owned()],
+            }]
+        );
+        assert_eq!(
+            found.services[0].dependencies,
+            [Dependency::Channel("mailer".to_owned())]
+        );
+        let invalid = write_crate(
+            "invalid-channel",
+            &[("src/lib.rs", "\nchannels!(\"mailer\", \"Http\");\n")],
+        );
+        assert_eq!(
+            scan_files(&invalid).unwrap_err(),
+            "app/src/lib.rs:2: a log channel name has lowercase letters, digits and `_`, and starts with a letter"
         );
     }
 

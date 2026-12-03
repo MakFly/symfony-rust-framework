@@ -47,15 +47,21 @@ enum Arg {
     Env(String),
     /// A field of the `#[parameters]` struct at this index.
     Param(usize, String),
+    /// The logger of a declared log channel.
+    Channel(String),
 }
 
 impl Arg {
     /// Whether the field is a value (`Service::Values`) rather than a
     /// service (`Service::Deps`).
     fn is_value(&self) -> bool {
-        matches!(self, Self::Env(_) | Self::Param(..))
+        matches!(self, Self::Env(_) | Self::Param(..) | Self::Channel(_))
     }
 }
+
+/// The log channel every application has, declared or not (Monolog's
+/// default channel).
+const DEFAULT_CHANNEL: &str = "app";
 
 fn plan(found: &Declarations) -> Result<Plan, String> {
     let services = &found.services;
@@ -91,11 +97,16 @@ fn plan(found: &Declarations) -> Result<Plan, String> {
             parameters.insert(field, index);
         }
     }
+    let mut channels: BTreeSet<&str> = BTreeSet::from([DEFAULT_CHANNEL]);
+    for declared in &found.channels {
+        channels.extend(declared.names.iter().map(String::as_str));
+    }
     let index = Index {
         found,
         by_name,
         traits,
         parameters,
+        channels,
     };
     // Sorted roots keep the order, and so the first error, stable.
     let mut roots: Vec<usize> = (0..services.len()).collect();
@@ -171,6 +182,8 @@ struct Index<'a> {
     traits: HashMap<&'a str, Vec<usize>>,
     /// Each parameter and the `#[parameters]` struct declaring it.
     parameters: HashMap<&'a str, usize>,
+    /// The declared log channels, `app` included.
+    channels: BTreeSet<&'a str>,
 }
 
 impl Index<'_> {
@@ -442,6 +455,23 @@ impl Walk<'_> {
                     })?;
                     (Arg::Param(declared, name.clone()), Vec::new())
                 }
+                Dependency::Channel(name) => {
+                    if !self.index.channels.contains(name.as_str()) {
+                        let declared: Vec<String> = self
+                            .index
+                            .channels
+                            .iter()
+                            .map(|channel| format!("`{channel}`"))
+                            .collect();
+                        return Err(format!(
+                            "service `{}` ({}) logs to channel `{name}`, which no `channels!` declares; declared channels: {}",
+                            service.path,
+                            service.location,
+                            declared.join(", ")
+                        ));
+                    }
+                    (Arg::Channel(name.clone()), Vec::new())
+                }
             };
             for provider in providers {
                 // Visited first, so a cycle through both scopes shows its path.
@@ -509,7 +539,9 @@ fn emit(found: &Declarations, plan: &Plan) -> String {
                         .collect();
                     format!("::symfony_container::Tagged::new(::std::vec![{members}]), ")
                 }
-                Arg::Env(_) | Arg::Param(..) => unreachable!("values are filtered out"),
+                Arg::Env(_) | Arg::Param(..) | Arg::Channel(_) => {
+                    unreachable!("values are filtered out")
+                }
             })
             .collect()
     };
@@ -521,6 +553,7 @@ fn emit(found: &Declarations, plan: &Plan) -> String {
                     "::symfony_container::__private::Environment::required(env, {name:?})?, "
                 )),
                 Arg::Param(declared, field) => Some(format!("p{declared}.{field}.clone(), ")),
+                Arg::Channel(name) => Some(format!("::core::convert::From::from({name:?}), ")),
                 Arg::Service(_) | Arg::Alias(..) | Arg::Tagged(..) => None,
             })
             .collect()
@@ -859,6 +892,7 @@ mod tests {
                 implementation("Debug", "Smtp", false),
             ],
             parameters: Vec::new(),
+            channels: Vec::new(),
         }
     }
 
@@ -976,6 +1010,34 @@ mod tests {
         assert_eq!(
             plan(&found).err().unwrap(),
             "service `crate::Logging` (app/src/lib.rs:14) decorates `dyn Mailer`, which no service implements"
+        );
+    }
+
+    #[test]
+    fn channel_logger_needs_a_declared_channel() {
+        let mut found = services(vec![service("crate::Mailer", Scope::Shared, &[])]);
+        found.services[0].dependencies = vec![
+            Dependency::Channel("app".to_owned()),
+            Dependency::Channel("mailer".to_owned()),
+        ];
+        found.channels.push(crate::scan::ChannelsInfo {
+            location: "app/src/lib.rs:1".to_owned(),
+            names: vec!["payment".to_owned()],
+        });
+        assert_eq!(
+            plan(&found).err().unwrap(),
+            "service `crate::Mailer` (app/src/lib.rs:13) logs to channel `mailer`, which no `channels!` declares; declared channels: `app`, `payment`"
+        );
+        found.channels.push(crate::scan::ChannelsInfo {
+            location: "bundle/src/lib.rs:1".to_owned(),
+            names: vec!["mailer".to_owned()],
+        });
+        let code = render(&found, "::symfony_container");
+        assert!(
+            code.contains(
+                r#"::core::convert::From::from("app"), ::core::convert::From::from("mailer"), "#
+            ),
+            "{code}"
         );
     }
 

@@ -1,4 +1,4 @@
-//! Build-script side of the container: service discovery and graph checks, trait aliases, tags, decorators, autowired values, bundles, service metadata (US-3.1 to US-3.7, DEV-SFR-13 to DEV-SFR-19); facade re-exports and test overrides (US-1.0, DEV-SFR-78).
+//! Build-script side of the container: service discovery and graph checks, trait aliases, tags, decorators, autowired values, bundles, service metadata (US-3.1 to US-3.7, DEV-SFR-13 to DEV-SFR-19); facade re-exports and test overrides (US-1.0, DEV-SFR-78); log channels (US-11.6, DEV-SFR-80).
 //!
 //! Discovery uses Cargo `links` metadata (decision of the US-3.0 spike,
 //! DEV-SFR-12):
@@ -6,9 +6,10 @@
 //!   `links = "<unique name>"` and calls [`export_services`] from its build
 //!   script. It scans its own sources for `#[service]` structs (and their
 //!   `#[decorates]` and `#[autowire]` fields), `#[parameters]` structs, trait
-//!   declarations (and their `#[autoconfigure_tag]`) and
-//!   `impl Trait for Type` blocks (and their `#[as_alias]` and `#[tag]`),
-//!   writes a manifest in
+//!   declarations (and their `#[autoconfigure_tag]`),
+//!   `impl Trait for Type` blocks (and their `#[as_alias]` and `#[tag]`) and
+//!   `channels!("mailer", ...)` invocations (the log channels it declares,
+//!   Symfony's `monolog.channels`), writes a manifest in
 //!   `OUT_DIR` and prints `cargo::metadata=services=<path>`,
 //!   `package=<package>` and `crate=<library name>`;
 //! - Cargo hands those values to the build script of every direct dependent
@@ -32,7 +33,12 @@
 //! request-scoped one, an `Arc<dyn Trait>` field with no implementation or
 //! several and none marked `#[as_alias]`, a `#[decorates]` of a trait no
 //! service implements, a parameter no `#[parameters]` struct declares or
-//! that two declare) becomes a `compile_error!` in the generated container.
+//! that two declare, a `#[autowire(channel = "name")]` logger whose channel
+//! no `channels!` declares) becomes a `compile_error!` in the generated
+//! container. The channel `app` is always declared. A channel logger is
+//! built with `From::from("name")`, so its field type implements
+//! `From<&'static str>` (`symfony_log::Logger`); a `channels!` invocation is
+//! found by its last path segment, whatever crate the macro comes from.
 //!
 //! The generated code defines `Container` (shared services, built once by
 //! `Container::build(&Environment)`, which first reads the parameters and
@@ -106,7 +112,9 @@ pub use declaration::{
 
 use cargo_toml::Document;
 use cfg::Cfg;
-use scan::{Declarations, Dependency, ImplInfo, ParametersInfo, ServiceInfo, TraitInfo};
+use scan::{
+    ChannelsInfo, Declarations, Dependency, ImplInfo, ParametersInfo, ServiceInfo, TraitInfo,
+};
 
 /// Called by a provider crate's build script: exports its services to the
 /// build scripts of the crates that depend on it.
@@ -539,6 +547,7 @@ fn manifest_text(found: &Declarations) -> String {
                 Dependency::Tagged(name) => format!("tagged:{name}"),
                 Dependency::Env(name) => format!("env:{name}"),
                 Dependency::Param(name) => format!("param:{name}"),
+                Dependency::Channel(name) => format!("channel:{name}"),
             })
             .collect();
         text += &format!(
@@ -585,6 +594,13 @@ fn manifest_text(found: &Declarations) -> String {
             parameters.fields.join(",")
         );
     }
+    for channels in &found.channels {
+        text += &format!(
+            "channels\t{}\t{}\n",
+            channels.location,
+            channels.names.join(",")
+        );
+    }
     text
 }
 
@@ -606,6 +622,7 @@ fn parse_manifest_line(line: &str, found: &mut Declarations) -> Option<()> {
                         ("tagged", name) => Some(Dependency::Tagged(name.to_owned())),
                         ("env", name) => Some(Dependency::Env(name.to_owned())),
                         ("param", name) => Some(Dependency::Param(name.to_owned())),
+                        ("channel", name) => Some(Dependency::Channel(name.to_owned())),
                         _ => None,
                     })
                     .collect::<Option<_>>()?,
@@ -647,6 +664,14 @@ fn parse_manifest_line(line: &str, found: &mut Declarations) -> Option<()> {
             fields: fields
                 .split(',')
                 .filter(|f| !f.is_empty())
+                .map(str::to_owned)
+                .collect(),
+        }),
+        ["channels", location, names] => found.channels.push(ChannelsInfo {
+            location: (*location).to_owned(),
+            names: names
+                .split(',')
+                .filter(|n| !n.is_empty())
                 .map(str::to_owned)
                 .collect(),
         }),
@@ -823,6 +848,7 @@ mod tests {
                     Dependency::Tagged("Format".to_owned()),
                     Dependency::Env("LOG_LEVEL".to_owned()),
                     Dependency::Param("channel".to_owned()),
+                    Dependency::Channel("mailer".to_owned()),
                 ],
                 decorates: Some(("Format".to_owned(), -7)),
             }],
@@ -842,6 +868,10 @@ mod tests {
                 path: "bundle::Parameters".to_owned(),
                 location: "bundle/src/lib.rs:12".to_owned(),
                 fields: vec!["channel".to_owned(), "r#type".to_owned()],
+            }],
+            channels: vec![ChannelsInfo {
+                location: "bundle/src/lib.rs:20".to_owned(),
+                names: vec!["mailer".to_owned(), "payment".to_owned()],
             }],
         };
         let mut read = Declarations::default();

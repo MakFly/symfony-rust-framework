@@ -21,7 +21,9 @@ use syn::{ItemImpl, ItemStruct, ItemTrait, parse_macro_input};
 ///
 /// A field marked `#[autowire(env = "NAME")]` receives an environment
 /// variable converted to its type; `#[autowire(param = "name")]` receives
-/// the field `name` of a [`macro@parameters`] struct.
+/// the field `name` of a [`macro@parameters`] struct;
+/// `#[autowire(channel = "name")]` receives the logger of a log channel
+/// (Symfony's `#[WithMonologChannel]`), which `channels!` must declare.
 #[proc_macro_attribute]
 pub fn service(args: TokenStream, item: TokenStream) -> TokenStream {
     let input = parse_macro_input!(item as ItemStruct);
