@@ -11,7 +11,8 @@ use syn::{Attribute, Item, ItemImpl, ItemStruct, Meta, Path as SynPath, Type, Us
 
 use crate::cfg::{self, Cfg, Presence};
 use crate::declaration::{
-    FieldKind, Scope, parse_service_args, parse_tag_args, path_name, service_fields,
+    FieldKind, Scope, parse_decorates_args, parse_service_args, parse_tag_args, path_name,
+    service_fields,
 };
 
 /// One `#[service]` struct.
@@ -25,6 +26,8 @@ pub(crate) struct ServiceInfo {
     pub scope: Scope,
     /// What each field receives, in declaration order.
     pub dependencies: Vec<Dependency>,
+    /// `#[decorates(dyn Trait, priority = ...)]`: the trait name and the priority.
+    pub decorates: Option<(String, i32)>,
 }
 
 impl ServiceInfo {
@@ -426,11 +429,26 @@ fn service(
             FieldKind::Tagged(path) => Dependency::Tagged(local_name(path, renames, None)),
         })
         .collect();
+    let decorates = match named_attr(&item.attrs, renames, "decorates").map(|(attr, _)| &attr.meta)
+    {
+        None => None,
+        Some(Meta::List(list)) => {
+            let (path, priority) = parse_decorates_args(list.tokens.clone())?;
+            Some((local_name(&path, renames, None), priority))
+        }
+        Some(meta) => {
+            return Err(syn::Error::new_spanned(
+                meta,
+                "expected `#[decorates(dyn Trait)]` or `#[decorates(dyn Trait, priority = <integer>)]`",
+            ));
+        }
+    };
     Ok(ServiceInfo {
         path: format!("{}::{}", context.module, item.ident),
         location: format!("{}:{}", context.label, item.ident.span().start().line),
         scope,
         dependencies,
+        decorates,
     })
 }
 
@@ -563,6 +581,7 @@ mod tests {
                 .iter()
                 .map(|d| Dependency::Service((*d).to_owned()))
                 .collect(),
+            decorates: None,
         }
     }
 
@@ -811,7 +830,7 @@ mod tests {
                  use symfony_container::as_alias as chosen;\n#[service]\npub struct Smtp;\n\
                  #[chosen]\nimpl Outbound for Smtp {}\n#[tag(priority = -3)]\nimpl std::fmt::Debug for Smtp {}\n\
                  #[cfg(windows)]\nimpl Outbound for Win {}\n\
-                 #[service]\npub struct Notifier { mailer: Arc<dyn Outbound>, all: Tagged<dyn Outbound> }\n",
+                 #[service]\n#[decorates(dyn Outbound, priority = 4)]\npub struct Notifier { mailer: Arc<dyn Outbound>, all: Tagged<dyn Outbound> }\n",
             )],
         );
         let (found, _) = scan_files(&dir).unwrap();
@@ -849,6 +868,7 @@ mod tests {
                 Dependency::Tagged("Mailer".to_owned())
             ]
         );
+        assert_eq!(found.services[1].decorates, Some(("Mailer".to_owned(), 4)));
     }
 
     #[test]

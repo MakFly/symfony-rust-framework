@@ -197,6 +197,24 @@ fn tag_without_service_is_an_empty_collection() {
 }
 
 #[test]
+fn decorator_receives_the_original_and_replaces_it_everywhere() {
+    assert_app_test_passes(
+        "decorators",
+        "decorator_receives_the_original_and_replaces_it_everywhere",
+    );
+}
+
+#[test]
+fn decorators_stack_by_priority() {
+    assert_app_test_passes("decorators", "decorators_stack_by_priority");
+}
+
+#[test]
+fn decorating_a_missing_service_fails() {
+    assert_frozen("decorates-missing");
+}
+
+#[test]
 fn request_service_is_not_provided_by_the_container() {
     assert_frozen("request-service-from-container");
 }

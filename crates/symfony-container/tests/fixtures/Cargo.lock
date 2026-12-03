@@ -85,6 +85,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "symfony-container-fixture-decorates-missing"
+version = "0.0.0"
+dependencies = [
+ "symfony-container",
+ "symfony-container-codegen",
+]
+
+[[package]]
 name = "symfony-container-fixture-invalid-field"
 version = "0.0.0"
 dependencies = [

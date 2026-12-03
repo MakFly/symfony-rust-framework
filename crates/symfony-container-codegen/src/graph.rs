@@ -63,17 +63,23 @@ fn plan(found: &Declarations) -> Result<Plan, String> {
     // Sorted roots keep the order, and so the first error, stable.
     let mut roots: Vec<usize> = (0..services.len()).collect();
     roots.sort_by_key(|&index| &services[index].path);
+    // Every decorated trait has an implementation to decorate.
+    for root in &roots {
+        if let Some((name, _)) = &services[*root].decorates {
+            index.decorated(name, Asker::Decorator(*root))?;
+        }
+    }
     let mut walk = Walk {
         index: &index,
         done: vec![false; services.len()],
         path: Vec::new(),
         order: Vec::new(),
     };
-    for root in roots {
+    for &root in &roots {
         walk.visit(root)?;
     }
     // `dyn Trait` is served for every trait with an `#[as_alias]`
-    // implementation and every trait a field asks for.
+    // implementation, every decorated trait and every trait a field asks for.
     let served: BTreeSet<&str> = found
         .impls
         .iter()
@@ -88,12 +94,17 @@ fn plan(found: &Declarations) -> Result<Plan, String> {
                     Dependency::Service(_) | Dependency::Tagged(_) => None,
                 })
         }))
+        .chain(
+            services
+                .iter()
+                .filter_map(|service| service.decorates.as_ref().map(|(name, _)| name.as_str())),
+        )
         .collect();
     let mut aliases = Vec::new();
     for name in served {
         aliases.push((
-            index.trait_index(name, &format!("dyn {name}"), None)?,
-            index.implementation(name, None)?,
+            index.trait_index(name, &format!("dyn {name}"), Asker::Container)?,
+            index.implementation(name, Asker::Container)?,
         ));
     }
     aliases.sort_by_key(|&(trait_index, _)| &found.traits[trait_index].path);
@@ -112,26 +123,21 @@ struct Index<'a> {
 
 impl Index<'_> {
     /// `service `X` (location) depends on `what``, the start of an error.
-    fn requested(&self, requester: Option<usize>, what: &str) -> String {
-        match requester {
-            Some(index) => {
-                let service = &self.found.services[index];
-                format!(
-                    "service `{}` ({}) depends on `{what}`",
-                    service.path, service.location
-                )
-            }
-            None => format!("`{what}` is served by the container"),
-        }
+    fn requested(&self, asker: Asker, what: &str) -> String {
+        let (index, verb) = match asker {
+            Asker::Field(index) => (index, "depends on"),
+            Asker::Decorator(index) => (index, "decorates"),
+            Asker::Container => return format!("`{what}` is served by the container"),
+        };
+        let service = &self.found.services[index];
+        format!(
+            "service `{}` ({}) {verb} `{what}`",
+            service.path, service.location
+        )
     }
 
-    /// The declared trait named `name`, which `requester` asks for as `what`.
-    fn trait_index(
-        &self,
-        name: &str,
-        what: &str,
-        requester: Option<usize>,
-    ) -> Result<usize, String> {
+    /// The declared trait named `name`, which `asker` asks for as `what`.
+    fn trait_index(&self, name: &str, what: &str, asker: Asker) -> Result<usize, String> {
         match self.traits.get(name).map(Vec::as_slice) {
             Some([index]) => Ok(*index),
             Some(several) => Err(format!(
@@ -143,20 +149,60 @@ impl Index<'_> {
             )),
             None => Err(format!(
                 "{}, but no trait named `{name}` is declared in this crate or in its direct dependencies that export services",
-                self.requested(requester, what)
+                self.requested(asker, what)
             )),
         }
     }
 
-    /// The service `Arc<dyn name>` receives: the implementation marked
-    /// `#[as_alias]`, else the only one.
-    fn implementation(&self, name: &str, requester: Option<usize>) -> Result<usize, String> {
-        self.trait_index(name, &format!("dyn {name}"), requester)?;
+    /// The services that decorate `dyn name`, innermost (highest priority)
+    /// first, then by path.
+    fn decorators(&self, name: &str) -> Vec<usize> {
+        let services = &self.found.services;
+        let mut decorators: Vec<(usize, i32)> = services
+            .iter()
+            .enumerate()
+            .filter_map(|(index, service)| match &service.decorates {
+                Some((decorated, priority)) if decorated == name => Some((index, *priority)),
+                _ => None,
+            })
+            .collect();
+        decorators.sort_by(|a, b| {
+            b.1.cmp(&a.1)
+                .then_with(|| services[a.0].path.cmp(&services[b.0].path))
+        });
+        decorators.into_iter().map(|(index, _)| index).collect()
+    }
+
+    /// The service `Arc<dyn name>` receives: the outermost decorator, the
+    /// next inner one for a decorator, else the implementation.
+    fn implementation(&self, name: &str, asker: Asker) -> Result<usize, String> {
+        let decorators = self.decorators(name);
+        let position = match asker {
+            Asker::Field(index) => decorators.iter().position(|&d| d == index),
+            Asker::Decorator(_) | Asker::Container => None,
+        };
+        match (position, decorators.last()) {
+            (Some(0), _) | (None, None) => self.decorated(name, asker),
+            (Some(position), _) => Ok(decorators[position - 1]),
+            (None, Some(&outermost)) => {
+                self.decorated(name, asker)?;
+                Ok(outermost)
+            }
+        }
+    }
+
+    /// The implementation of `dyn name` before decoration: the one marked
+    /// `#[as_alias]`, else the only one. Decorators do not count.
+    fn decorated(&self, name: &str, asker: Asker) -> Result<usize, String> {
+        self.trait_index(name, &format!("dyn {name}"), asker)?;
         let mut implementations: Vec<(usize, bool)> = Vec::new();
         for found in self.found.impls.iter().filter(|i| i.trait_name == name) {
             let Some(&service) = self.by_name.get(found.self_name.as_str()) else {
                 continue;
             };
+            if self.decorates(service, name) {
+                continue;
+            }
             match implementations.iter_mut().find(|(s, _)| *s == service) {
                 Some((_, alias)) => *alias |= found.alias,
                 None => implementations.push((service, found.alias)),
@@ -179,11 +225,11 @@ impl Index<'_> {
             ([one], _) | ([], [one]) => Ok(*one),
             ([], []) => Err(format!(
                 "{}, which no service implements",
-                self.requested(requester, &format!("dyn {name}"))
+                self.requested(asker, &format!("dyn {name}"))
             )),
             ([], several) => Err(format!(
                 "{}, which several services implement: {}; mark the one to inject with `#[as_alias]` on its `impl {name} for ...` block",
-                self.requested(requester, &format!("dyn {name}")),
+                self.requested(asker, &format!("dyn {name}")),
                 services(several)
             )),
             (several, _) => Err(format!(
@@ -192,22 +238,45 @@ impl Index<'_> {
             )),
         }
     }
+
+    fn decorates(&self, service: usize, name: &str) -> bool {
+        self.found.services[service]
+            .decorates
+            .as_ref()
+            .is_some_and(|(decorated, _)| decorated == name)
+    }
+}
+
+/// Who asks for a trait, for error messages.
+#[derive(Clone, Copy)]
+enum Asker {
+    /// A field of this service.
+    Field(usize),
+    /// `#[decorates]` on this service.
+    Decorator(usize),
+    /// `Provide<dyn Trait>` on the container.
+    Container,
 }
 
 impl Index<'_> {
     /// The trait named `name` and the services tagged with it, highest
     /// priority first: those whose `impl` is marked `#[tag]`, and every
-    /// implementation when the trait is marked `#[autoconfigure_tag]`.
+    /// implementation but decorators when the trait is marked
+    /// `#[autoconfigure_tag]`.
     fn tagged(&self, name: &str, requester: usize) -> Result<(usize, Vec<usize>), String> {
-        let trait_index =
-            self.trait_index(name, &format!("Tagged<dyn {name}>"), Some(requester))?;
+        let trait_index = self.trait_index(
+            name,
+            &format!("Tagged<dyn {name}>"),
+            Asker::Field(requester),
+        )?;
         let autoconfigure = self.found.traits[trait_index].autoconfigure;
         let mut members: Vec<(usize, i32)> = Vec::new();
         for found in self.found.impls.iter().filter(|i| i.trait_name == name) {
-            let (Some(&service), Some(priority)) = (
-                self.by_name.get(found.self_name.as_str()),
-                found.tag.or(autoconfigure.then_some(0)),
-            ) else {
+            let Some(&service) = self.by_name.get(found.self_name.as_str()) else {
+                continue;
+            };
+            let autoconfigured = autoconfigure && !self.decorates(service, name);
+            let Some(priority) = found.tag.or(autoconfigured.then_some(0)) else {
                 continue;
             };
             match members.iter_mut().find(|(s, _)| *s == service) {
@@ -271,7 +340,7 @@ impl Walk<'_> {
                     (Arg::Service(provider), vec![provider])
                 }
                 Dependency::Trait(name) => {
-                    let provider = self.index.implementation(name, Some(index))?;
+                    let provider = self.index.implementation(name, Asker::Field(index))?;
                     (Arg::Service(provider), vec![provider])
                 }
                 Dependency::Tagged(name) => {
@@ -463,6 +532,7 @@ mod tests {
                     None => Dependency::Service((*d).to_owned()),
                 })
                 .collect(),
+            decorates: None,
         }
     }
 
@@ -563,6 +633,47 @@ mod tests {
         assert!(
             plan.order
                 .contains(&(0, vec![Arg::Tagged(0, vec![1, 3, 2])]))
+        );
+    }
+
+    #[test]
+    fn decorators_stack_by_priority_around_the_implementation() {
+        let mut found = mailers(true, false);
+        for (path, priority) in [("crate::Outer", 1), ("crate::Inner", 9)] {
+            found.services.push(ServiceInfo {
+                decorates: Some(("Mailer".to_owned(), priority)),
+                ..service(path, Scope::Shared, &["dyn Mailer"])
+            });
+            let name = path.trim_start_matches("crate::");
+            found.impls.push(implementation("Mailer", name, false));
+        }
+        let plan = plan(&found).unwrap();
+        // Notifier -> Outer (3) -> Inner (4) -> Smtp (1).
+        for (service, receives) in [(0, 3), (3, 4), (4, 1)] {
+            assert!(
+                plan.order
+                    .contains(&(service, vec![Arg::Service(receives)])),
+                "{:?}",
+                plan.order
+            );
+        }
+        assert_eq!(plan.aliases, [(0, 3)]);
+    }
+
+    #[test]
+    fn decorating_a_trait_nobody_implements_fails() {
+        let mut found = services(vec![ServiceInfo {
+            decorates: Some(("Mailer".to_owned(), 0)),
+            ..service("crate::Logging", Scope::Shared, &[])
+        }]);
+        assert_eq!(
+            plan(&found).err().unwrap(),
+            "service `crate::Logging` (app/src/lib.rs:14) decorates `dyn Mailer`, but no trait named `Mailer` is declared in this crate or in its direct dependencies that export services"
+        );
+        found.traits = mailers(false, false).traits;
+        assert_eq!(
+            plan(&found).err().unwrap(),
+            "service `crate::Logging` (app/src/lib.rs:14) decorates `dyn Mailer`, which no service implements"
         );
     }
 

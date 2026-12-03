@@ -1,10 +1,11 @@
-//! Build-script side of the container: service discovery and graph checks, trait aliases, tags (US-3.1 to US-3.3, DEV-SFR-13 to DEV-SFR-15).
+//! Build-script side of the container: service discovery and graph checks, trait aliases, tags, decorators (US-3.1 to US-3.4, DEV-SFR-13 to DEV-SFR-16).
 //!
 //! Discovery uses Cargo `links` metadata (decision of the US-3.0 spike,
 //! DEV-SFR-12):
 //! - a provider crate (framework component, bundle) declares
 //!   `links = "<unique name>"` and calls [`export_services`] from its build
-//!   script. It scans its own sources for `#[service]` structs, trait
+//!   script. It scans its own sources for `#[service]` structs (and their
+//!   `#[decorates]`), trait
 //!   declarations (and their `#[autoconfigure_tag]`) and
 //!   `impl Trait for Type` blocks (and their `#[as_alias]` and `#[tag]`),
 //!   writes a manifest in
@@ -21,8 +22,8 @@
 //! `cargo::error=`; an invalid graph (a dependency nobody provides, a cycle,
 //! two services with the same name, a shared service depending on a
 //! request-scoped one, an `Arc<dyn Trait>` field with no implementation or
-//! several and none marked `#[as_alias]`) becomes a `compile_error!` in the
-//! generated container.
+//! several and none marked `#[as_alias]`, a `#[decorates]` of a trait no
+//! service implements) becomes a `compile_error!` in the generated container.
 //!
 //! The generated code defines `Container` (shared services, built once) and
 //! `RequestScope` (request-scoped services, built at most once per scope),
@@ -87,7 +88,7 @@ use std::{env, fs};
 
 pub use declaration::{
     FieldKind, Scope, ServiceField, parse_as_alias_args, parse_autoconfigure_tag_args,
-    parse_service_args, parse_tag_args, service_fields,
+    parse_decorates_args, parse_service_args, parse_tag_args, service_fields,
 };
 
 use cargo_toml::Document;
@@ -403,11 +404,15 @@ fn manifest_text(found: &Declarations) -> String {
             })
             .collect();
         text += &format!(
-            "service\t{}\t{}\t{}\t{}\n",
+            "service\t{}\t{}\t{}\t{}\t{}\n",
             service.path,
             service.location,
             service.scope.as_str(),
-            dependencies.join(",")
+            dependencies.join(","),
+            service.decorates.as_ref().map_or_else(
+                || "-".to_owned(),
+                |(name, priority)| format!("{name}:{priority}")
+            )
         );
     }
     for declared in &found.traits {
@@ -441,7 +446,7 @@ fn manifest_text(found: &Declarations) -> String {
 fn parse_manifest_line(line: &str, found: &mut Declarations) -> Option<()> {
     let fields: Vec<&str> = line.split('\t').collect();
     match fields.as_slice() {
-        ["service", path, location, scope, dependencies] => {
+        ["service", path, location, scope, dependencies, decorates] => {
             found.services.push(ServiceInfo {
                 path: (*path).to_owned(),
                 location: (*location).to_owned(),
@@ -456,6 +461,13 @@ fn parse_manifest_line(line: &str, found: &mut Declarations) -> Option<()> {
                         _ => None,
                     })
                     .collect::<Option<_>>()?,
+                decorates: match *decorates {
+                    "-" => None,
+                    decorates => {
+                        let (name, priority) = decorates.split_once(':')?;
+                        Some((name.to_owned(), priority.parse().ok()?))
+                    }
+                },
             });
         }
         ["trait", path, location, autoconfigure] => found.traits.push(TraitInfo {
@@ -619,6 +631,7 @@ mod tests {
                     Dependency::Trait("Format".to_owned()),
                     Dependency::Tagged("Format".to_owned()),
                 ],
+                decorates: Some(("Format".to_owned(), -7)),
             }],
             traits: vec![TraitInfo {
                 path: "bundle::Format".to_owned(),
@@ -642,7 +655,8 @@ mod tests {
         for garbage in [
             "service\tbundle::log::Logger\tbundle/src/log.rs:3\t",
             "service\ta\tb\tsession\t",
-            "service\ta\tb\tshared\tarc:Clock",
+            "service\ta\tb\tshared\tarc:Clock\t-",
+            "service\ta\tb\tshared\t\tFormat",
             "impl\tFormat\tPlain\tbundle/src/lib.rs:9\tyes\t-",
             "impl\tFormat\tPlain\tbundle/src/lib.rs:9\talias\thigh",
             "bundle::log::Logger\tbundle/src/log.rs:3\tshared\t",

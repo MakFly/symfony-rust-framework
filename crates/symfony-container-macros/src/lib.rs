@@ -1,4 +1,4 @@
-//! The #[service], #[as_alias], #[tag] and #[autoconfigure_tag] attributes (US-3.1 to US-3.3, DEV-SFR-13 to DEV-SFR-15).
+//! The #[service], #[as_alias], #[tag], #[autoconfigure_tag] and #[decorates] attributes (US-3.1 to US-3.4, DEV-SFR-13 to DEV-SFR-16).
 //!
 //! The macro checks the declaration and writes the constructor. Discovery
 //! and wiring happen in the application's build script
@@ -101,6 +101,20 @@ pub fn tag(args: TokenStream, item: TokenStream) -> TokenStream {
 pub fn autoconfigure_tag(args: TokenStream, item: TokenStream) -> TokenStream {
     let input = parse_macro_input!(item as ItemTrait);
     let checked = symfony_container_codegen::parse_autoconfigure_tag_args(args.into());
+    unchanged(input, checked)
+}
+
+/// Makes a service decorate `dyn Trait` (Symfony's `#[AsDecorator]`):
+/// `#[decorates(dyn Trait)]` or `#[decorates(dyn Trait, priority = 10)]`
+/// next to `#[service]`. Every `Arc<dyn Trait>` field and
+/// `get::<dyn Trait>()` then receive the decorator, whose own
+/// `Arc<dyn Trait>` field receives the service it wraps. Several decorators
+/// stack: the highest priority wraps the implementation, the lowest is
+/// outermost. Decorating a trait no service implements fails to build.
+#[proc_macro_attribute]
+pub fn decorates(args: TokenStream, item: TokenStream) -> TokenStream {
+    let input = parse_macro_input!(item as ItemStruct);
+    let checked = symfony_container_codegen::parse_decorates_args(args.into()).map(|_| ());
     unchanged(input, checked)
 }
 

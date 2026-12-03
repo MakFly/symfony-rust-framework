@@ -1,0 +1,7 @@
+error: service `crate::AuditMailer` (symfony-container-fixture-decorates-missing/src/lib.rs:11) decorates `dyn Mailer`, which no service implements
+ --> $OUT_DIR/container.rs:1:1
+  |
+1 | compile_error!("service `crate::AuditMailer` (symfony-container-fixture-decorates-missing/src/lib.rs:11) decorates `dyn Mailer`, which no service implements");
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: could not compile `symfony-container-fixture-decorates-missing` (lib) due to 1 previous error

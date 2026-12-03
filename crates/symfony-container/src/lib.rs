@@ -1,4 +1,4 @@
-//! Compiled service container runtime: shared and request-scoped services resolved by type, trait aliases, tagged services (US-3.1 to US-3.3, DEV-SFR-13 to DEV-SFR-15).
+//! Compiled service container runtime: shared and request-scoped services resolved by type, trait aliases, tagged services, decorators (US-3.1 to US-3.4, DEV-SFR-13 to DEV-SFR-16).
 //!
 //! Declare services with [`service`]; the application's build script
 //! (`symfony_container_codegen::generate_container`) generates a `Container`
@@ -52,10 +52,22 @@
 //!     exporters: Tagged<dyn Exporter>, // CsvExporter, then JsonExporter
 //! }
 //! ```
+//!
+//! [`decorates`] replaces the implementation of a trait everywhere it is
+//! injected; the decorator's own `Arc<dyn Trait>` field receives the
+//! service it wraps. Decorators stack by priority, the highest innermost:
+//!
+//! ```ignore
+//! #[service]
+//! #[decorates(dyn Mailer, priority = 10)]
+//! pub struct LoggingMailer {
+//!     inner: Arc<dyn Mailer>, // the `SmtpMailer`
+//! }
+//! ```
 
 use std::sync::Arc;
 
-pub use symfony_container_macros::{as_alias, autoconfigure_tag, service, tag};
+pub use symfony_container_macros::{as_alias, autoconfigure_tag, decorates, service, tag};
 
 /// Implemented by `#[service]`: how the container builds the service from
 /// its dependencies.

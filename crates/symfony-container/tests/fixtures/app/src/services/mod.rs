@@ -1,6 +1,7 @@
 pub mod export;
 pub mod mail;
 pub mod request;
+pub mod transport;
 
 use std::sync::Arc;
 

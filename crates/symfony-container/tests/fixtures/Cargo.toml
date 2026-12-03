@@ -12,6 +12,7 @@ members = [
     "cfg-test-alias",
     "cfg-test-service",
     "cycle",
+    "decorates-missing",
     "invalid-field",
     "missing-dependency",
     "name-conflict",

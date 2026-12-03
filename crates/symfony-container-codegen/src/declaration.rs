@@ -190,6 +190,36 @@ pub fn parse_tag_args(args: TokenStream) -> syn::Result<i32> {
     Ok(priority.unwrap_or(0))
 }
 
+/// The arguments of `#[decorates]`: `dyn Trait`, then optionally
+/// `priority = <i32>` (`0` by default). Returns the trait path and the
+/// priority.
+pub fn parse_decorates_args(args: TokenStream) -> syn::Result<(Path, i32)> {
+    let parser = |input: syn::parse::ParseStream| {
+        let expected =
+            "expected `#[decorates(dyn Trait)]` or `#[decorates(dyn Trait, priority = <integer>)]`";
+        if !input.peek(syn::Token![dyn]) {
+            return Err(input.error(expected));
+        }
+        input.parse::<syn::Token![dyn]>()?;
+        let path = Path::parse_mod_style(input)?;
+        let mut priority = 0;
+        if !input.is_empty() {
+            input.parse::<syn::Token![,]>()?;
+            let key: Ident = input.parse()?;
+            if key != "priority" {
+                return Err(syn::Error::new(key.span(), expected));
+            }
+            input.parse::<syn::Token![=]>()?;
+            priority = parse_priority(input)?;
+        }
+        if !input.is_empty() {
+            return Err(input.error(expected));
+        }
+        Ok((path, priority))
+    };
+    syn::parse::Parser::parse2(parser, args)
+}
+
 /// The arguments of `#[autoconfigure_tag]`: none.
 pub fn parse_autoconfigure_tag_args(args: TokenStream) -> syn::Result<()> {
     if let Some(token) = args.into_iter().next() {
@@ -292,6 +322,24 @@ mod tests {
             parse("name = \"x\"").unwrap_err(),
             "unknown `#[tag]` argument, expected `priority = <integer>`"
         );
+    }
+
+    #[test]
+    fn decorated_trait_and_priority_are_parsed() {
+        let parse = |args: &str| {
+            parse_decorates_args(args.parse().unwrap())
+                .map(|(path, priority)| (path_name(&path), priority))
+                .map_err(|e| e.to_string())
+        };
+        assert_eq!(parse("dyn mail::Mailer"), Ok(("Mailer".to_owned(), 0)));
+        assert_eq!(
+            parse("dyn Mailer, priority = -1"),
+            Ok(("Mailer".to_owned(), -1))
+        );
+        let expected =
+            "expected `#[decorates(dyn Trait)]` or `#[decorates(dyn Trait, priority = <integer>)]`";
+        assert_eq!(parse("Mailer").unwrap_err(), expected);
+        assert_eq!(parse("dyn Mailer, order = 1").unwrap_err(), expected);
     }
 
     #[test]
