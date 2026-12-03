@@ -422,8 +422,12 @@ dependencies = [
 name = "symfony-config"
 version = "0.0.0"
 dependencies = [
+ "axum",
  "symfony-config-macros",
+ "symfony-error",
  "thiserror",
+ "tokio",
+ "tower",
  "tracing",
  "tracing-subscriber",
  "trybuild",
