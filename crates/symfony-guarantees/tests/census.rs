@@ -30,7 +30,7 @@ fn path(case: Case) -> &'static str {
     }
 }
 
-/// `framework/<name>`, the crate whose tests run the case.
+/// `crates/<name>`, the crate whose tests run the case.
 fn owning_crate(case: Case) -> PathBuf {
     Path::new(path(case)).iter().take(2).collect()
 }
@@ -228,8 +228,8 @@ fn frozen_cases(dir: &Path, found: &mut BTreeSet<String>) {
 #[test]
 fn every_frozen_case_is_listed_once_as_a_guarantee_or_an_extra() {
     let mut on_disk = BTreeSet::new();
-    for krate in fs::read_dir(root().join("framework")).expect("read framework/") {
-        let tests = krate.expect("framework/ entry").path().join("tests");
+    for krate in fs::read_dir(root().join("crates")).expect("read crates/") {
+        let tests = krate.expect("crates/ entry").path().join("tests");
         if tests.is_dir() {
             frozen_cases(&tests, &mut on_disk);
         }

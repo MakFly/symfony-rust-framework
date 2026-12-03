@@ -1,0 +1,43 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/symfony",
+    "crates/symfony-clock",
+    "crates/symfony-config",
+    "crates/symfony-config-macros",
+    "crates/symfony-console",
+    "crates/symfony-container",
+    "crates/symfony-container-codegen",
+    "crates/symfony-container-console",
+    "crates/symfony-container-macros",
+    "crates/symfony-error",
+    "crates/symfony-guarantees",
+    "crates/symfony-http-kernel",
+    "crates/symfony-http-kernel-macros",
+    "crates/symfony-log",
+    "crates/symfony-profiler",
+    "crates/symfony-routing",
+    "crates/symfony-routing-macros",
+    "crates/symfony-server",
+    "crates/symfony-stopwatch",
+    "crates/symfony-test",
+    "crates/symfony-test-macros",
+    "crates/symfony-web-profiler",
+]
+
+[workspace.package]
+edition = "2024"
+publish = false
+
+[workspace.dependencies]
+proc-macro2 = "1.0.107"
+quote = "1.0.47"
+syn = { version = "3.0.10", features = ["full"] }
+thiserror = "2.0.21"
+trybuild = "1.0.126"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false

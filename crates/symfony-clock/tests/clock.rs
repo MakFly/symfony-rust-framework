@@ -109,11 +109,7 @@ fn framework_reads_the_time_only_through_the_clock() {
         let source = std::fs::read_to_string(&file).unwrap();
         for (number, line) in source.lines().enumerate() {
             if TIME_READS.iter().any(|read| line.contains(&read.concat())) {
-                offenders.push(format!(
-                    "framework/{relative}:{}: {}",
-                    number + 1,
-                    line.trim()
-                ));
+                offenders.push(format!("crates/{relative}:{}: {}", number + 1, line.trim()));
             }
         }
     }
