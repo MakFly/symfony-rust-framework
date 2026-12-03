@@ -1,0 +1,57 @@
+[package]
+name = "symfony"
+version = "0.0.0"
+edition.workspace = true
+publish.workspace = true
+# Re-exports the manifests of its components, so an application that
+# depends on `symfony` alone receives their services.
+links = "symfony"
+
+[features]
+default = ["runtime"]
+# The framework components. The application's build script depends on the
+# facade with `default-features = false, features = ["build"]`: build
+# dependencies do not share features with normal ones, so the build script
+# does not compile them.
+runtime = [
+    "dep:axum",
+    "dep:symfony-clock",
+    "dep:symfony-config",
+    "dep:symfony-console",
+    "dep:symfony-container",
+    "dep:symfony-container-console",
+    "dep:symfony-error",
+    "dep:symfony-http-kernel",
+    "dep:symfony-log",
+    "dep:symfony-routing",
+    "dep:symfony-server",
+    "dep:symfony-test",
+    "dep:tokio",
+    "dep:tracing",
+    "dep:tracing-subscriber",
+]
+telemetry = ["runtime", "dep:symfony-telemetry"]
+# `symfony::build()`, for the application's build script.
+build = ["dep:symfony-container-codegen"]
+
+[dependencies]
+axum = { version = "0.8.9", optional = true }
+symfony-clock = { path = "../symfony-clock", optional = true }
+symfony-config = { path = "../symfony-config", optional = true }
+symfony-console = { path = "../symfony-console", optional = true }
+symfony-container = { path = "../symfony-container", optional = true }
+symfony-container-codegen = { path = "../symfony-container-codegen", optional = true }
+symfony-container-console = { path = "../symfony-container-console", optional = true }
+symfony-error = { path = "../symfony-error", optional = true }
+symfony-http-kernel = { path = "../symfony-http-kernel", optional = true }
+symfony-log = { path = "../symfony-log", optional = true }
+symfony-routing = { path = "../symfony-routing", optional = true }
+symfony-server = { path = "../symfony-server", optional = true }
+symfony-telemetry = { path = "../symfony-telemetry", optional = true }
+symfony-test = { path = "../symfony-test", optional = true }
+tokio = { version = "1.54.1", features = ["io-std", "io-util", "rt-multi-thread"], optional = true }
+tracing = { version = "0.1.44", optional = true }
+tracing-subscriber = { version = "0.3.23", default-features = false, features = ["registry", "std"], optional = true }
+
+[build-dependencies]
+symfony-container-codegen = { path = "../symfony-container-codegen" }

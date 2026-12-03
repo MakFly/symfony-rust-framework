@@ -1,0 +1,10 @@
+# Not part of the root workspace: `symfony/tests/facade.rs` runs Cargo on
+# these crates. `app` depends on `symfony` alone, builds a container and has
+# its own tests; `no-telemetry` must fail `cargo check` with the
+# `expected.stderr` frozen next to it.
+[workspace]
+resolver = "3"
+members = ["app", "no-telemetry"]
+
+[profile.dev]
+debug = false

@@ -1,0 +1,95 @@
+//! The framework in one crate, the equivalent of `symfony/framework-bundle` (US-1.0, DEV-SFR-78).
+//!
+//! An application depends on `symfony` alone: every component is a module
+//! of this crate ([`container`], [`routing`], [`http_kernel`], [`config`],
+//! [`console`], [`clock`], [`log`], [`error`], [`server`], and [`test`] for
+//! tests), and an optional brick is a Cargo feature whose module does not
+//! exist without it (`telemetry` in M1).
+//!
+//! ```toml
+//! [dependencies]
+//! symfony = { path = "..." }
+//!
+//! [build-dependencies]
+//! symfony = { path = "...", default-features = false, features = ["build"] }
+//! ```
+//!
+//! The build script is one line, `symfony::build();`, and the crate root
+//! includes the generated container:
+//!
+//! ```ignore
+//! include!(concat!(env!("OUT_DIR"), "/container.rs"));
+//!
+//! pub fn routes() -> symfony::routing::Routes<std::sync::Arc<Container>> {
+//!     symfony::routing::routes![home]
+//! }
+//!
+//! // src/main.rs
+//! fn main() -> std::process::ExitCode {
+//!     symfony::run(app::routes())
+//! }
+//! ```
+//!
+//! # Services
+//!
+//! Cargo hands a provider's `links` metadata to its direct dependents only,
+//! so this crate declares `links = "symfony"` and its build script exports
+//! the manifests of its provider components with their paths rewritten to
+//! `symfony::<module>::Type`: the application's container sees the
+//! framework's services and names them through this crate. The attribute
+//! macros name the components the same way in a crate that depends on
+//! `symfony` and not on the component.
+//!
+//! Default wiring, with no line in the application:
+//! - `Arc<dyn Clock>` is [`clock::NativeClock`]; a test replaces it through
+//!   [`container::Overrides`] given to [`Kernel::boot_with`];
+//! - the log layer ([`Kernel::log_layer`]) timestamps with that clock;
+//! - the console ([`Kernel::console`]) has `serve`, `debug:container`,
+//!   `debug:router` and every `#[service]` implementing
+//!   [`console::Command`], which is tagged by autoconfiguration;
+//! - `APP_DEBUG` sets the server's debug mode
+//!   ([`server::with_error_handling`]): the detail, class and trace of a 500
+//!   error are shown only in debug mode.
+
+#[cfg(feature = "runtime")]
+pub use symfony_clock as clock;
+#[cfg(feature = "runtime")]
+pub use symfony_config as config;
+#[cfg(feature = "runtime")]
+pub use symfony_console as console;
+#[cfg(feature = "runtime")]
+pub use symfony_container as container;
+#[cfg(feature = "runtime")]
+pub use symfony_error as error;
+#[cfg(feature = "runtime")]
+pub use symfony_http_kernel as http_kernel;
+#[cfg(feature = "runtime")]
+pub use symfony_log as log;
+#[cfg(feature = "runtime")]
+pub use symfony_routing as routing;
+#[cfg(feature = "runtime")]
+pub use symfony_server as server;
+#[cfg(feature = "telemetry")]
+pub use symfony_telemetry as telemetry;
+/// The test client and assertions; `#[symfony::test]` is the test attribute.
+#[cfg(feature = "runtime")]
+pub use symfony_test as test;
+#[cfg(feature = "runtime")]
+pub use symfony_test::test;
+
+/// The HTTP framework handlers are written with.
+#[cfg(feature = "runtime")]
+pub use axum;
+
+#[cfg(feature = "runtime")]
+pub mod kernel;
+
+#[cfg(feature = "runtime")]
+pub use kernel::{AppContainer, DebugRouterCommand, Kernel, run};
+
+/// The application's build script: generates the container from the
+/// application's services and the framework's.
+#[cfg(feature = "build")]
+pub fn build() {
+    symfony_container_codegen::generate_container();
+}

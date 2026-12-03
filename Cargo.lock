@@ -656,9 +656,34 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7da8b5736845d9f2fcb837ea5d9e2628564b3b043a70948a3f0b778838c5fb4f"
 
 [[package]]
+name = "symfony"
+version = "0.0.0"
+dependencies = [
+ "axum",
+ "symfony-clock",
+ "symfony-config",
+ "symfony-console",
+ "symfony-container",
+ "symfony-container-codegen",
+ "symfony-container-console",
+ "symfony-error",
+ "symfony-http-kernel",
+ "symfony-log",
+ "symfony-routing",
+ "symfony-server",
+ "symfony-telemetry",
+ "symfony-test",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "symfony-clock"
 version = "0.0.0"
 dependencies = [
+ "symfony-container",
+ "symfony-container-codegen",
  "tokio",
 ]
 
@@ -693,6 +718,8 @@ version = "0.0.0"
 dependencies = [
  "axum",
  "clap",
+ "symfony-container",
+ "symfony-container-codegen",
  "symfony-server",
  "thiserror",
  "tokio",
@@ -823,6 +850,7 @@ version = "0.0.0"
 dependencies = [
  "axum",
  "serde_json",
+ "symfony-error",
  "tokio",
  "tower",
  "tracing",
