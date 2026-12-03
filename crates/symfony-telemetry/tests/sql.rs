@@ -61,3 +61,51 @@ fn operation_name_skips_leading_comments() {
     );
     assert_eq!(recorder.value("otel.name").as_deref(), Some("SELECT"));
 }
+
+#[tokio::test]
+async fn trace_query_runs_the_synchronous_driver_call_inside_the_span() {
+    let recorder = Recorder::default();
+    let subscriber = tracing_subscriber::registry().with(recorder.clone());
+    let _guard = tracing::subscriber::set_default(subscriber);
+
+    trace_query("sqlite", "DELETE FROM sessions", (), |()| {
+        tracing::info!("driver bind");
+        ready(())
+    })
+    .await;
+
+    let fields = recorder.fields();
+    let (event, _, _) = fields
+        .iter()
+        .find(|(_, field, value)| field == "message" && value == "driver bind")
+        .expect("the driver event");
+    assert!(
+        fields
+            .iter()
+            .any(|(owner, field, value)| owner == event && field == "span" && value == "sql"),
+        "driver event outside the SQL span: {fields:?}"
+    );
+}
+
+#[test]
+fn operation_name_skips_nested_comments() {
+    let recorder = Recorder::default();
+    let subscriber = tracing_subscriber::registry().with(recorder.clone());
+
+    tracing::subscriber::with_default(subscriber, || {
+        drop(sql_span(
+            "postgresql",
+            "/* lot /* detail */ resume */ SELECT 1",
+        ));
+    });
+
+    assert_eq!(
+        recorder.value("db.operation.name").as_deref(),
+        Some("SELECT")
+    );
+}
+
+#[test]
+fn trace_query_future_does_not_expose_parameters() {
+    trybuild::TestCases::new().compile_fail("tests/ui/trace_query_not_debug.rs");
+}

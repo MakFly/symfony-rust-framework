@@ -106,8 +106,8 @@ async fn path_secrets_are_never_recorded() {
         .collect();
     assert_eq!(
         paths,
-        ["/reset/{redacted}", "/reset/{redacted}/confirm"],
-        "both paths redacted"
+        ["/reset/{token}", "/reset/{redacted}/confirm"],
+        "template when routed, redacted otherwise"
     );
     for (span, field, value) in recorder.fields() {
         assert!(
@@ -177,4 +177,60 @@ async fn request_without_traceparent_starts_a_new_trace() {
     let http = tracer.span("GET");
     assert_eq!(http.parent, None);
     assert_ne!(http.context.trace_id(), connection.context.trace_id());
+}
+
+#[tokio::test]
+async fn matched_route_records_template_as_path() {
+    let recorder = Recorder::default();
+    let subscriber = tracing_subscriber::registry().with(recorder.clone());
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let router = Router::new()
+        .route("/reset/{token}", get(|| async { "ok" }))
+        .layer(http_trace_layer());
+    // Short, letters only: the redaction rule alone would keep it.
+    let request = Request::get("/reset/abcdefgh")
+        .body(axum::body::Body::empty())
+        .unwrap();
+
+    router.oneshot(request).await.unwrap();
+
+    assert_eq!(
+        recorder.value("url.path").as_deref(),
+        Some("/reset/{token}")
+    );
+    for (span, field, value) in recorder.fields() {
+        assert!(
+            !value.contains("abcdefgh"),
+            "token leaked in {span}.{field}: {value}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn failure_emits_an_error_event() {
+    let recorder = Recorder::default();
+    let subscriber = tracing_subscriber::registry().with(recorder.clone());
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let service = http_trace_layer().layer(service_fn(|_request: Request<String>| async {
+        let mut response = Response::new(String::new());
+        *response.status_mut() = StatusCode::SERVICE_UNAVAILABLE;
+        Ok::<_, Infallible>(response)
+    }));
+
+    service.oneshot(Request::new(String::new())).await.unwrap();
+
+    let fields = recorder.fields();
+    let (event, _, _) = fields
+        .iter()
+        .find(|(_, field, value)| field == "message" && value == "response failed")
+        .expect("a response failed event");
+    let of_event = |name: &str| {
+        fields
+            .iter()
+            .find(|(owner, field, _)| owner == event && field == name)
+            .map(|(_, _, value)| value.as_str())
+    };
+    assert_eq!(of_event("level"), Some("ERROR"));
+    assert_eq!(of_event("span"), Some("http.server"));
+    assert_eq!(of_event("http.response.status_code"), Some("503"));
 }

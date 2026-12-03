@@ -8,11 +8,14 @@
 //! sets `error.type = "_OTHER"` and its text is never recorded.
 //!
 //! Paths can carry secrets (reset tokens, signed ids), so no raw path is
-//! recorded. `http.route` is the matched route template (axum
-//! `MatchedPath`, such as `/reset/{token}`) when the router provides one.
-//! `url.path` is always redacted: each segment that contains a digit or is
-//! longer than 16 bytes becomes `{redacted}`. The query string is never
-//! recorded.
+//! recorded. When the router provides the matched route template (axum
+//! `MatchedPath`, such as `/reset/{token}`), both `http.route` and
+//! `url.path` record the template. Otherwise `url.path` is the path with
+//! each segment that contains a digit or is longer than 16 bytes replaced
+//! by `{redacted}`. The query string is never recorded.
+//!
+//! A failure (5xx response or service error) also emits an `ERROR` event
+//! "response failed" in the span, with the status code or `error.type`.
 //!
 //! An incoming valid `traceparent` header becomes the span's parent, so
 //! the request continues the caller's trace. Without one, the request
@@ -81,7 +84,7 @@ impl<B> MakeSpan<B> for HttpMakeSpan {
             error.type = Empty,
             http.request.method = method,
             http.route = route,
-            url.path = redact_path(request.uri().path()),
+            url.path = route.map_or_else(|| redact_path(request.uri().path()), str::to_owned),
             network.protocol.version = protocol_version(request.version()),
             user_agent.original = user_agent,
             http.response.status_code = Empty,
@@ -111,16 +114,23 @@ impl<B> OnResponse<B> for HttpOnResponse {
     }
 }
 
-/// Marks the span as failed without recording the error text, which can
-/// carry secrets (a signed URL in an upstream error).
+/// Marks the span as failed and emits an `ERROR` event, without the error
+/// text, which can carry secrets (a signed URL in an upstream error).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct HttpOnFailure;
 
 impl OnFailure<ServerErrorsFailureClass> for HttpOnFailure {
     fn on_failure(&mut self, failure: ServerErrorsFailureClass, _latency: Duration, span: &Span) {
         span.record("otel.status_code", "ERROR");
-        if let ServerErrorsFailureClass::Error(_) = failure {
-            span.record("error.type", "_OTHER");
+        match failure {
+            ServerErrorsFailureClass::StatusCode(status) => {
+                let status = i64::from(status.as_u16());
+                tracing::error!(parent: span, http.response.status_code = status, "response failed");
+            }
+            ServerErrorsFailureClass::Error(_) => {
+                span.record("error.type", "_OTHER");
+                tracing::error!(parent: span, error.type = "_OTHER", "response failed");
+            }
         }
     }
 }

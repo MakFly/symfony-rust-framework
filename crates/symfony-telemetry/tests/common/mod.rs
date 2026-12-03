@@ -60,8 +60,21 @@ where
         values.record(&mut Visitor(name, &self.0));
     }
 
-    fn on_event(&self, event: &tracing::Event<'_>, _ctx: Context<'_, S>) {
-        event.record(&mut Visitor(event.metadata().name(), &self.0));
+    /// Also records the event's level and the name of its span.
+    fn on_event(&self, event: &tracing::Event<'_>, ctx: Context<'_, S>) {
+        let name = event.metadata().name();
+        event.record(&mut Visitor(name, &self.0));
+        let span = ctx
+            .event_span(event)
+            .map(|span| span.name())
+            .unwrap_or_default();
+        let mut fields = self.0.lock().unwrap();
+        fields.push((
+            name.to_owned(),
+            "level".to_owned(),
+            event.metadata().level().to_string(),
+        ));
+        fields.push((name.to_owned(), "span".to_owned(), span.to_owned()));
     }
 }
 
@@ -128,18 +141,17 @@ impl opentelemetry::trace::Tracer for OtelRecorder {
 
         let id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
         let parent = parent_cx.span().span_context().clone();
-        let (trace_id, parent_id) = if parent.is_valid() {
-            (parent.trace_id(), Some(parent.span_id()))
+        // A child keeps its parent's sampled flag.
+        let (trace_id, parent_id, flags) = if parent.is_valid() {
+            (
+                parent.trace_id(),
+                Some(parent.span_id()),
+                parent.trace_flags(),
+            )
         } else {
-            (TraceId::from(u128::from(id)), None)
+            (TraceId::from(u128::from(id)), None, TraceFlags::SAMPLED)
         };
-        let context = SpanContext::new(
-            trace_id,
-            SpanId::from(id),
-            TraceFlags::SAMPLED,
-            false,
-            TraceState::NONE,
-        );
+        let context = SpanContext::new(trace_id, SpanId::from(id), flags, false, TraceState::NONE);
         let mut spans = self.spans.lock().unwrap();
         spans.push(OtelSpan {
             name: builder.name.to_string(),

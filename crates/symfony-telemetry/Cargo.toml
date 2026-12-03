@@ -13,6 +13,7 @@ tracing = "0.1"
 tracing-opentelemetry = { version = "0.34", default-features = false }
 
 [dev-dependencies]
+trybuild.workspace = true
 tracing-subscriber = { version = "0.3", default-features = false, features = ["registry", "std"] }
 tokio = { version = "1", features = ["macros", "rt"] }
 tower = { version = "0.5", features = ["util"] }
