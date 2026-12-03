@@ -107,6 +107,9 @@ const ROUTE_NAME_CRATE: &str =
     "crates/symfony-routing/src/lib.rs: two routes of the same name in one crate do not compile";
 const MALFORMED_ROUTE: &str =
     "crates/symfony-routing-macros/src/lib.rs: a malformed route does not compile";
+const URL_PARAMS: &str =
+    "commit b8c37b9 (DEV-SFR-7): a missing or mistyped path! parameter fails to compile";
+const URL_UNKNOWN: &str = "crates/symfony-routing/src/lib.rs: a path! parameter that is not a placeholder does not compile";
 const NON_EVENT: &str =
     "commit 383f0fe (DEV-SFR-9): a listener on a non-event type fails to compile";
 const GRAPH: &str =
@@ -179,6 +182,24 @@ pub const GUARANTEES: &[Guarantee] = &[
         "A route path not starting with `/` does not compile",
         Contract(MALFORMED_ROUTE),
         Ui("crates/symfony-routing/tests/ui/malformed/prefixed_path_without_slash.rs"),
+    ),
+    guarantee(
+        "DEV-SFR-7",
+        "A path! or url! call missing a required route parameter does not compile",
+        Criterion(URL_PARAMS),
+        Ui("crates/symfony-routing/tests/ui/url/missing_parameter.rs"),
+    ),
+    guarantee(
+        "DEV-SFR-7",
+        "A path! or url! parameter of another type than the handler extracts does not compile",
+        Criterion(URL_PARAMS),
+        Ui("crates/symfony-routing/tests/ui/url/wrong_type.rs"),
+    ),
+    guarantee(
+        "DEV-SFR-7",
+        "A path! or url! parameter that is not a placeholder of the route does not compile",
+        Contract(URL_UNKNOWN),
+        Ui("crates/symfony-routing/tests/ui/url/unknown_parameter.rs"),
     ),
     guarantee(
         "DEV-SFR-9",
