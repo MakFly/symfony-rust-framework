@@ -1,0 +1,5 @@
+error: an `Option` field cannot have a default
+ --> tests/ui/derive_option_default.rs:5:21
+  |
+5 |     #[env(default = "x")]
+  |                     ^^^
