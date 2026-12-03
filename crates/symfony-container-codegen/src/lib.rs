@@ -138,11 +138,15 @@ pub fn export_services_reexporting(modules: &[(&str, &str)]) {
 }
 
 /// The path generated code names the framework component `package`
-/// (`symfony-routing`) by, in the crate being compiled: `::symfony_routing`
-/// when that crate is the component or depends on it, `::symfony::routing`
-/// when it depends on the `symfony` facade and not on the component.
-/// Normal dependencies decide; dev dependencies fill in what they lack;
-/// build dependencies do not count. Read
+/// (`symfony-routing`) by, in the crate being compiled: `::symfony::routing`
+/// when that crate depends on the `symfony` facade, which re-exports every
+/// component, else `::symfony_routing` (the component itself, or a crate
+/// depending on it). Normal dependencies decide; dev dependencies count
+/// only when the normal ones name neither `symfony` nor the component;
+/// build dependencies do not count. Target conditions are not evaluated: a
+/// dependency under `[target.<cfg>.dependencies]` counts on every target,
+/// so `symfony` only under a target table is used even where that target
+/// is not built. Read
 /// from `CARGO_MANIFEST_DIR` and `CARGO_PKG_NAME`, which Cargo also sets
 /// while rustc expands proc macros, so the attribute macros call it too. A
 /// manifest that cannot be read gives the component's own name, and rustc
@@ -163,7 +167,8 @@ const FACADE: &str = "symfony";
 /// [`component_path`] for the crate `own` with this manifest. Normal
 /// dependencies decide, since the library and the binaries see only them;
 /// dev dependencies only fill in a crate that uses `symfony` or the
-/// component in its tests alone.
+/// component in its tests alone. The facade wins over the component, so a
+/// component declared for some targets only is never named.
 fn component_path_in(manifest: &Document, own: &str, package: &str) -> String {
     let direct = format!("::{}", package.replace('-', "_"));
     let Some(module) = package.strip_prefix("symfony-") else {
@@ -183,11 +188,11 @@ fn component_path_in(manifest: &Document, own: &str, package: &str) -> String {
         names(manifest.dependencies()),
         names(manifest.dev_dependencies()),
     ] {
-        if table.iter().any(|name| name == package) {
-            return direct;
-        }
         if table.iter().any(|name| name == FACADE) {
             return through_facade;
+        }
+        if table.iter().any(|name| name == package) {
+            return direct;
         }
     }
     direct
@@ -695,7 +700,15 @@ mod tests {
         let facade = "[dependencies]\nsymfony = { path = \"../symfony\" }\n";
         assert_eq!(path(facade, "app"), "::symfony::http_kernel");
         let both = "[dependencies]\nsymfony.workspace = true\nsymfony-http-kernel = \"0\"\n";
-        assert_eq!(path(both, "app"), "::symfony_http_kernel");
+        assert_eq!(path(both, "app"), "::symfony::http_kernel");
+        // A component declared for another target only is not reachable on
+        // this one: the facade, which re-exports it, is named instead.
+        let other_target = "[dependencies]\nsymfony = { path = \"../symfony\" }\n\
+                            [target.'cfg(windows)'.dependencies]\nsymfony-http-kernel = \"0\"\n";
+        assert_eq!(path(other_target, "app"), "::symfony::http_kernel");
+        let component =
+            "[dependencies]\nsymfony-http-kernel = \"0\"\n[dev-dependencies]\nsymfony = \"0\"\n";
+        assert_eq!(path(component, "app"), "::symfony_http_kernel");
         assert_eq!(path(facade, "symfony-http-kernel"), "::symfony_http_kernel");
         assert_eq!(path("[dependencies]\n", "app"), "::symfony_http_kernel");
         let dev = "[dev-dependencies]\nsymfony = { path = \"../symfony\" }\n";
