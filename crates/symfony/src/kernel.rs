@@ -6,8 +6,11 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use axum::Router;
+#[cfg(feature = "monolog")]
 use axum::extract::Request;
+#[cfg(feature = "monolog")]
 use axum::middleware::Next;
+#[cfg(feature = "monolog")]
 use axum::response::Response;
 use symfony_clock::Clock;
 #[cfg(feature = "monolog")]
@@ -22,6 +25,7 @@ use symfony_log::{LogError, LogGuard, Monolog, Stream};
 use symfony_routing::Routes;
 use symfony_server::with_error_handling;
 use tokio::io::AsyncWriteExt;
+#[cfg(feature = "monolog")]
 use tracing::Instrument;
 #[cfg(feature = "monolog")]
 use tracing::Subscriber;
@@ -68,8 +72,9 @@ impl<C: AppContainer> Kernel<C> {
     ) -> Result<Self, ConfigError> {
         let container = Arc::new(C::build_with(&env, overrides)?);
         let route_table = routes.debug_router();
-        let router = with_error_handling(routes.with_state(Arc::clone(&container)), env.debug())
-            .layer(axum::middleware::from_fn(request_span));
+        let router = with_error_handling(routes.with_state(Arc::clone(&container)), env.debug());
+        #[cfg(feature = "monolog")]
+        let router = router.layer(axum::middleware::from_fn(request_span));
         Ok(Self {
             env,
             container,
@@ -140,12 +145,13 @@ impl<C: AppContainer> Kernel<C> {
     }
 }
 
-/// Runs each request in its own span, the outermost of its events: the log
+/// Runs each request in its own [`symfony_log::request_span`]: the log
 /// layer keeps per-request state (`fingers_crossed` buffers, request ids)
-/// on it. An `ERROR` span, so that no `LOG_LEVEL` filters it out.
+/// on it.
+#[cfg(feature = "monolog")]
 async fn request_span(request: Request, next: Next) -> Response {
     next.run(request)
-        .instrument(tracing::error_span!("request"))
+        .instrument(symfony_log::request_span())
         .await
 }
 

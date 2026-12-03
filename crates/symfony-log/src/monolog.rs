@@ -10,15 +10,18 @@ use std::time::SystemTime;
 use http::Extensions;
 use serde_json::{Map, Value};
 use symfony_clock::Clock;
-use tracing::{Event, Level, Subscriber};
+use tracing::level_filters::LevelFilter;
+use tracing::span::{Attributes, Id, Record as SpanValues};
+use tracing::subscriber::Interest;
+use tracing::{Event, Level, Metadata, Subscriber};
 use tracing_appender::non_blocking::{NonBlocking, WorkerGuard};
-use tracing_subscriber::layer::Context;
+use tracing_subscriber::layer::{Context, Filter};
 use tracing_subscriber::registry::LookupSpan;
 use tracing_subscriber::{EnvFilter, Layer};
 
 use crate::format::{Fields, Formatter, rfc3339};
 use crate::rotating::RotatingFile;
-use crate::{DEFAULT_CHANNEL, LogError, STATUS_FIELD};
+use crate::{DEFAULT_CHANNEL, LogError, REQUEST_SPAN_NAME, REQUEST_SPAN_TARGET, STATUS_FIELD};
 
 /// One log event as handlers and processors see it (Monolog's `LogRecord`).
 #[derive(Debug, Clone, PartialEq)]
@@ -51,7 +54,8 @@ impl Record {
 /// processors). Register one with [`Monolog::processor`].
 ///
 /// `request` holds values kept for the request the event belongs to (its
-/// outermost span), or for the process outside any request; it is dropped
+/// nearest [`request_span`](crate::request_span)), or for the process
+/// outside any request; it is dropped
 /// with the request. A processor must not log: the request's state is
 /// locked while it runs.
 pub trait Processor: Send + Sync + 'static {
@@ -320,7 +324,7 @@ impl Monolog {
             outside: Mutex::new(State::default()),
         };
         Ok((
-            layer.with_filter(filter).boxed(),
+            layer.with_filter(RequestAware(filter)).boxed(),
             LogGuard { _guards: guards },
         ))
     }
@@ -552,11 +556,11 @@ where
             fields: fields.0,
             extra: Map::new(),
         };
-        // The request is the outermost span; its state is dropped with it,
-        // which resets the buffers between requests.
+        // The request is the nearest request span; its state is dropped
+        // with it, which resets the buffers between requests.
         match ctx
             .event_scope(event)
-            .and_then(|scope| scope.from_root().next())
+            .and_then(|mut scope| scope.find(|span| is_request(span.metadata())))
         {
             Some(request) => {
                 let mut extensions = request.extensions_mut();
@@ -571,5 +575,59 @@ where
                 self.handle(record, &mut state);
             }
         }
+    }
+}
+
+/// Whether `metadata` is the one of [`request_span`](crate::request_span).
+fn is_request(metadata: &Metadata<'_>) -> bool {
+    metadata.is_span()
+        && metadata.name() == REQUEST_SPAN_NAME
+        && metadata.target() == REQUEST_SPAN_TARGET
+}
+
+/// The user's filter (`LOG_LEVEL`), except that request spans are always
+/// enabled: the per-request state lives on them, so it must not depend on
+/// the level.
+struct RequestAware(EnvFilter);
+
+impl<S> Filter<S> for RequestAware
+where
+    S: Subscriber + for<'a> LookupSpan<'a>,
+{
+    fn enabled(&self, metadata: &Metadata<'_>, ctx: &Context<'_, S>) -> bool {
+        is_request(metadata) || Filter::<S>::enabled(&self.0, metadata, ctx)
+    }
+
+    fn callsite_enabled(&self, metadata: &'static Metadata<'static>) -> Interest {
+        if is_request(metadata) {
+            Interest::always()
+        } else {
+            Filter::<S>::callsite_enabled(&self.0, metadata)
+        }
+    }
+
+    fn max_level_hint(&self) -> Option<LevelFilter> {
+        let request = LevelFilter::from_level(crate::REQUEST_SPAN_LEVEL);
+        Filter::<S>::max_level_hint(&self.0).map(|hint| hint.max(request))
+    }
+
+    fn on_new_span(&self, attrs: &Attributes<'_>, id: &Id, ctx: Context<'_, S>) {
+        Filter::<S>::on_new_span(&self.0, attrs, id, ctx);
+    }
+
+    fn on_record(&self, id: &Id, values: &SpanValues<'_>, ctx: Context<'_, S>) {
+        Filter::<S>::on_record(&self.0, id, values, ctx);
+    }
+
+    fn on_enter(&self, id: &Id, ctx: Context<'_, S>) {
+        Filter::<S>::on_enter(&self.0, id, ctx);
+    }
+
+    fn on_exit(&self, id: &Id, ctx: Context<'_, S>) {
+        Filter::<S>::on_exit(&self.0, id, ctx);
+    }
+
+    fn on_close(&self, id: Id, ctx: Context<'_, S>) {
+        Filter::<S>::on_close(&self.0, id, ctx);
     }
 }

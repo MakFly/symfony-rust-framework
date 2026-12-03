@@ -76,9 +76,9 @@ fn run(monolog: Monolog, body: impl FnOnce()) {
     run_with(monolog, None, Arc::new(NativeClock), body);
 }
 
-/// A request, as the kernel opens one: the outermost span of its events.
+/// A request, as the kernel opens one.
 fn request() -> Span {
-    tracing::error_span!("request")
+    symfony_log::request_span()
 }
 
 fn json(buffer: &Buffer) -> Handler {
@@ -122,14 +122,11 @@ fn every_line_carries_its_channel() {
 }
 
 #[test]
-fn stream_handler_writes_to_a_file_and_opens_stdout_and_stderr() {
+fn stream_handler_writes_to_a_file() {
     let dir = temp_dir("stream");
     let path = dir.join("logs/dev.log");
     run(
-        Monolog::new()
-            .handler(Handler::stream(Stream::File(path.clone())))
-            .handler(Handler::stream(Stream::Stdout).level(Level::ERROR))
-            .handler(Handler::stream(Stream::Stderr).level(Level::ERROR)),
+        Monolog::new().handler(Handler::stream(Stream::File(path.clone()))),
         || tracing::info!("to the file"),
     );
     let written = fs::read_to_string(&path).unwrap();
@@ -137,6 +134,49 @@ fn stream_handler_writes_to_a_file_and_opens_stdout_and_stderr() {
         written.ends_with(" app.INFO monolog: to the file\n"),
         "{written}"
     );
+}
+
+/// Set in the child process of the stdout and stderr test.
+const STREAMS_CHILD: &str = "SYMFONY_LOG_STREAMS_CHILD";
+
+#[test]
+fn stream_handlers_write_to_the_process_stdout_and_stderr() {
+    if std::env::var_os(STREAMS_CHILD).is_some() {
+        let (out, err) = (Logger::from("out"), Logger::from("err"));
+        run(
+            Monolog::new()
+                .handler(Handler::stream(Stream::Stdout).channels(Channels::only(["out"])))
+                .handler(Handler::stream(Stream::Stderr).channels(Channels::only(["err"]))),
+            || {
+                symfony_log::info!(out, "to stdout");
+                symfony_log::info!(err, "to stderr");
+            },
+        );
+        return;
+    }
+    // The handlers write to the process streams, which only another
+    // process can read: this test binary, running this test alone.
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "stream_handlers_write_to_the_process_stdout_and_stderr",
+        ])
+        .env(STREAMS_CHILD, "1")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        stdout.contains(" out.INFO monolog: to stdout\n"),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("to stderr"), "{stdout}");
+    assert!(
+        stderr.contains(" err.INFO monolog: to stderr\n"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("to stdout"), "{stderr}");
 }
 
 #[test]
@@ -216,6 +256,60 @@ fn fingers_crossed_writes_a_request_only_once_it_logs_an_error() {
         buffer.messages(),
         ["before the error", "the error", "after the error"]
     );
+}
+
+#[test]
+fn requests_stay_isolated_when_log_level_hides_their_spans() {
+    let buffer = Buffer::default();
+    let handler = Handler::fingers_crossed(FingersCrossed::new(Level::ERROR, json(&buffer)));
+    // Only this crate's events: no filter directive enables the request
+    // span, which the layer records anyway.
+    run_with(
+        Monolog::new().handler(handler).processor(UidProcessor),
+        Some("off,monolog=debug"),
+        Arc::new(NativeClock),
+        || {
+            request().in_scope(|| tracing::info!("other request"));
+            request().in_scope(|| {
+                tracing::info!("before the error");
+                tracing::error!("the error");
+            });
+            request().in_scope(|| tracing::info!("next request"));
+        },
+    );
+    let records = buffer.json();
+    let messages: Vec<&str> = records
+        .iter()
+        .map(|record| record["message"].as_str().unwrap())
+        .collect();
+    assert_eq!(messages, ["before the error", "the error"]);
+}
+
+#[test]
+fn requests_under_one_parent_span_keep_their_own_state() {
+    let buffer = Buffer::default();
+    let handler = Handler::fingers_crossed(FingersCrossed::new(Level::ERROR, json(&buffer)));
+    run(
+        Monolog::new().handler(handler).processor(UidProcessor),
+        || {
+            let _worker = tracing::info_span!("worker").entered();
+            request().in_scope(|| tracing::info!("quiet request"));
+            request().in_scope(|| {
+                tracing::info!("before the error");
+                tracing::error!("the error");
+            });
+            request().in_scope(|| tracing::error!("another error"));
+        },
+    );
+    let records = buffer.json();
+    let messages: Vec<&str> = records
+        .iter()
+        .map(|record| record["message"].as_str().unwrap())
+        .collect();
+    assert_eq!(messages, ["before the error", "the error", "another error"]);
+    let uid = |index: usize| records[index]["extra"]["uid"].clone();
+    assert_eq!(uid(0), uid(1));
+    assert_ne!(uid(1), uid(2));
 }
 
 #[test]

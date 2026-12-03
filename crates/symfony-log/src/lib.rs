@@ -32,10 +32,12 @@
 //! some ([`Channels::Only`]) or all but some ([`Channels::Except`], Monolog's
 //! `'!event'`), and writes with a [`Formatter`]: `Line` or `Json`.
 //!
-//! A request is the outermost span of an event: the kernel opens one per
-//! HTTP request. What `fingers_crossed` keeps and what processors store in
-//! their `request` state live in that span and are dropped with it.
-//! Events outside any span share one process-wide state.
+//! A request is the nearest [`request_span`] around an event: the kernel
+//! opens one per HTTP request. What `fingers_crossed` keeps and what
+//! processors store in their `request` state live in that span and are
+//! dropped with it. The layer records request spans whatever `LOG_LEVEL`
+//! says, so that state never depends on the filter. Events outside any
+//! request span share one process-wide state.
 //!
 //! # Processors
 //!
@@ -99,6 +101,27 @@ pub const DEFAULT_CHANNEL: &str = "app";
 /// The event field holding an HTTP status code, which
 /// [`FingersCrossed::excluded_http_codes`] reads.
 pub const STATUS_FIELD: &str = "status";
+
+/// Name of the [`request_span`].
+pub const REQUEST_SPAN_NAME: &str = "request";
+
+/// Target of the [`request_span`].
+pub const REQUEST_SPAN_TARGET: &str = "symfony::request";
+
+/// Level of the [`request_span`]; the layer records it whatever the filter.
+pub const REQUEST_SPAN_LEVEL: Level = Level::INFO;
+
+/// The span of one request (an HTTP request, a message): the layer keeps
+/// the request's state (`fingers_crossed` buffers, processor state) on it,
+/// identified by its name and target. Run the request inside it:
+/// `next.run(request).instrument(request_span())`.
+pub fn request_span() -> tracing::Span {
+    tracing::span!(
+        target: REQUEST_SPAN_TARGET,
+        REQUEST_SPAN_LEVEL,
+        REQUEST_SPAN_NAME
+    )
+}
 
 /// Environment variable holding the log filter, in `RUST_LOG` syntax.
 pub const LEVEL_VAR: &str = "LOG_LEVEL";
