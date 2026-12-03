@@ -190,6 +190,107 @@ mod serve {
             assert!(status.success(), "{status}");
         });
     }
+
+    /// A project directory with one source file, unique per test.
+    fn project(test: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("sfr-watch-{test}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("src/lib.rs"), "// v1\n").unwrap();
+        dir
+    }
+
+    /// `serve --watch` in `project`, with `cargo` standing for cargo, in its
+    /// own process group so a signal reaches it and its server like Ctrl-C.
+    fn watch(project: &std::path::Path, cargo: &str) -> tokio::process::Child {
+        console(&["serve", "--watch", "--listen", "127.0.0.1:0"])
+            .env("CARGO_MANIFEST_DIR", project)
+            .env("CARGO", cargo)
+            .process_group(0)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    }
+
+    /// Ctrl-C in a terminal: SIGINT to the whole process group.
+    fn ctrl_c(child: &tokio::process::Child) {
+        let kill = std::process::Command::new("kill")
+            .args(["-INT", "--", &format!("-{}", child.id().unwrap())])
+            .status()
+            .unwrap();
+        assert!(kill.success());
+    }
+
+    async fn next_address(
+        lines: &mut tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
+    ) -> std::net::SocketAddr {
+        let line = timeout(WAIT, lines.next_line())
+            .await
+            .expect("the server never printed its address")
+            .unwrap()
+            .expect("the server exited before listening");
+        line.strip_prefix("Listening on http://")
+            .unwrap_or_else(|| panic!("unexpected line {line:?}"))
+            .parse()
+            .unwrap()
+    }
+
+    pub fn serve_watch_restarts_the_server_after_a_change_and_a_build() {
+        let project = project("restart");
+        block_on(async {
+            let mut child = watch(&project, "true");
+            let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+            let first = next_address(&mut lines).await;
+            assert!(http_get(first, "/").await.ends_with("home"));
+
+            std::fs::write(project.join("src/lib.rs"), "// v2, longer\n").unwrap();
+            let second = next_address(&mut lines).await;
+            assert!(http_get(second, "/").await.ends_with("home"));
+            assert!(
+                TcpStream::connect(first).await.is_err(),
+                "the old server still listens"
+            );
+
+            ctrl_c(&child);
+            let status = timeout(WAIT, child.wait()).await.unwrap().unwrap();
+            assert!(status.success(), "{status}");
+            let rest = timeout(WAIT, lines.next_line()).await;
+            assert!(
+                matches!(rest, Ok(Ok(None))),
+                "the server outlived the watcher: {rest:?}"
+            );
+        });
+        std::fs::remove_dir_all(project).unwrap();
+    }
+
+    pub fn serve_watch_keeps_the_old_server_when_the_build_fails() {
+        let project = project("failed-build");
+        block_on(async {
+            let mut child = watch(&project, "false");
+            let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+            let addr = next_address(&mut lines).await;
+            let mut errors = BufReader::new(child.stderr.take().unwrap()).lines();
+
+            std::fs::write(project.join("src/lib.rs"), "// v2, longer\n").unwrap();
+            timeout(WAIT, async {
+                while let Some(line) = errors.next_line().await.unwrap() {
+                    if line == "Build failed, still serving the previous build" {
+                        return;
+                    }
+                }
+                panic!("the watcher exited without reporting the failed build");
+            })
+            .await
+            .expect("the watcher never reported the failed build");
+            assert!(http_get(addr, "/").await.ends_with("home"));
+
+            ctrl_c(&child);
+            let status = timeout(WAIT, child.wait()).await.unwrap().unwrap();
+            assert!(status.success(), "{status}");
+        });
+        std::fs::remove_dir_all(project).unwrap();
+    }
 }
 
 fn a_failing_command_never_prints_its_error() {
@@ -299,6 +400,16 @@ fn main() -> ExitCode {
         (
             "serve_keeps_running_when_stdout_is_closed",
             serve::serve_keeps_running_when_stdout_is_closed,
+        ),
+        #[cfg(unix)]
+        (
+            "serve_watch_restarts_the_server_after_a_change_and_a_build",
+            serve::serve_watch_restarts_the_server_after_a_change_and_a_build,
+        ),
+        #[cfg(unix)]
+        (
+            "serve_watch_keeps_the_old_server_when_the_build_fails",
+            serve::serve_watch_keeps_the_old_server_when_the_build_fails,
         ),
         (
             "a_failing_command_never_prints_its_error",
