@@ -119,7 +119,14 @@ impl<C: AppContainer> Kernel<C> {
 /// The application's `main`: boots the kernel from the environment, logs
 /// to stderr through [`Kernel::log_layer`], and runs the command named on
 /// the command line.
+///
+/// Logs go through [`symfony_log::non_blocking`], so a slow or stopped
+/// reader of stderr never blocks a request: a full queue drops new lines.
+/// The queue is flushed when `run` returns, waiting at most about 1.1 s;
+/// lines still queued after that are lost.
 pub fn run<C: AppContainer>(routes: Routes<Arc<C>>) -> ExitCode {
+    // Dropped when `run` returns, after the runtime: flushes the queue.
+    let (log_writer, _log_guard) = symfony_log::non_blocking(std::io::stderr());
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -138,7 +145,7 @@ pub fn run<C: AppContainer>(routes: Routes<Arc<C>>) -> ExitCode {
                 return ExitCode::FAILURE;
             }
         };
-        let subscriber = match kernel.log_layer(std::io::stderr) {
+        let subscriber = match kernel.log_layer(log_writer) {
             Ok(layer) => tracing_subscriber::registry().with(layer),
             Err(error) => {
                 eprintln!("{error}");

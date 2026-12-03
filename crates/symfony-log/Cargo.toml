@@ -9,4 +9,5 @@ serde_json = "1.0.145"
 symfony-clock = { path = "../symfony-clock" }
 thiserror.workspace = true
 tracing = "0.1.44"
+tracing-appender = "0.2.5"
 tracing-subscriber = { version = "0.3.23", default-features = false, features = ["env-filter", "fmt", "registry", "std"] }

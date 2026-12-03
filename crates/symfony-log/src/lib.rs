@@ -1,4 +1,4 @@
-//! Log output: JSON in prod, human-readable in dev, level from the environment (US-11.2, DEV-SFR-64).
+//! Log output: JSON in prod, human-readable in dev, level from the environment (US-11.2, DEV-SFR-64); non-blocking writer (US-1.0, DEV-SFR-78).
 //!
 //! The Symfony equivalent is Monolog and its formatters. [`layer`] returns a
 //! `tracing-subscriber` layer to add to the application's registry:
@@ -25,6 +25,8 @@
 //! - Each line is written with one call on the thread that emits the event.
 //!   Pass a writer that does not block: `std::io::stdout` stalls the emitting
 //!   thread (a Tokio worker) whenever the reader of the pipe is slow.
+//!   [`non_blocking`] wraps a sink so the line goes to a queue and a
+//!   dedicated thread writes it.
 
 use std::env::VarError;
 use std::fmt::Write as _;
@@ -40,6 +42,8 @@ use tracing_subscriber::fmt::MakeWriter;
 use tracing_subscriber::layer::Context;
 use tracing_subscriber::registry::LookupSpan;
 use tracing_subscriber::{EnvFilter, Layer};
+
+pub use tracing_appender::non_blocking::{NonBlocking, WorkerGuard};
 
 /// Environment variable holding the log filter, in `RUST_LOG` syntax.
 pub const LEVEL_VAR: &str = "LOG_LEVEL";
@@ -73,6 +77,23 @@ pub enum LogError {
         "{LEVEL_VAR} is not a valid log filter (expected RUST_LOG syntax, such as `info` or `info,app=debug`)"
     )]
     InvalidFilter,
+}
+
+/// Wraps `sink` (stderr, a file) so writing a log line never blocks the
+/// thread that emits it: the line is queued and a dedicated thread writes it
+/// to `sink`. Built on `tracing-appender`'s non-blocking writer:
+///
+/// - the queue holds 128 000 lines; when it is full (the sink is slower than
+///   the application, or stopped), new lines are dropped, never waited for;
+/// - the returned [`WorkerGuard`] must live until the process ends. Dropping
+///   it flushes the queue to `sink`, waiting at most about 1.1 s (0.1 s to
+///   signal the writer thread, 1 s for it to finish); lines still queued
+///   after that are lost. When even the signal times out, `tracing-appender`
+///   prints a line to stdout saying so;
+/// - a process that exits without dropping the guard (`std::process::exit`,
+///   an abort) loses the queued lines.
+pub fn non_blocking<W: std::io::Write + Send + 'static>(sink: W) -> (NonBlocking, WorkerGuard) {
+    tracing_appender::non_blocking(sink)
 }
 
 /// Builds the log filter from [`LEVEL_VAR`], read through `lookup`.
