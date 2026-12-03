@@ -820,6 +820,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "symfony-installer"
+version = "0.0.0"
+dependencies = [
+ "clap",
+ "thiserror",
+]
+
+[[package]]
 name = "symfony-log"
 version = "0.0.0"
 dependencies = [
