@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/symfony-config",
+    "crates/symfony-config-macros",
     "crates/symfony-console",
     "crates/symfony-container",
     "crates/symfony-container-codegen",

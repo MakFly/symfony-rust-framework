@@ -3,3 +3,16 @@ name = "symfony-config"
 version = "0.0.0"
 edition.workspace = true
 publish.workspace = true
+
+[dependencies]
+symfony-config-macros = { path = "../symfony-config-macros" }
+thiserror.workspace = true
+
+[dev-dependencies]
+axum = { version = "0.8.9", default-features = false }
+symfony-error = { path = "../symfony-error" }
+tokio = { version = "1.52.3", features = ["macros", "rt"] }
+tower = { version = "0.5.3", features = ["util"] }
+tracing = "0.1.44"
+tracing-subscriber = "0.3.23"
+trybuild.workspace = true

@@ -1,0 +1,5 @@
+error: #[derive(Config)] needs a struct with named fields
+ --> tests/ui/derive_tuple_struct.rs:4:8
+  |
+4 | struct Port(u16);
+  |        ^^^^

@@ -1,0 +1,5 @@
+error: expected `"NAME"` or `default = "..."`
+ --> tests/ui/derive_unknown_key.rs:5:19
+  |
+5 |     #[env("PORT", defalt = "8080")]
+  |                   ^^^^^^
