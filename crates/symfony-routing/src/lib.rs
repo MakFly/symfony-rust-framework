@@ -62,7 +62,7 @@
 use std::convert::Infallible;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 
 use axum::extract::{FromRequestParts, MatchedPath, RawPathParams, Request};
@@ -110,18 +110,31 @@ pub struct RouteInfo {
 /// The route that served a request and its parameters: Symfony's `_route`
 /// and `_route_params` attributes. In the request's extensions, so a handler
 /// can extract it with `Extension<MatchedRoute>`, and in the response's.
+/// Built once per routed request; clones share it.
 #[derive(Debug, Clone)]
-pub struct MatchedRoute {
-    pub info: &'static RouteInfo,
-    /// Each placeholder of the route, in path order, as the handler receives
-    /// it (decoded), or its default when the path left it out.
-    pub params: Vec<(&'static str, String)>,
+pub struct MatchedRoute(Arc<Matched>);
+
+#[derive(Debug)]
+struct Matched {
+    info: &'static RouteInfo,
+    params: Vec<(&'static str, String)>,
 }
 
 impl MatchedRoute {
     /// The route's name.
     pub fn name(&self) -> &'static str {
-        self.info.name
+        self.0.info.name
+    }
+
+    /// What `#[route]` declares about the route.
+    pub fn info(&self) -> &'static RouteInfo {
+        self.0.info
+    }
+
+    /// Each placeholder of the route, in path order, as the handler receives
+    /// it (decoded), or its default when the path left it out.
+    pub fn params(&self) -> &[(&'static str, String)] {
+        &self.0.params
     }
 
     fn new(info: &'static RouteInfo, captured: Option<&RawPathParams>) -> Self {
@@ -132,14 +145,28 @@ impl MatchedRoute {
                 Segment::Param { name, default, .. } => {
                     let value = captured
                         .and_then(|params| params.iter().find(|(n, _)| n == name))
-                        .map(|(_, value)| value.to_owned())
-                        .or_else(|| default.map(str::to_owned))?;
-                    Some((*name, value))
+                        .map(|(_, value)| value)
+                        .or(*default)?;
+                    Some((*name, value.to_owned()))
                 }
                 Segment::Static(_) => None,
             })
             .collect();
-        Self { info, params }
+        Self(Arc::new(Matched { info, params }))
+    }
+}
+
+/// Learns the [`MatchedRoute`] of a request before its handler runs, so
+/// a layer outside the router knows the route even when the handler
+/// panics and no response carries it. Put one in the request's extensions;
+/// the router fills it. Clones share the slot.
+#[derive(Debug, Clone, Default)]
+pub struct RouteRecorder(Arc<OnceLock<MatchedRoute>>);
+
+impl RouteRecorder {
+    /// The route the router matched, if it matched one.
+    pub fn get(&self) -> Option<&MatchedRoute> {
+        self.0.get()
     }
 }
 
@@ -708,6 +735,9 @@ impl tower::Service<Request> for Dispatcher {
                     continue;
                 }
                 let matched = MatchedRoute::new(candidate.info, params.as_ref());
+                if let Some(RouteRecorder(slot)) = req.extensions().get::<RouteRecorder>() {
+                    let _ = slot.set(matched.clone());
+                }
                 req.extensions_mut().insert(matched.clone());
                 let response = match &candidate.target {
                     Target::Direct(handler) => {

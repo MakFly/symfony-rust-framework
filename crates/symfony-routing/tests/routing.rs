@@ -376,7 +376,7 @@ fn distinct_route_names_never_clash() {
 
 #[route(GET, r"/shop/{category}/{page<\d+>?1}", name = "shop")]
 async fn shop(axum::Extension(route): axum::Extension<symfony_routing::MatchedRoute>) -> String {
-    format!("{} {:?}", route.name(), route.params)
+    format!("{} {:?}", route.name(), route.params())
 }
 
 #[tokio::test]
@@ -400,6 +400,24 @@ async fn matched_route_and_its_params_reach_the_handler_and_the_response() {
         .get::<symfony_routing::MatchedRoute>()
         .expect("the response carries the matched route");
     assert_eq!(matched.name(), "home");
-    assert_eq!(matched.info.path, "/");
-    assert!(matched.params.is_empty());
+    assert_eq!(matched.info().path, "/");
+    assert!(matched.params().is_empty());
+}
+
+#[route(GET, "/crash/{id}", name = "crash")]
+async fn crash() -> &'static str {
+    panic!("the handler crashed")
+}
+
+#[tokio::test]
+async fn route_recorder_learns_the_route_of_a_panicking_handler() {
+    let recorder = symfony_routing::RouteRecorder::default();
+    let mut request = Request::get("/crash/9").body(Body::empty()).unwrap();
+    request.extensions_mut().insert(recorder.clone());
+    let app = routes![crash].into_router();
+    let outcome = tokio::spawn(app.oneshot(request)).await;
+    assert!(outcome.unwrap_err().is_panic());
+    let matched = recorder.get().expect("recorded before the handler ran");
+    assert_eq!(matched.name(), "crash");
+    assert_eq!(matched.params(), [("id", "9".to_owned())]);
 }
