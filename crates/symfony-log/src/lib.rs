@@ -6,24 +6,30 @@
 //!
 //! - [`LogFormat::Json`] writes one JSON object per line (prod, for a log
 //!   collector); [`LogFormat::Text`] writes one human-readable line per event
-//!   (dev), with newlines escaped as `\n` so an event never spans two lines.
+//!   (dev), with control characters escaped (`\n`, `\u{1b}`, ...) so an event
+//!   never spans two lines and cannot drive the terminal.
 //!   The caller picks the format, usually from `APP_ENV`.
 //! - The level comes from the [`LEVEL_VAR`] environment variable (`LOG_LEVEL`),
 //!   in `RUST_LOG` filter syntax (`debug`, `info,sqlx=warn`, ...). Unset, it
 //!   is [`DEFAULT_LEVEL`]. [`filter`] takes the variable through an injectable
 //!   lookup: pass `std::env::var` in the application, a closure in tests.
-//! - Every line carries a `trace_id`: the OpenTelemetry trace id of the
-//!   event's parent span (its explicit `parent:` when given, else the current
-//!   span), read from the `tracing-opentelemetry` layer. When there is no
-//!   such span or it has no valid trace (no OpenTelemetry layer, an event
-//!   outside any span), the key is still written, as `null` in JSON and `-`
-//!   in text. No id is invented.
+//! - Every line carries a `trace_id`. For an event with an explicit
+//!   `parent: span`, it is that span's OpenTelemetry trace id, read from the
+//!   `tracing-opentelemetry` layer. For any other event, it is the trace id of
+//!   the active OpenTelemetry context (`opentelemetry::Context::current()`),
+//!   which that layer sets while one of its spans is entered (its default
+//!   context activation) and which middleware may also attach by hand. The
+//!   log filter plays no part in it: a `warn!` inside an `info` span keeps
+//!   the trace. When there is no valid trace (no OpenTelemetry layer, an
+//!   event outside any span, `parent: None`), the key is still written, as
+//!   `null` in JSON and `-` in text. No id is invented.
 //! - A line holds `timestamp`, `level`, `target`, `trace_id` and the event's
 //!   own fields, nothing else. Span fields are never written, so an argument
 //!   captured by `#[tracing::instrument]` (a password, a token) does not leak
 //!   into the logs; the span is reached through `trace_id`. An event field
-//!   whose name is one of those four keys is written as `field.<name>`, so it
-//!   never shadows or duplicates them.
+//!   whose name is one of those four keys, or starts with `field.`, is
+//!   written as `field.<name>`, so no two fields share a key. An error field
+//!   is written with its `source()` chain: `outer: cause: root cause`.
 //! - Each line is written with one call on the thread that emits the event.
 //!   Pass a writer that does not block: `std::io::stdout` stalls the emitting
 //!   thread (a Tokio worker) whenever the reader of the pipe is slow.
@@ -37,7 +43,6 @@ use opentelemetry::trace::{TraceContextExt, TraceId};
 use serde_json::{Map, Value};
 use tracing::dispatcher::WeakDispatch;
 use tracing::field::{Field, Visit};
-use tracing::span::Id;
 use tracing::{Dispatch, Event, Subscriber};
 use tracing_subscriber::fmt::MakeWriter;
 use tracing_subscriber::fmt::format::Writer;
@@ -52,8 +57,8 @@ pub const LEVEL_VAR: &str = "LOG_LEVEL";
 /// Filter used when [`LEVEL_VAR`] is unset.
 pub const DEFAULT_LEVEL: &str = "info";
 
-/// Keys the logger writes itself; an event field with one of these names is
-/// written as `field.<name>`.
+/// Keys the logger writes itself; an event field with one of these names, or
+/// one starting with `field.`, is written as `field.<name>`.
 const RESERVED: [&str; 4] = ["timestamp", "level", "target", "trace_id"];
 
 /// Output format of the log lines.
@@ -121,16 +126,29 @@ where
 struct LogLayer<W> {
     format: LogFormat,
     writer: W,
-    /// The subscriber this layer belongs to, needed to read a span's
-    /// OpenTelemetry context.
+    /// The subscriber this layer belongs to, needed to read the context of
+    /// an explicit parent span. `tracing-core` does not forward the
+    /// registration through `Box` or `Arc`, so it may stay empty.
     dispatch: OnceLock<WeakDispatch>,
 }
 
 impl<W> LogLayer<W> {
-    /// Trace id of the span `id`, if it has a valid OpenTelemetry context.
-    fn trace_id(&self, id: &Id) -> Option<TraceId> {
-        let dispatch = self.dispatch.get()?.upgrade()?;
-        let context = tracing_opentelemetry::get_otel_context(id, &dispatch)?;
+    /// Trace id of `event`, if it belongs to a valid OpenTelemetry trace.
+    fn trace_id(&self, event: &Event<'_>) -> Option<TraceId> {
+        let context = if event.is_root() {
+            return None;
+        } else if let Some(parent) = event.parent() {
+            // Without a registered dispatch, fall back to the default one:
+            // the global subscriber, which is the one a `Box` or `Arc`
+            // wrapper hides from `on_register_dispatch`.
+            let dispatch = match self.dispatch.get().and_then(WeakDispatch::upgrade) {
+                Some(dispatch) => dispatch,
+                None => tracing::dispatcher::get_default(Dispatch::clone),
+            };
+            tracing_opentelemetry::get_otel_context(parent, &dispatch)?
+        } else {
+            opentelemetry::Context::current()
+        };
         let span_context = context.span().span_context().clone();
         span_context.is_valid().then(|| span_context.trace_id())
     }
@@ -146,10 +164,8 @@ where
         let _ = self.dispatch.set(dispatch.downgrade());
     }
 
-    fn on_event(&self, event: &Event<'_>, ctx: Context<'_, S>) {
-        let trace_id = ctx
-            .event_span(event)
-            .and_then(|span| self.trace_id(&span.id()));
+    fn on_event(&self, event: &Event<'_>, _ctx: Context<'_, S>) {
+        let trace_id = self.trace_id(event);
         let mut timestamp = String::new();
         // SystemTime only fails when the writer fails; a String never does.
         let _ = SystemTime.format_time(&mut Writer::new(&mut timestamp));
@@ -193,7 +209,15 @@ where
                         }
                     }
                 }
-                line.replace('\r', "\\r").replace('\n', "\\n")
+                let mut escaped = String::with_capacity(line.len());
+                for c in line.chars() {
+                    if c.is_control() {
+                        escaped.extend(c.escape_default());
+                    } else {
+                        escaped.push(c);
+                    }
+                }
+                escaped
             }
         };
         line.push('\n');
@@ -207,7 +231,7 @@ where
 
 /// Output key of the event field `name`.
 fn field_key(name: &str) -> String {
-    if RESERVED.contains(&name) {
+    if RESERVED.contains(&name) || name.starts_with("field.") {
         format!("field.{name}")
     } else {
         name.to_owned()
@@ -229,6 +253,16 @@ impl Visit for Fields {
 
     fn record_u64(&mut self, field: &Field, value: u64) {
         self.0.push((field.name(), value.into()));
+    }
+
+    fn record_error(&mut self, field: &Field, value: &(dyn std::error::Error + 'static)) {
+        let mut text = value.to_string();
+        let mut source = value.source();
+        while let Some(cause) = source {
+            let _ = write!(text, ": {cause}");
+            source = cause.source();
+        }
+        self.0.push((field.name(), text.into()));
     }
 
     fn record_bool(&mut self, field: &Field, value: bool) {

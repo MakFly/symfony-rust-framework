@@ -67,18 +67,21 @@ fn run(format: LogFormat, level: &str, body: impl FnOnce()) -> Vec<String> {
     buffer.lines()
 }
 
-/// A span whose parent is the remote trace `trace_id` (an incoming `traceparent`).
-fn request_span(trace_id: &str) -> Span {
-    let remote = SpanContext::new(
+/// The context of the remote trace `trace_id` (an incoming `traceparent`).
+fn remote(trace_id: &str) -> Context {
+    Context::new().with_remote_span_context(SpanContext::new(
         TraceId::from_hex(trace_id).unwrap(),
         SpanId::from_hex("00f067aa0ba902b7").unwrap(),
         TraceFlags::SAMPLED,
         true,
         TraceState::default(),
-    );
+    ))
+}
+
+/// A span whose parent is the remote trace `trace_id`.
+fn request_span(trace_id: &str) -> Span {
     let span = tracing::info_span!("request", password = "hunter2");
-    span.set_parent(Context::new().with_remote_span_context(remote))
-        .unwrap();
+    span.set_parent(remote(trace_id)).unwrap();
     span
 }
 
@@ -243,5 +246,93 @@ fn multiline_text_event_stays_on_one_line() {
         lines[0].contains("first line\\nsecond line\\r\\nthird line"),
         "{}",
         lines[0]
+    );
+}
+
+#[test]
+fn warn_inside_an_info_span_keeps_the_trace_id_under_a_warn_filter() {
+    let lines = run(LogFormat::Json, "warn", || {
+        let _entered = request_span(TRACE_A).entered();
+        tracing::warn!("slow request");
+    });
+    let events = parse(&lines);
+
+    assert_eq!(events.len(), 1, "{lines:?}");
+    assert_eq!(events[0]["trace_id"], TRACE_A);
+}
+
+#[test]
+fn context_attached_without_a_span_gives_the_trace_id() {
+    let lines = run(LogFormat::Json, "info", || {
+        let _guard = remote(TRACE_B).attach();
+        tracing::info!("before any span");
+    });
+    let events = parse(&lines);
+
+    assert_eq!(events.len(), 1, "{lines:?}");
+    assert_eq!(events[0]["trace_id"], TRACE_B);
+}
+
+#[test]
+fn text_line_escapes_terminal_control_sequences() {
+    let lines = run(LogFormat::Text, "info", || {
+        tracing::info!(agent = "x\x1b[8m", "hidden \x1b[2Jtext\tend");
+    });
+
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(!lines[0].contains('\x1b'), "{:?}", lines[0]);
+    assert!(
+        lines[0].contains("hidden \\u{1b}[2Jtext\\tend"),
+        "{}",
+        lines[0]
+    );
+    assert!(lines[0].contains(r#"agent="x\u001b[8m""#), "{}", lines[0]);
+}
+
+#[test]
+fn fields_named_level_and_field_level_keep_both_values() {
+    let lines = run(LogFormat::Json, "info", || {
+        tracing::info!(level = "a", field.level = "b", "clash");
+    });
+    let event = &parse(&lines)[0];
+
+    assert_eq!(event["level"], "INFO");
+    assert_eq!(event["field.level"], "a");
+    assert_eq!(event["field.field.level"], "b");
+}
+
+#[test]
+fn error_field_keeps_its_source_chain() {
+    #[derive(Debug)]
+    struct Refused;
+    impl std::fmt::Display for Refused {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("connection refused")
+        }
+    }
+    impl std::error::Error for Refused {}
+
+    #[derive(Debug)]
+    struct Connect(Refused);
+    impl std::fmt::Display for Connect {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("cannot reach the database")
+        }
+    }
+    impl std::error::Error for Connect {
+        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+            Some(&self.0)
+        }
+    }
+
+    let error = Connect(Refused);
+    let lines = run(LogFormat::Json, "info", || {
+        tracing::error!(error = &error as &dyn std::error::Error, "startup failed");
+    });
+    let event = &parse(&lines)[0];
+
+    assert_eq!(
+        event["error"],
+        "cannot reach the database: connection refused"
     );
 }
