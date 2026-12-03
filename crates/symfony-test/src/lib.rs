@@ -194,8 +194,10 @@ pub enum ClientError {
 /// Returns `None`, so the client stops and hands back the redirect, when:
 /// - the location names another host than the current one: the request URI's
 ///   host, else the `Host` header, else `localhost`. Hosts compare without
-///   case, and ports compare after filling in the location scheme's default
-///   (80 or 443). The client has no network, and the request headers
+///   case, and ports compare after filling in each side's scheme default (80
+///   or 443); a request URI without a scheme takes the location's. So
+///   `http://app.test` and `http://app.test:80` agree, and both stop at
+///   `https://app.test`. The client has no network, and the request headers
 ///   (`Authorization`, `Cookie`) never leave for another host.
 /// - the location is not a valid URI reference.
 fn resolve(current: &Uri, host_header: Option<&str>, location: &str) -> Option<Uri> {
@@ -213,7 +215,8 @@ fn resolve(current: &Uri, host_header: Option<&str>, location: &str) -> Option<U
             .map(Authority::as_str)
             .or(host_header)
             .unwrap_or("localhost");
-        if origin(&host.parse().ok()?, scheme) != origin(authority, scheme) {
+        let current_scheme = current.scheme_str().unwrap_or(scheme);
+        if origin(&host.parse().ok()?, current_scheme) != origin(authority, scheme) {
             return None;
         }
         let prefix = match current.authority() {
@@ -442,7 +445,8 @@ impl fmt::Debug for TestResponse {
 }
 
 /// JSON keys whose values are hidden in failure messages and `Debug`, matched
-/// case-insensitively as substrings (`access_token`, `X-Api-Key`...).
+/// as substrings of the key lowercased with `-` read as `_` (`access_token`,
+/// `X-Api-Key`...).
 const SENSITIVE_KEYS: [&str; 8] = [
     "token",
     "password",
@@ -460,7 +464,7 @@ fn redact_json(value: &mut Value) {
     match value {
         Value::Object(map) => {
             for (key, value) in map.iter_mut() {
-                let key = key.to_ascii_lowercase();
+                let key = key.to_ascii_lowercase().replace('-', "_");
                 if SENSITIVE_KEYS
                     .iter()
                     .any(|sensitive| key.contains(sensitive))
@@ -583,6 +587,28 @@ mod tests {
         assert_eq!(
             resolve(&base, None, "http://a/b/./c/../d?q").unwrap(),
             "http://a/b/d?q"
+        );
+    }
+
+    #[test]
+    fn resolve_gives_one_answer_for_equivalent_request_uris() {
+        for base in ["http://app.test/start", "http://app.test:80/start"] {
+            let base: Uri = base.parse().unwrap();
+            assert!(
+                resolve(&base, None, "http://app.test/new").is_some(),
+                "{base}"
+            );
+            assert_eq!(resolve(&base, None, "https://app.test/new"), None, "{base}");
+        }
+    }
+
+    #[test]
+    fn json_keys_with_dashes_are_redacted() {
+        let mut document = serde_json::json!({ "X-Api-Key": "SECRET", "user": "ada" });
+        super::redact_json(&mut document);
+        assert_eq!(
+            document,
+            serde_json::json!({ "X-Api-Key": "[redacted]", "user": "ada" })
         );
     }
 }

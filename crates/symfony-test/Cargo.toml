@@ -17,5 +17,6 @@ tower = { version = "0.5", features = ["util"] }
 axum = { version = "0.8", default-features = false, features = ["json"] }
 hyper = { version = "1", default-features = false }
 serde_json = "1"
+symfony-http-kernel = { path = "../symfony-http-kernel" }
 tokio = { version = "1", features = ["rt", "time"] }
 trybuild.workspace = true

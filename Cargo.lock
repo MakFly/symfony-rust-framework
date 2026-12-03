@@ -499,6 +499,7 @@ dependencies = [
  "hyper",
  "serde",
  "serde_json",
+ "symfony-http-kernel",
  "symfony-test-macros",
  "thiserror",
  "tokio",
