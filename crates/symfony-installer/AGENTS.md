@@ -11,6 +11,7 @@ cargo test
 cargo clippy --all-targets -- -D warnings
 cargo fmt --check
 cargo run --bin console -- serve            # http://127.0.0.1:8000, GET /health
+cargo run --bin console -- serve --watch    # same, rebuilt and restarted on each change
 cargo run --bin console -- debug:router     # the routes
 cargo run --bin console -- debug:container  # the services
 ```

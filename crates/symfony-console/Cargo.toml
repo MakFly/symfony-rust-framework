@@ -17,7 +17,7 @@ clap = "4.6.10"
 symfony-container = { path = "../symfony-container" }
 symfony-server = { path = "../symfony-server" }
 thiserror.workspace = true
-tokio = { version = "1.54.1", features = ["net", "time"] }
+tokio = { version = "1.54.1", features = ["net", "process", "time"] }
 
 [build-dependencies]
 symfony-container-codegen = { path = "../symfony-container-codegen" }

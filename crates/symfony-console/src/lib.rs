@@ -8,6 +8,8 @@
 //! that own other commands (for example
 //! `messenger:consume` or `doctrine:migrations:migrate`) implement
 //! [`Command`] and the application registers them the same way.
+//! `serve --watch` rebuilds and restarts the server on each change of the
+//! project's files (DEV-SFR-83).
 //!
 //! The crate exports its services to the container: [`Command`] is
 //! `#[autoconfigure_tag]`, so every `#[service]` implementing it is tagged
@@ -33,6 +35,8 @@ use clap::{Arg, ArgMatches, value_parser};
 use symfony_container::{Tagged, autoconfigure_tag, service};
 use symfony_server::{ReadinessCheck, serve, shutdown_signal, with_probes};
 use tokio::net::TcpListener;
+
+mod watch;
 
 /// Time [`ServeCommand::with_drain`]'s work gets once the server stopped
 /// serving, before `serve` returns anyway.
@@ -232,6 +236,12 @@ impl Command for ServeCommand {
                     .default_value("127.0.0.1:8000")
                     .value_parser(value_parser!(SocketAddr)),
             )
+            .arg(
+                Arg::new("watch")
+                    .long("watch")
+                    .help("Rebuild with cargo and restart on each change of src, config, templates, migrations, build.rs or Cargo.toml")
+                    .action(clap::ArgAction::SetTrue),
+            )
     }
 
     fn run(&self, args: ArgMatches) -> CommandFuture<'_> {
@@ -240,6 +250,9 @@ impl Command for ServeCommand {
             let addr = *args
                 .get_one::<SocketAddr>("listen")
                 .expect("listen has a default");
+            if args.get_flag("watch") {
+                return watch::watch(addr, shutdown).await;
+            }
             let listener = TcpListener::bind(addr).await?;
             // A closed stdout must not stop the server: the line is a courtesy.
             let _ = writeln!(
