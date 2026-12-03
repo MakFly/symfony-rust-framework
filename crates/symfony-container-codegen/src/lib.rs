@@ -110,8 +110,59 @@ pub fn export_services() {
 /// `cargo::rustc-cfg=...`: a build script does not see its own `rustc-cfg`,
 /// so it passes them here (`"has_tls"`, `"backend=\"tls\""`).
 pub fn export_services_with_cfg(cfgs: &[&str]) {
-    if let Err(error) = try_export_services(cfgs) {
+    if let Err(error) = try_export_services(cfgs, None) {
         println!("cargo::error={error}");
+    }
+}
+
+/// [`export_services`] for a facade crate that re-exports provider
+/// dependencies as modules (`pub use symfony_clock as clock;`): their
+/// manifests are exported with its own, each path rewritten from
+/// `symfony_clock::...` to `<facade>::clock::...`, so an application that
+/// depends on the facade alone receives their services, named through the
+/// facade. `modules` maps each provider's library name to its module. A
+/// provider dependency missing from `modules` is an error; an entry whose
+/// dependency is absent (an optional feature that is off) is skipped.
+pub fn export_services_reexporting(modules: &[(&str, &str)]) {
+    if let Err(error) = try_export_services(&[], Some(modules)) {
+        println!("cargo::error={error}");
+    }
+}
+
+/// The path generated code names the framework component `package`
+/// (`symfony-routing`) by, in the crate being compiled: `::symfony_routing`
+/// when that crate is the component or depends on it, `::symfony::routing`
+/// when it depends on the `symfony` facade and not on the component. Read
+/// from `CARGO_MANIFEST_DIR` and `CARGO_PKG_NAME`, which Cargo also sets
+/// while rustc expands proc macros, so the attribute macros call it too. A
+/// manifest that cannot be read gives the component's own name, and rustc
+/// reports the path it cannot resolve.
+pub fn component_path(package: &str) -> String {
+    let manifest = env::var("CARGO_MANIFEST_DIR")
+        .ok()
+        .and_then(|dir| cargo_toml(&Path::new(&dir).join("Cargo.toml")).ok());
+    match (manifest, env::var("CARGO_PKG_NAME")) {
+        (Some(manifest), Ok(own)) => component_path_in(&manifest, &own, package),
+        _ => format!("::{}", package.replace('-', "_")),
+    }
+}
+
+/// The facade package, which re-exports `symfony-<module>` as `symfony::<module>`.
+const FACADE: &str = "symfony";
+
+/// [`component_path`] for the crate `own` with this manifest.
+fn component_path_in(manifest: &Document, own: &str, package: &str) -> String {
+    let dependencies = manifest.dependencies();
+    let depends_on = |name: &str| {
+        dependencies
+            .iter()
+            .any(|dependency| dependency.package.as_deref().unwrap_or(&dependency.key) == name)
+    };
+    match package.strip_prefix("symfony-") {
+        Some(module) if own != package && !depends_on(package) && depends_on(FACADE) => {
+            format!("::{FACADE}::{}", module.replace('-', "_"))
+        }
+        _ => format!("::{}", package.replace('-', "_")),
     }
 }
 
@@ -128,7 +179,8 @@ pub fn generate_container_with_cfg(cfgs: &[&str]) {
     }
 }
 
-fn try_export_services(cfgs: &[&str]) -> Result<(), String> {
+/// `reexports`: see [`export_services_reexporting`].
+fn try_export_services(cfgs: &[&str], reexports: Option<&[(&str, &str)]>) -> Result<(), String> {
     let extra = parse_cfgs(cfgs)?;
     let cfg = |name: &str, value: Option<&str>| is_set(&extra, name, value);
     let package = env_var("CARGO_PKG_NAME")?;
@@ -140,7 +192,41 @@ fn try_export_services(cfgs: &[&str]) -> Result<(), String> {
     let crate_name = manifest
         .string(&["lib", "name"])
         .map_or_else(|| package.replace('-', "_"), str::to_owned);
-    let found = scan_current_crate(&crate_name, &cfg)?;
+    let mut found = scan_current_crate(&crate_name, &cfg)?;
+    if let Some(modules) = reexports {
+        for provider in providers()? {
+            let module = modules
+                .iter()
+                .find(|(crate_name, _)| *crate_name == provider.crate_name)
+                .map(|(_, module)| *module)
+                .ok_or_else(|| {
+                    format!(
+                        "`{}` exports services but `{package}` does not re-export it: add `(\"{}\", \"<module>\")` to the modules given to `export_services_reexporting`",
+                        provider.package, provider.crate_name
+                    )
+                })?;
+            let mut reexported = read_manifest(&provider)?;
+            let from = format!("{}::", provider.crate_name);
+            let to = format!("{crate_name}::{module}::");
+            let paths = reexported
+                .services
+                .iter_mut()
+                .map(|service| &mut service.path)
+                .chain(reexported.traits.iter_mut().map(|declared| &mut declared.path))
+                .chain(
+                    reexported
+                        .parameters
+                        .iter_mut()
+                        .map(|parameters| &mut parameters.path),
+                );
+            for path in paths {
+                if let Some(rest) = path.strip_prefix(&from) {
+                    *path = format!("{to}{rest}");
+                }
+            }
+            found.append(&mut reexported);
+        }
+    }
     let path = Path::new(&env_var("OUT_DIR")?).join("services.manifest");
     let text = manifest_text(&found);
     fs::write(&path, text).map_err(|error| format!("cannot write {}: {error}", path.display()))?;
@@ -148,6 +234,28 @@ fn try_export_services(cfgs: &[&str]) -> Result<(), String> {
     println!("cargo::metadata=package={package}");
     println!("cargo::metadata=crate={crate_name}");
     Ok(())
+}
+
+/// The declarations a provider exports; its manifest is watched.
+fn read_manifest(provider: &Provider) -> Result<Declarations, String> {
+    println!("cargo::rerun-if-changed={}", provider.manifest);
+    let text = fs::read_to_string(&provider.manifest).map_err(|error| match error.kind() {
+        ErrorKind::NotFound => format!(
+            "the service manifest of `{}` is missing ({}); run `cargo clean -p {}`",
+            provider.package, provider.manifest, provider.package
+        ),
+        _ => format!("cannot read {}: {error}", provider.manifest),
+    })?;
+    let mut found = Declarations::default();
+    for line in text.lines() {
+        parse_manifest_line(line, &mut found).ok_or_else(|| {
+            format!(
+                "malformed line in {}: {line:?}; run `cargo clean -p {}`",
+                provider.manifest, provider.package
+            )
+        })?;
+    }
+    Ok(found)
 }
 
 fn try_generate_container(cfgs: &[&str]) -> Result<(), String> {
@@ -167,25 +275,11 @@ fn try_generate_container(cfgs: &[&str]) -> Result<(), String> {
         )? {
             return Err(error);
         }
-        println!("cargo::rerun-if-changed={}", provider.manifest);
-        let text = fs::read_to_string(&provider.manifest).map_err(|error| match error.kind() {
-            ErrorKind::NotFound => format!(
-                "the service manifest of `{}` is missing ({}); run `cargo clean -p {}`",
-                provider.package, provider.manifest, provider.package
-            ),
-            _ => format!("cannot read {}: {error}", provider.manifest),
-        })?;
-        for line in text.lines() {
-            parse_manifest_line(line, &mut found).ok_or_else(|| {
-                format!(
-                    "malformed line in {}: {line:?}; run `cargo clean -p {}`",
-                    provider.manifest, provider.package
-                )
-            })?;
-        }
+        found.append(&mut read_manifest(&provider)?);
     }
+    let runtime = component_path_in(&manifest, &env_var("CARGO_PKG_NAME")?, "symfony-container");
     let path = Path::new(&env_var("OUT_DIR")?).join("container.rs");
-    fs::write(&path, graph::render(&found))
+    fs::write(&path, graph::render(&found, &runtime))
         .map_err(|error| format!("cannot write {}: {error}", path.display()))
 }
 
@@ -555,6 +649,23 @@ mod tests {
             rename(app, None, "symfony-container", "symfony_container"),
             None
         );
+    }
+
+    #[test]
+    fn components_are_named_through_the_facade_only_without_a_direct_dependency() {
+        let path = |manifest: &str, own: &str| {
+            component_path_in(
+                &cargo_toml::parse(manifest).unwrap(),
+                own,
+                "symfony-http-kernel",
+            )
+        };
+        let facade = "[dependencies]\nsymfony = { path = \"../symfony\" }\n";
+        assert_eq!(path(facade, "app"), "::symfony::http_kernel");
+        let both = "[dependencies]\nsymfony.workspace = true\nsymfony-http-kernel = \"0\"\n";
+        assert_eq!(path(both, "app"), "::symfony_http_kernel");
+        assert_eq!(path(facade, "symfony-http-kernel"), "::symfony_http_kernel");
+        assert_eq!(path("[dependencies]\n", "app"), "::symfony_http_kernel");
     }
 
     #[test]

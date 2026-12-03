@@ -86,6 +86,23 @@
 //! too. A bundle service named like an application service does not
 //! compile, and the error names both.
 //!
+//! `Container::build_with(&env, &overrides)` builds the container with
+//! some trait objects replaced, the way Symfony's test container `set()`
+//! replaces a service: every `Arc<dyn Trait>` field and `get::<dyn Trait>()`
+//! receive the [`Overrides`] entry for `dyn Trait` instead of the service
+//! that answers it, which is still built. Decorators of `dyn Trait` keep
+//! wrapping the original, and `Tagged<dyn Trait>` keeps the tagged
+//! services. An override of a trait answered by a request-scoped service is
+//! ignored:
+//!
+//! ```ignore
+//! let overrides = Overrides::new().set::<dyn Clock>(Arc::new(MockClock::new(time)));
+//! let container = Container::build_with(&env, &overrides)?;
+//! ```
+//!
+//! The generated `Container` implements [`CompiledContainer`], so a crate
+//! that cannot name it (the `symfony` facade) can build it.
+//!
 //! `Container::definitions()` describes every service ([`ServiceDefinition`])
 //! without building any; the `debug:container` command of
 //! `symfony-container-console` lists them.
@@ -107,6 +124,8 @@
 //! }
 //! ```
 
+use std::any::{Any, TypeId};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 pub use symfony_container_macros::{
@@ -229,6 +248,47 @@ impl std::fmt::Debug for Url {
 /// (`Provide<dyn Logger>`).
 pub trait Provide<T: ?Sized> {
     fn provide(&self) -> Arc<T>;
+}
+
+/// Trait objects that replace the services answering them, given to
+/// `Container::build_with`: Symfony's test container `set()`.
+#[derive(Default)]
+pub struct Overrides {
+    /// `Arc<T>` by the `TypeId` of `Arc<T>`.
+    services: HashMap<TypeId, Box<dyn Any>>,
+}
+
+impl Overrides {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Replaces `T`, usually a trait object: `set::<dyn Clock>(Arc::new(mock))`.
+    pub fn set<T: ?Sized + 'static>(mut self, service: Arc<T>) -> Self {
+        self.services
+            .insert(TypeId::of::<Arc<T>>(), Box::new(service));
+        self
+    }
+
+    /// The replacement of `T`, if one was set.
+    pub fn get<T: ?Sized + 'static>(&self) -> Option<Arc<T>> {
+        self.services
+            .get(&TypeId::of::<Arc<T>>())
+            .and_then(|service| service.downcast_ref::<Arc<T>>())
+            .cloned()
+    }
+}
+
+/// Implemented by the generated `Container`.
+pub trait CompiledContainer: Sized {
+    /// `Container::build_with`.
+    fn build_with(
+        env: &symfony_config::Environment,
+        overrides: &Overrides,
+    ) -> Result<Self, symfony_config::ConfigError>;
+
+    /// `Container::definitions`.
+    fn definitions() -> Vec<ServiceDefinition>;
 }
 
 /// The services tagged with a trait's name, highest priority first: the

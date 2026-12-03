@@ -39,6 +39,7 @@ pub fn listener(attr: TokenStream, item: TokenStream) -> TokenStream {
 }
 
 fn expand(priority: Option<LitInt>, function: ItemFn) -> syn::Result<proc_macro2::TokenStream> {
+    let rt = runtime();
     let signature = &function.sig;
     if signature.asyncness.is_none() {
         return Err(Error::new(
@@ -85,14 +86,14 @@ fn expand(priority: Option<LitInt>, function: ItemFn) -> syn::Result<proc_macro2
         #[derive(Clone, Copy, Debug, Default)]
         #visibility struct #name;
 
-        impl ::symfony_http_kernel::Listener for #name {
+        impl #rt::Listener for #name {
             #event_binding
             const PRIORITY: i32 = #priority;
 
             fn handle<'a>(
                 &'a self,
                 __symfony_listener_event: &'a mut Self::Event,
-            ) -> ::symfony_http_kernel::BoxFuture<'a> {
+            ) -> #rt::BoxFuture<'a> {
                 #function
                 ::std::boxed::Box::pin(#name(__symfony_listener_event))
             }
@@ -125,4 +126,12 @@ fn event_type(function: &ItemFn) -> syn::Result<&Type> {
         }
         other => Err(Error::new(other.span(), expected)),
     }
+}
+
+/// The path of `symfony-http-kernel` in the crate being compiled: `::symfony_http_kernel`, or
+/// `::symfony::http_kernel` when it depends on the `symfony` facade instead.
+fn runtime() -> proc_macro2::TokenStream {
+    symfony_container_codegen::component_path("symfony-http-kernel")
+        .parse()
+        .expect("a crate path is a token stream")
 }

@@ -683,6 +683,7 @@ version = "0.0.0"
 dependencies = [
  "proc-macro2",
  "quote",
+ "symfony-container-codegen",
  "syn 3.0.10",
 ]
 
@@ -776,6 +777,7 @@ version = "0.0.0"
 dependencies = [
  "proc-macro2",
  "quote",
+ "symfony-container-codegen",
  "syn 3.0.10",
 ]
 
@@ -811,6 +813,7 @@ dependencies = [
  "proc-macro2",
  "quote",
  "regex",
+ "symfony-container-codegen",
  "syn 3.0.10",
 ]
 
@@ -864,6 +867,7 @@ version = "0.0.0"
 dependencies = [
  "proc-macro2",
  "quote",
+ "symfony-container-codegen",
  "syn 3.0.10",
 ]
 

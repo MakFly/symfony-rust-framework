@@ -1,8 +1,9 @@
 //! The #[symfony::test] attribute (US-10.1, DEV-SFR-57).
 //!
-//! Use it through the `symfony-test` crate as `#[symfony_test::test]`; the
-//! `symfony::test` path arrives with the facade crate. The generated code
-//! refers to `::symfony_test` unless `crate = path` names another one.
+//! Use it as `#[symfony::test]` through the `symfony` facade, or as
+//! `#[symfony_test::test]`. The generated code refers to `::symfony_test`,
+//! or `::symfony::test` in a crate that depends on the facade instead,
+//! unless `crate = path` names another one.
 
 use proc_macro::TokenStream;
 use quote::quote;
@@ -24,10 +25,8 @@ use syn::{FnArg, ItemFn, Path};
 ///
 /// `crate = path` names the path the generated code uses to reach this
 /// crate's runtime (`Client` and `__private`). It defaults to
-/// `::symfony_test`; a facade crate that re-exports `symfony_test` (such as
-/// the future `symfony` crate) passes its own path, for example
-/// `crate = ::symfony::test_support`, so applications need not depend on
-/// `symfony-test` directly.
+/// `::symfony_test`, or to `::symfony::test` in a crate that depends on the
+/// `symfony` facade and not on `symfony-test`.
 #[proc_macro_attribute]
 pub fn test(args: TokenStream, item: TokenStream) -> TokenStream {
     let mut app: Option<Path> = None;
@@ -49,7 +48,13 @@ pub fn test(args: TokenStream, item: TokenStream) -> TokenStream {
     });
     syn::parse_macro_input!(args with parser);
     let function = syn::parse_macro_input!(item as ItemFn);
-    let krate = krate.unwrap_or_else(|| syn::parse_quote!(::symfony_test));
+    let krate = match krate {
+        Some(krate) => krate,
+        None => match syn::parse_str(&symfony_container_codegen::component_path("symfony-test")) {
+            Ok(krate) => krate,
+            Err(error) => return error.into_compile_error().into(),
+        },
+    };
     expand(app, krate, function)
         .unwrap_or_else(syn::Error::into_compile_error)
         .into()
