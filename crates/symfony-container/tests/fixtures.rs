@@ -243,6 +243,11 @@ fn unknown_parameter_fails() {
 }
 
 #[test]
+fn parameter_declared_twice_fails_and_names_both() {
+    assert_frozen("duplicate-parameter");
+}
+
+#[test]
 fn bundle_services_are_wired_without_registration() {
     assert_app_test_passes("bundle", "bundle_services_are_wired_without_registration");
 }

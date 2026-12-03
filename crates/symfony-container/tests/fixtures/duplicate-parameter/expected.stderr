@@ -1,0 +1,7 @@
+error: parameter `sender` is declared by both `crate::MailParameters` (symfony-container-fixture-duplicate-parameter/src/lib.rs:8) and `crate::NewsletterParameters` (symfony-container-fixture-duplicate-parameter/src/lib.rs:15); rename one
+ --> $OUT_DIR/container.rs:1:1
+  |
+1 | compile_error!("parameter `sender` is declared by both `crate::MailParameters` (symfony-container-fixture-duplicate-parameter/src/lib.rs:8) and `crate::NewsletterParameters` (symfony-container-fixture-duplicate-parameter/src/lib.rs:15); rename one");
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: could not compile `symfony-container-fixture-duplicate-parameter` (lib) due to 1 previous error

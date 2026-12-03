@@ -135,6 +135,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "symfony-container-fixture-duplicate-parameter"
+version = "0.0.0"
+dependencies = [
+ "symfony-config",
+ "symfony-container",
+ "symfony-container-codegen",
+]
+
+[[package]]
 name = "symfony-container-fixture-invalid-field"
 version = "0.0.0"
 dependencies = [

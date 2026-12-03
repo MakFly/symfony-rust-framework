@@ -16,7 +16,7 @@
 //! - every frozen case found under `crates/` is listed exactly once, either
 //!   in [`GUARANTEES`] or in [`EXTRAS`], so a new case cannot go unaccounted.
 //!
-//! To add a guarantee (for example when DEV-SFR-7 lands):
+//! To add a guarantee (when a story with a "ne compile pas" criterion lands):
 //! 1. freeze the case in its crate, run by a test of that crate: a
 //!    `trybuild::TestCases::compile_fail("tests/ui/...")` glob for a
 //!    `trybuild` case, an `assert_frozen("<fixture>")` call in
@@ -276,6 +276,8 @@ pub const GUARANTEES: &[Guarantee] = &[
 
 const MACRO_INPUT: &str = "checks the attribute's own input, not a promise of the story";
 const BUILD_ENV: &str = "checks the build environment of the container, not a promise of the story";
+const GRAPH_RULE: &str =
+    "checks a documented rule of the container graph that no criterion of the story states";
 
 /// Frozen cases that are not guarantees.
 pub const EXTRAS: &[Extra] = &[
@@ -383,6 +385,11 @@ pub const EXTRAS: &[Extra] = &[
         "DEV-SFR-13",
         BUILD_ENV,
         Fixture("crates/symfony-container/tests/fixtures/renamed-workspace-provider"),
+    ),
+    extra(
+        "DEV-SFR-17",
+        GRAPH_RULE,
+        Fixture("crates/symfony-container/tests/fixtures/duplicate-parameter"),
     ),
     extra(
         "DEV-SFR-57",

@@ -13,6 +13,7 @@ members = [
     "cfg-test-service",
     "cycle",
     "decorates-missing",
+    "duplicate-parameter",
     "invalid-field",
     "missing-dependency",
     "name-conflict",
