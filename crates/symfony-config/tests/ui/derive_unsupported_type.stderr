@@ -25,5 +25,7 @@ help: the trait `EnvValue` is not implemented for `Pool`
 note: required by a bound in `Environment::required`
  --> src/environment.rs
   |
+  | impl Environment {
+...
   |     pub fn required<T: EnvValue>(&self, name: &str) -> Result<T, ConfigError> {
   |                        ^^^^^^^^ required by this bound in `Environment::required`

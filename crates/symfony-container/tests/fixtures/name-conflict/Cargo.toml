@@ -10,3 +10,8 @@ symfony-container-fixture-bundle.workspace = true
 
 [build-dependencies]
 symfony-container-codegen.workspace = true
+
+# The bundle is listed for its services alone, which Cargo (1.100+) would
+# report as an unused dependency in the frozen output.
+[lints.cargo]
+unused_dependencies = "allow"
