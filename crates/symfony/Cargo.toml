@@ -39,6 +39,10 @@ stopwatch = ["runtime", "dep:symfony-stopwatch"]
 # Off by default. Profiles store full URLs, query strings, non-credential
 # headers, error messages and log fields: never enable it in production.
 profiler = ["stopwatch", "dep:symfony-profiler", "dep:symfony-web-profiler", "symfony-test/profiler"]
+# `symfony::maker`: `make:controller`, `make:service` and `make:entity`,
+# which write into the application's sources, in debug builds only. Off by
+# default: turn it on for local development.
+maker = ["runtime", "dep:symfony-maker"]
 # `symfony::build()`, for the application's build script.
 build = ["dep:symfony-container-codegen"]
 
@@ -53,6 +57,7 @@ symfony-container-console = { path = "../symfony-container-console", optional = 
 symfony-error = { path = "../symfony-error", optional = true }
 symfony-http-kernel = { path = "../symfony-http-kernel", optional = true }
 symfony-log = { path = "../symfony-log", optional = true }
+symfony-maker = { path = "../symfony-maker", optional = true }
 symfony-profiler = { path = "../symfony-profiler", optional = true }
 symfony-web-profiler = { path = "../symfony-web-profiler", optional = true }
 symfony-routing = { path = "../symfony-routing", optional = true }

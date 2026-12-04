@@ -15,6 +15,7 @@ members = [
     "crates/symfony-http-kernel",
     "crates/symfony-http-kernel-macros",
     "crates/symfony-log",
+    "crates/symfony-maker",
     "crates/symfony-profiler",
     "crates/symfony-routing",
     "crates/symfony-routing-macros",
