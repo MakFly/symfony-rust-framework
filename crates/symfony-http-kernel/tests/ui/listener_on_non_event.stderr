@@ -19,5 +19,6 @@ help: the trait `Event` is not implemented for `NotAnEvent`
 note: required by a bound in `symfony_http_kernel::Listener::Event`
  --> src/dispatcher.rs
   |
+  | pub trait Listener: Send + Sync + 'static {
   |     type Event: Event;
   |                 ^^^^^ required by this bound in `Listener::Event`

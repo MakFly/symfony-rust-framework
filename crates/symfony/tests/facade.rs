@@ -105,16 +105,23 @@ fn application_depends_on_symfony_alone() {
     assert_app_compiles();
 }
 
-/// The container generated for `app`.
+/// The container generated for `app`, under `debug/build`: in
+/// `facade-app-<hash>/out/` (Cargo before 1.100) or in
+/// `facade-app/<hash>/out/` (from 1.100), not the profiler app's.
 fn generated_container(dir: &Path) -> Option<PathBuf> {
+    let is_app = |name: &str| name == "facade-app" || name.starts_with("facade-app-");
+    find_container(&dir.join("build"), false, &is_app)
+}
+
+fn find_container(dir: &Path, in_app: bool, is_app: &dyn Fn(&str) -> bool) -> Option<PathBuf> {
     for entry in fs::read_dir(dir).ok()? {
         let path = entry.ok()?.path();
         let name = path.file_name()?.to_string_lossy().into_owned();
-        if path.is_dir() && (name == "build" || name.starts_with("facade-app-") || name == "out") {
-            if let Some(found) = generated_container(&path) {
+        if path.is_dir() {
+            if let Some(found) = find_container(&path, in_app || is_app(&name), is_app) {
                 return Some(found);
             }
-        } else if name == "container.rs" {
+        } else if in_app && name == "container.rs" {
             return Some(path);
         }
     }

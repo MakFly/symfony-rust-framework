@@ -9,11 +9,22 @@ pub trait EnvValue: Sized {
     fn parse_env(raw: &str) -> Result<Self, String>;
 }
 
+/// Parses with [`FromStr`](std::str::FromStr), the error as text. Generic,
+/// so that for `String`, whose error is `Infallible`, the `to_string` call
+/// is not unreachable code.
+fn parse_from_str<T>(raw: &str) -> Result<T, String>
+where
+    T: std::str::FromStr,
+    T::Err: std::fmt::Display,
+{
+    raw.parse().map_err(|err: T::Err| err.to_string())
+}
+
 macro_rules! from_str_values {
     ($($ty:ty),* $(,)?) => {$(
         impl EnvValue for $ty {
             fn parse_env(raw: &str) -> Result<Self, String> {
-                raw.parse().map_err(|err: <$ty as std::str::FromStr>::Err| err.to_string())
+                parse_from_str(raw)
             }
         }
     )*};
