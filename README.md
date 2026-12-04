@@ -1,6 +1,6 @@
 # Symfony Rust framework
 
-![CI](https://img.shields.io/badge/CI-inactive-lightgrey)
+[![CI](https://github.com/MakFly/symfony-rust-framework/actions/workflows/ci.yml/badge.svg)](https://github.com/MakFly/symfony-rust-framework/actions/workflows/ci.yml)
 ![Rust](https://img.shields.io/badge/rust-stable%20%7C%20edition%202024-orange)
 ![Status](https://img.shields.io/badge/status-experimental-yellow)
 
@@ -80,7 +80,10 @@ Every compile-time promise has a frozen-message test: a `trybuild` case with
 its `.stderr`, or a fixture crate whose build-script error is compared to an
 `expected.stderr`. Contributor rules are in [AGENTS.md](AGENTS.md).
 
-No CI runs yet: the checks above run locally.
+GitHub Actions runs them on each pull request and push to `main`, the tests
+on Linux and macOS ([`ci.yml`](.github/workflows/ci.yml)). Pushing a tag
+`vX.Y.Z` runs them again and publishes a GitHub release with generated notes
+([`release.yml`](.github/workflows/release.yml)).
 
 ## License
 
