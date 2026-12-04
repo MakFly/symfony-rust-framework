@@ -1,0 +1,23 @@
+# The skeleton's layout. `tests/make.rs` copies this project, points
+# `symfony` at the framework (`{symfony}` below), runs the generators on the
+# copy and builds it.
+[package]
+name = "maker-project"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[lib]
+name = "app"
+
+[[bin]]
+name = "console"
+path = "bin/console.rs"
+
+[dependencies]
+symfony = { path = "{symfony}", features = ["maker"] }
+
+[build-dependencies]
+symfony = { path = "{symfony}", default-features = false, features = ["build"] }
+
+[workspace]
