@@ -7,7 +7,9 @@
 //! without it: `monolog` (on by default) gives [`log`], Monolog-style
 //! channels, handlers and processors (DEV-SFR-80); `stopwatch` (on by
 //! default, DEV-SFR-79) adds [`stopwatch`]; `profiler` (off by default,
-//! DEV-SFR-81) adds `profiler`.
+//! DEV-SFR-81) adds `profiler`; `maker` (off by default) adds `maker`, the
+//! `make:controller`, `make:service` and `make:entity` commands of debug
+//! builds.
 //!
 //! ```toml
 //! [dependencies]
@@ -73,6 +75,10 @@
 //!   collected. Profiles store full URLs, query strings, non-credential
 //!   headers, error messages and log fields: never enable the profiler in
 //!   production.
+//! - with the `maker` feature, in a debug build, the console has
+//!   `make:controller`, `make:service` and `make:entity` (`symfony::maker`),
+//!   which write a new controller, service or entity into the application's
+//!   sources and register it.
 
 #[cfg(feature = "runtime")]
 pub use symfony_clock as clock;
@@ -88,6 +94,8 @@ pub use symfony_error as error;
 pub use symfony_http_kernel as http_kernel;
 #[cfg(feature = "monolog")]
 pub use symfony_log as log;
+#[cfg(feature = "maker")]
+pub use symfony_maker as maker;
 #[cfg(feature = "profiler")]
 pub use symfony_profiler as profiler;
 #[cfg(feature = "runtime")]

@@ -1,0 +1,15 @@
+[package]
+name = "symfony-maker"
+version = "0.0.0"
+edition.workspace = true
+publish.workspace = true
+links = "symfony_maker"
+
+[dependencies]
+clap = "4.6.10"
+symfony-console = { path = "../symfony-console" }
+symfony-container = { path = "../symfony-container" }
+thiserror.workspace = true
+
+[build-dependencies]
+symfony-container-codegen = { path = "../symfony-container-codegen" }
